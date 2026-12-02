@@ -163,8 +163,7 @@ MCP Bridge 面板内可浏览当前服务的全部 Pipeline 命令，支持名�
 首次加载时，缺少 `com.unity.pipeline` 的 Unity 6 项目通过 UPM 安装固定版本官方包，
 Unity 2022.3 项目安装 XY 随附兼容包。由 XY 生成的旧版 `XYBridge~/pipeline-*.tgz`
 引用会在 XY 包升级后自动切换到新版；官方包、自定义本地包和嵌入式源码包仍保留、不覆盖。依赖由 UPM
-解析，首次安装可能需要网络。面板显示安装状态，可点 **检查 / 重试**；也可用
-`Tools > XY Hub > 检查或安装 Pipeline`。
+解析，首次安装可能需要网络。面板显示安装状态，可点 **检查 / 重试**。
 
 MCP 直接访问目标项目的 Pipeline HTTP 服务，不再寻找或启动 `unity.exe`：
 

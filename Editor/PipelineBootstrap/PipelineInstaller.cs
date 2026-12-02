@@ -57,7 +57,6 @@ namespace XY.PipelineBootstrap
             EditorApplication.delayCall += Check;
         }
 
-        [MenuItem("Tools/XY Hub/检查或安装 Pipeline")]
         public static void Retry()
         {
             if (listRequest != null || addRequest != null) return;
@@ -247,10 +246,8 @@ namespace XY.PipelineBootstrap
                 throw new ArgumentException("必须指定完整官方版本，不能使用 latest 或版本范围");
         }
 
-        [MenuItem("Tools/XY Hub/Pipeline/升级到随附兼容版本")]
         public static void UpgradeBundledVersion() => RunExplicit(InstallBundle);
 
-        [MenuItem("Tools/XY Hub/Pipeline/回退上次包切换")]
         public static void RollbackVersion()
         {
             RunExplicit(() =>
@@ -350,7 +347,7 @@ namespace XY.PipelineBootstrap
             addRequest = null;
             EditorApplication.update -= Poll;
             Status = "Pipeline 安装失败：" + message;
-            Debug.LogError("[XY Pipeline] " + Status + "。可通过 Tools/XY Hub/检查或安装 Pipeline 重试。");
+            Debug.LogError("[XY Pipeline] " + Status + "。可在 Bridge 面板点击「检查 / 重试」。");
         }
     }
 }

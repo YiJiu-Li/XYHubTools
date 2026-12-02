@@ -30,7 +30,7 @@ XY.PipelineBootstrap.PipelineInstaller.InstallOfficialVersion("1.0.1");
 必须传完整版本，拒绝 `latest` 或范围；至少需要 Unity 6。具体新版本的更高 Unity
 要求须根据官方发行信息检查，并在隔离项目验证。不会根据版本号推断协议兼容。
 
-兼容路线使用菜单 `Tools > XY Hub > Pipeline > 升级到随附兼容版本`，或调用
+兼容路线可调用
 `PipelineInstaller.UpgradeBundledVersion()`。安装前核验包 SHA-256 和最低 Unity 版本。
 
 ## Pipeline 1.0 协议

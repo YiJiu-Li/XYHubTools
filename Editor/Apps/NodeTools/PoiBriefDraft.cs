@@ -103,7 +103,7 @@ namespace Framework.XYEditor.Tools
 
         public string Build()
         {
-            var text = new StringBuilder("## 点位与本次任务\n");
+            var text = new StringBuilder(PoiContext.ReviewTask).AppendLine().AppendLine("## 点位与本次任务");
             if (!string.IsNullOrWhiteSpace(title)) text.Append("点位：").AppendLine(title);
             var node = root.Resolve() as GameObject;
             if (node || !string.IsNullOrEmpty(root.path))
@@ -112,7 +112,7 @@ namespace Framework.XYEditor.Tools
                 if (!node) text.AppendLine("当前无法读取节点，仅附上次记录的路径。");
             }
             if (string.IsNullOrWhiteSpace(requirements)) text.AppendLine(PoiContext.DefaultTask);
-            else text.AppendLine("按以下本次需求确定交付范围：").AppendLine(requirements);
+            else text.AppendLine("审核稿需覆盖以下需求：").AppendLine(requirements);
             text.AppendLine().AppendLine(PoiContext.ProjectRules);
             text.AppendLine("策划描述玩家体验。保留原文台词、编号和时长，缺少的素材或玩法细节标为待核实。");
             text.AppendLine("\n## 策划原文").AppendLine(script);

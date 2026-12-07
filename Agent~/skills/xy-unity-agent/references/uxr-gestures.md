@@ -2,7 +2,20 @@
 
 本参考来自一组 Rokid UXR 样例的人工提炼，只保留可迁移的行为与接入注意点。目标项目的 SDK 版本、namespace、模块资源标识、Prefab 层级和生命周期拥有更高优先级；不要把样例源码或 `.meta` 原样复制进点位。
 
-## 能力目录
+## 当前可复制实现
+
+从点位需要输出的结果选择模板。各文档的「AI 接入步骤」列出运行时类型、依赖和按次进入/退出时的接线方式。
+
+- 掌心朝向、握拳、手掌世界坐标、腕表、食指尖追踪 → [手部位姿输入](features/hand-pose.md)
+- 左右挥手翻页、切换内容 → [左右挥手](features/hand-wave.md)
+- 双手捏合拉伸与缩放 → [双手捏合缩放](features/pinch-scale.md)
+- 指尖接触、空间按钮按压深度 → [指尖触碰与按压按钮](features/finger-button.md)
+- 掌心接住下落物、漏接与池化 → [掌心接取下落物](features/palm-catch.md)
+- 拿取后挥出、物理落地 → [手势抛掷](features/hand-throw.md)
+
+缩放、挥手、按钮和接取可以共用 HandPoseInput。点位负责加载自己的资源，模板接收相机、Transform、Collider 或 Prefab 实例引用。下方的历史样例说明用于辨认旧代码；选参和签名以所选模板的源码为准。
+
+## 历史样例能力目录
 
 - `UPalm`：分别维护左右手 `GestureBean`，把 Palm 手势或掌心朝向规整为 `status/handType/position/rotation`。掌心位置可由 `WRIST` 与 `MIDDLE_FINGER_MCP` 插值，并在骨骼数组缺失或手长异常时回退到 `bean.position`。
 - `UGrip`：握拳状态与右手位姿的轻量输出。若目标点位需要双手，不能沿用只保存右手的版本。

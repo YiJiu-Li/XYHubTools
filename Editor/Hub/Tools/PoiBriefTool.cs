@@ -29,7 +29,7 @@ namespace Framework.XYEditor.Tools
             draft.title = EditorGUILayout.TextField("点位名称", draft.title);
             DrawReference("点位根节点", draft.root, typeof(GameObject));
             draft.includeTree = EditorGUILayout.Toggle("附上节点树和绑定", draft.includeTree);
-            EditorGUILayout.LabelField("本次需求（留空默认先梳理方案）", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("本次需求（AI 先出可编辑 HTML 审核稿，通过后执行）", EditorStyles.boldLabel);
             draft.requirements = EditorGUILayout.TextArea(draft.requirements ?? "", EditorStyles.textArea, GUILayout.MinHeight(48));
             EditorGUILayout.LabelField("策划原文", EditorStyles.boldLabel);
             draft.script = EditorGUILayout.TextArea(draft.script ?? "", EditorStyles.textArea, GUILayout.MinHeight(110));

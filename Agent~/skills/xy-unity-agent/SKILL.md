@@ -1,8 +1,8 @@
 ---
 name: xy-unity-agent
-description: 使用 XY MCP 辅助 Unity 工程中的点位模块开发、故障诊断、音视频流程、Rokid 手势交互、资源引用检查和批量编辑验证。适用于 ModuleBase、PoiMgr、Prefab、Framework/Template 与点位本地模板相关任务；不用于无关的网页、账户或网络管理。
+description: 使用 XY MCP 辅助 Unity 工程中的点位模块开发、故障诊断、音视频流程、Rokid 手势交互、资源引用检查、功能模板查阅（双手射击等）和批量编辑验证。适用于 ModuleBase、PoiMgr、Prefab、Framework/Template 与点位本地模板相关任务；不用于无关的网页、账户或网络管理。
 metadata:
-  version: "1.1.5"
+  version: "1.4.0"
 ---
 
 # XY Unity Agent
@@ -27,10 +27,19 @@ metadata:
 | 按钮、左右手、追踪、凝视、Area、空间 UI | [交互链路](references/interaction.md) |
 | 资源缺失、加载版本、设备故障、性能问题 | [诊断与资源](references/diagnostics-assets.md) |
 | 批量修改、结果断言、编译与运行验证 | [工具与验证](references/tools-verification.md) |
+| 掌心出现瞄准线、左右手持续发射、命中目标 | [双手射击](references/features/dual-hand-shooting.md) |
+| 握拳或张掌拿取一个物体、挥手脱手、碰地或回收 | [手势抛掷](references/features/hand-throw.md) |
+| 掌心朝向、握拳、手掌世界坐标、腕表、食指尖追踪 | [手部位姿输入](references/features/hand-pose.md) |
+| 左右挥手翻页、切换内容 | [左右挥手](references/features/hand-wave.md) |
+| 双手捏合拉伸与缩放 | [双手捏合缩放](references/features/pinch-scale.md) |
+| 指尖接触、空间按钮按压深度 | [指尖触碰与按压按钮](references/features/finger-button.md) |
+| 掌心接住下落物、漏接与池化 | [掌心接取下落物](references/features/palm-catch.md) |
 
 只读取当前任务需要的参考。需要结构化工程盘点时可运行 `scripts/inspect_project.py --project <工程根目录> [--module <模块目录名>]`；这是只读盘点，不能证明动态回调、Prefab 引用或设备行为正确。
 
 任务涉及 `UPalm`、`UGrip`、`UScale`、`UGesWrist/UWatch`、`UButton`、`UAccept` 或 `UThrow` 这一组 UXR 手势能力时，再读取 [UXR 手势参考](references/uxr-gestures.md)。它是行为与接入模式参考，不代表目标工程可直接复制相同 namespace、资源标识或生命周期实现。
+
+功能模板统一放在 `references/features/`：需要接入某类点位能力时，先按上表进入对应文档，读取「如何接入 → AI 接入步骤」并核对同名目录中的源码。其他能力可列出该目录按一级标题查找。接入前从目标点位查明进入、退出、资源加载完成和业务事件的实际方法，再把文档示例映射到这些位置。示例中的方法名只属于示例。Markdown 同名的子目录用于存放可直接复制的完整源码，例如双手射击的 5 个 C# 文件；源码和正文都登记在 `agent.json` 的 `files` 中。XY Hub「Rokid → 功能模板」按同一安装目录读取并复制原文，默认展示玩法效果，再切换到接入步骤和按文件预览/复制源码，不另存副本。模板中的行为说明以目标点位实际资源接入为前提；不要把来源私有类型、资源名、路径或资源标识带进目标工程。新增模板只需加入同格式 Markdown、可选同名源码目录，并登记到 `agent.json` 的 `files`，本入口与 Hub 列表均无需改动。
 
 ## 路由与 Shader 专项交接
 

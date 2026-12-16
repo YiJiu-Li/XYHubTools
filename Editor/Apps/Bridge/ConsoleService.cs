@@ -16,6 +16,7 @@ namespace Framework.XYEditor.Bridge
         private static readonly List<LogEntry> _entries = new List<LogEntry>(256);
         private static readonly object _lock = new object();
         private static bool _hooked;
+        private static readonly object _hookLock = new object();
 
         /// <summary>新日志到达事件（外部订阅用）</summary>
         internal static event Action<LogEntry> OnNewEntry;
@@ -41,8 +42,19 @@ namespace Framework.XYEditor.Bridge
         {
             if (_hooked)
                 return;
-            _hooked = true;
-            Application.logMessageReceived += OnLogMessageReceived;
+            // Application.logMessageReceived 是 Unity 主线程事件：socket 线程调用时转投主线程
+            if (!YZJBridge.IsMainThread)
+            {
+                YZJBridge.PostToMainThread(EnsureHooked);
+                return;
+            }
+            lock (_hookLock)
+            {
+                if (_hooked)
+                    return;
+                _hooked = true;
+                Application.logMessageReceived += OnLogMessageReceived;
+            }
         }
 
         private static void OnLogMessageReceived(string condition, string stackTrace, LogType type)

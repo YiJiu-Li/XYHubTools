@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import subprocess
@@ -176,7 +177,9 @@ class PipelineTests(unittest.TestCase):
         # 绝对路径绑定只依赖 Pipeline 描述文件；实例枚举不到也不该失败
         with patch.object(m, "list_instances", return_value=[]):
             result = m.cmd_use_project(str(self.project))
-        self.assertIn(str(self.project), result)
+        # cmd_use_project 返回 realpath；Windows 下 TEMP 可能是大写 C:\Windows\TEMP，
+        # 与 realpath 规范化后的 C:\Windows\Temp 大小写不同，按 realpath 比较
+        self.assertIn(os.path.realpath(str(self.project)), result)
         self.assertFalse(m.handle("unity_pipeline", {"command": "editor_status"}).is_error)
 
     def submit_job(self):

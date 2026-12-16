@@ -33,10 +33,15 @@ namespace Framework.XYEditor.Bridge
             public string scenePath;
             public int rootCount;
             public int totalCount;
+            /// <summary>对象数超过上限被截断。</summary>
+            public bool truncated;
             public GameObjectInfo[] roots;
         }
 
-        /// <summary>获取场景层级结构（指定深度，0=无限）</summary>
+        /// <summary>单次场景图最多输出的对象数（与 AuditService.DefaultMaxObjects 一致）。</summary>
+        private const int MaxGraphObjects = 2000;
+
+        /// <summary>获取场景层级结构（指定深度，0=无限；对象总数有上限，超出置 truncated）</summary>
         internal static string GetGraph(int maxDepth)
         {
             var scene = EditorSceneManager.GetActiveScene();
@@ -50,29 +55,38 @@ namespace Framework.XYEditor.Bridge
 
             var list = new List<GameObjectInfo>(roots.Length);
             int counter = 0;
+            bool truncated = false;
             foreach (var go in roots)
             {
                 var info = BuildGameObjectInfo(
                     go,
                     maxDepth > 0 ? maxDepth : int.MaxValue,
-                    ref counter
+                    ref counter,
+                    ref truncated
                 );
                 if (info != null)
                     list.Add(info);
             }
             result.roots = list.ToArray();
             result.totalCount = counter;
+            result.truncated = truncated;
             return JsonUtility.ToJson(result);
         }
 
         private static GameObjectInfo BuildGameObjectInfo(
             GameObject go,
             int remainingDepth,
-            ref int counter
+            ref int counter,
+            ref bool truncated
         )
         {
             if (go == null)
                 return null;
+            if (counter >= MaxGraphObjects)
+            {
+                truncated = true;
+                return null;
+            }
             counter++;
 
             var components = go.GetComponents<Component>();
@@ -88,7 +102,8 @@ namespace Framework.XYEditor.Bridge
                 name = go.name,
                 instanceId = go.GetInstanceID(),
                 activeInHierarchy = go.activeInHierarchy,
-                tag = go.tag,
+                // 场景里引用了未注册的 tag 时 go.tag 会抛 UnityException，单对象容错
+                tag = SafeTag(go),
                 layer = go.layer,
                 components = compNames.ToArray(),
             };
@@ -101,7 +116,8 @@ namespace Framework.XYEditor.Bridge
                     var child = BuildGameObjectInfo(
                         go.transform.GetChild(i).gameObject,
                         remainingDepth - 1,
-                        ref counter
+                        ref counter,
+                        ref truncated
                     );
                     if (child != null)
                         children.Add(child);
@@ -110,6 +126,18 @@ namespace Framework.XYEditor.Bridge
             }
 
             return info;
+        }
+
+        private static string SafeTag(GameObject go)
+        {
+            try
+            {
+                return go.tag;
+            }
+            catch
+            {
+                return "";
+            }
         }
 
         /// <summary>获取根 GameObject 名称列表（轻量版）</summary>
@@ -134,34 +162,6 @@ namespace Framework.XYEditor.Bridge
             }
             sb.Append("]}");
             return sb.ToString();
-        }
-
-        /// <summary>Play Mode 控制：enter / exit / toggle</summary>
-        internal static string ControlPlayMode(string action)
-        {
-            switch (action ?? "toggle")
-            {
-                case "enter":
-                    if (!EditorApplication.isPlaying)
-                    {
-                        EditorApplication.isPlaying = true;
-                        return "{\"action\":\"enter\",\"state\":\"starting\"}";
-                    }
-                    return "{\"action\":\"enter\",\"state\":\"already_playing\"}";
-                case "exit":
-                    if (EditorApplication.isPlaying)
-                    {
-                        EditorApplication.isPlaying = false;
-                        return "{\"action\":\"exit\",\"state\":\"stopping\"}";
-                    }
-                    return "{\"action\":\"exit\",\"state\":\"already_stopped\"}";
-                case "toggle":
-                default:
-                    EditorApplication.isPlaying = !EditorApplication.isPlaying;
-                    return EditorApplication.isPlaying
-                        ? "{\"action\":\"toggle\",\"state\":\"entering_play\"}"
-                        : "{\"action\":\"toggle\",\"state\":\"exiting_play\"}";
-            }
         }
     }
 }

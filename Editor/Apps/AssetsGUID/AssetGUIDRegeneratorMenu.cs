@@ -27,15 +27,17 @@ namespace D.Tools
 
         private static bool DoValidation()
         {
-            var bAreSelectedAssetsValid = true;
+            var selected = Selection.assetGUIDs;
+            if (selected == null || selected.Length == 0)
+                return false;
 
-            foreach (var guid in Selection.assetGUIDs)
+            // 任一选中项 GUID 无效即禁用菜单（原实现只保留最后一个的结果）
+            foreach (var guid in selected)
             {
-                var assetPath = AssetDatabase.GUIDToAssetPath(guid);
-                bAreSelectedAssetsValid = !string.IsNullOrEmpty(guid) && guid != "0";
+                if (string.IsNullOrEmpty(guid) || guid == "0")
+                    return false;
             }
-
-            return bAreSelectedAssetsValid;
+            return true;
         }
 
         [MenuItem("Assets/XY Hub Tools/Regenerate GUIDs/Files Only")]
@@ -69,8 +71,15 @@ namespace D.Tools
             if (option == 0)
             {
                 AssetDatabase.StartAssetEditing();
-                AssetGUIDRegenerator.RegenerateGUIDs(assetGUIDS);
-                AssetDatabase.StopAssetEditing();
+                try
+                {
+                    AssetGUIDRegenerator.RegenerateGUIDs(assetGUIDS);
+                }
+                finally
+                {
+                    // 中途抛异常也必须恢复资产导入，否则编辑器会一直处于批处理状态
+                    AssetDatabase.StopAssetEditing();
+                }
                 AssetDatabase.SaveAssets();
                 AssetDatabase.Refresh();
             }

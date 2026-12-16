@@ -17,7 +17,9 @@
 // ═══════════════════════════════════════════════════════════════
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -440,19 +442,42 @@ namespace Framework.XYEditor.Bridge
                 Directory.CreateDirectory(vscodeDir);
 
                 string configPath = Path.Combine(vscodeDir, "mcp.json");
-                if (File.Exists(configPath))
+                string existing = File.Exists(configPath)
+                    ? File.ReadAllText(configPath, Encoding.UTF8)
+                    : "";
+
+                string merged;
+                if (string.IsNullOrWhiteSpace(existing))
                 {
-                    string old = File.ReadAllText(configPath, Encoding.UTF8);
+                    merged = BuildVscodeMcpJson(StableServerName);
+                }
+                else
+                {
+                    // 合并而不是覆盖：保留用户已有的其它 MCP server 与顶层键（如 inputs），
+                    // 只替换本工具自己的条目。旧实现整文件覆盖会丢掉用户配置。
+                    try
+                    {
+                        merged = BuildMergedVscodeMcpJson(existing, StableServerName);
+                    }
+                    catch (Exception ex)
+                    {
+                        // 解析不了（例如语法错误）时不动用户的文件，避免误删配置
+                        Debug.LogWarning(
+                            "[XY Bridge] 现有 .vscode/mcp.json 无法解析，已保留原文件未修改。"
+                                + "请手动合并 "
+                                + StableServerName
+                                + " 条目。原因: "
+                                + ex.Message
+                        );
+                        return false;
+                    }
+
                     string backupPath = configPath + ".bak";
                     if (!File.Exists(backupPath))
-                        File.WriteAllText(backupPath, old, new UTF8Encoding(false));
+                        File.WriteAllText(backupPath, existing, new UTF8Encoding(false));
                 }
 
-                File.WriteAllText(
-                    configPath,
-                    BuildVscodeMcpJson(StableServerName),
-                    new UTF8Encoding(false)
-                );
+                File.WriteAllText(configPath, merged, new UTF8Encoding(false));
                 Debug.Log("[XY Bridge] VS Code MCP 配置已更新: " + configPath);
                 AssetDatabase.Refresh();
                 return true;
@@ -567,8 +592,6 @@ namespace Framework.XYEditor.Bridge
 
         private static string BuildVscodeMcpJson(string serverName)
         {
-            string script = EscapeJsonString(StableScript);
-            string python = EscapeJsonString(ResolvePythonCommand());
             return
                 "{"
                 + Environment.NewLine
@@ -576,32 +599,198 @@ namespace Framework.XYEditor.Bridge
                 + Environment.NewLine
                 + "    \""
                 + EscapeJsonString(serverName)
-                + "\": {"
-                + Environment.NewLine
-                + "      \"type\": \"stdio\","
-                + Environment.NewLine
-                + "      \"command\": \""
-                + python
-                + "\","
-                + Environment.NewLine
-                + "      \"args\": [\""
-                + script
-                + "\", \"--transport=stdio\"],"
-                + Environment.NewLine
-                + "      \"env\": {"
-                + Environment.NewLine
-                + "        \"PYTHONIOENCODING\": \"utf-8\","
-                + Environment.NewLine
-                + "        \"PYTHONUTF8\": \"1\""
-                + Environment.NewLine
-                + "      }"
-                + Environment.NewLine
-                + "    }"
+                + "\": "
+                + BuildVscodeServerEntry(4)
                 + Environment.NewLine
                 + "  }"
                 + Environment.NewLine
                 + "}"
                 + Environment.NewLine;
+        }
+
+        /// <summary>本工具的 VS Code server 条目（{type, command, args, env}），按给定缩进输出。</summary>
+        private static string BuildVscodeServerEntry(int indent)
+        {
+            string p0 = new string(' ', indent);
+            string p1 = new string(' ', indent + 2);
+            string p2 = new string(' ', indent + 4);
+            string script = EscapeJsonString(StableScript);
+            string python = EscapeJsonString(ResolvePythonCommand());
+            return
+                "{"
+                + Environment.NewLine
+                + p1 + "\"type\": \"stdio\"," + Environment.NewLine
+                + p1 + "\"command\": \"" + python + "\"," + Environment.NewLine
+                + p1 + "\"args\": [\"" + script + "\", \"--transport=stdio\"]," + Environment.NewLine
+                + p1 + "\"env\": {" + Environment.NewLine
+                + p2 + "\"PYTHONIOENCODING\": \"utf-8\"," + Environment.NewLine
+                + p2 + "\"PYTHONUTF8\": \"1\"" + Environment.NewLine
+                + p1 + "}" + Environment.NewLine
+                + p0 + "}";
+        }
+
+        /// <summary>
+        /// 把本工具的条目合并进已有的 .vscode/mcp.json：
+        ///   · 保留顶层除 servers 外的其它键（如 inputs）
+        ///   · 保留 servers 下用户自己的其它 server（原文保留）
+        ///   · 删除旧的 xybridge / xybridge_* 条目，再写入一条 xybridge
+        /// 解析失败（非对象 / 结构异常）时抛异常，由调用方保留原文件。
+        /// </summary>
+        private static string BuildMergedVscodeMcpJson(string existingJson, string serverName)
+        {
+            var root = FlatJson.Parse(StripJsonComments(existingJson ?? ""));
+
+            string serversRaw = "{}";
+            if (root.TryGetValue("servers", out object serversVal))
+            {
+                if (!(serversVal is string s) || !s.TrimStart().StartsWith("{"))
+                    throw new FormatException("\"servers\" 不是 JSON 对象");
+                serversRaw = s;
+            }
+            var servers = FlatJson.Parse(serversRaw);
+
+            var sb = new StringBuilder(1024);
+            sb.Append('{').Append(Environment.NewLine);
+
+            bool first = true;
+            foreach (var kv in root)
+            {
+                if (string.Equals(kv.Key, "servers", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!first)
+                    sb.Append(',').Append(Environment.NewLine);
+                first = false;
+                sb.Append("  ").Append(QuoteJson(kv.Key)).Append(": ").Append(JsonValueText(kv.Value));
+            }
+            if (!first)
+                sb.Append(',').Append(Environment.NewLine);
+
+            sb.Append("  \"servers\": {").Append(Environment.NewLine);
+            bool firstServer = true;
+            foreach (var kv in servers)
+            {
+                if (IsManagedServerName(kv.Key, serverName))
+                    continue;
+                if (!firstServer)
+                    sb.Append(',').Append(Environment.NewLine);
+                firstServer = false;
+                sb.Append("    ").Append(QuoteJson(kv.Key)).Append(": ").Append(JsonValueText(kv.Value));
+            }
+            if (!firstServer)
+                sb.Append(',').Append(Environment.NewLine);
+
+            sb.Append("    ")
+                .Append(QuoteJson(serverName))
+                .Append(": ")
+                .Append(BuildVscodeServerEntry(4))
+                .Append(Environment.NewLine)
+                .Append("  }")
+                .Append(Environment.NewLine)
+                .Append("}")
+                .Append(Environment.NewLine);
+            return sb.ToString();
+        }
+
+        private static bool IsManagedServerName(string name, string serverName)
+        {
+            if (string.IsNullOrEmpty(name))
+                return false;
+            return string.Equals(name, serverName, StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith(serverName + "_", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// FlatJson 对嵌套值保留原文、对字符串给出去转义后的文本。
+        /// 嵌套值（以 { 或 [ 开头）直接回写原文，其余按 JSON 字面量重新输出。
+        /// </summary>
+        private static string JsonValueText(object value)
+        {
+            if (value == null)
+                return "null";
+            if (value is bool b)
+                return b ? "true" : "false";
+            if (value is double d)
+                return d.ToString("R", CultureInfo.InvariantCulture);
+            string s = value as string ?? value.ToString();
+            string trimmed = s.Trim();
+            if (trimmed.Length > 0 && (trimmed[0] == '{' || trimmed[0] == '['))
+                return trimmed;
+            return QuoteJson(s);
+        }
+
+        /// <summary>去掉 JSONC 的 // 与 /* */ 注释（字符串内部不动），便于解析带注释的 mcp.json。</summary>
+        private static string StripJsonComments(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return "";
+            var sb = new StringBuilder(text.Length);
+            bool inStr = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (inStr)
+                {
+                    sb.Append(c);
+                    if (c == '\\' && i + 1 < text.Length)
+                        sb.Append(text[++i]);
+                    else if (c == '"')
+                        inStr = false;
+                    continue;
+                }
+                if (c == '"')
+                {
+                    inStr = true;
+                    sb.Append(c);
+                    continue;
+                }
+                if (c == '/' && i + 1 < text.Length && text[i + 1] == '/')
+                {
+                    while (i < text.Length && text[i] != '\n')
+                        i++;
+                    if (i < text.Length)
+                        sb.Append('\n');
+                    continue;
+                }
+                if (c == '/' && i + 1 < text.Length && text[i + 1] == '*')
+                {
+                    i += 2;
+                    while (i + 1 < text.Length && !(text[i] == '*' && text[i + 1] == '/'))
+                        i++;
+                    i++; // 停在 '/' 上，交给 for 的 i++ 跳过
+                    continue;
+                }
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>JSON 字符串字面量转义（含控制字符）。</summary>
+        private static string QuoteJson(string value)
+        {
+            string s = value ?? "";
+            var sb = new StringBuilder(s.Length + 2);
+            sb.Append('"');
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '"': sb.Append("\\\""); break;
+                    case '\\': sb.Append("\\\\"); break;
+                    case '\b': sb.Append("\\b"); break;
+                    case '\f': sb.Append("\\f"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default:
+                        if (c < 0x20)
+                            sb.Append("\\u").Append(((int)c).ToString("x4"));
+                        else
+                            sb.Append(c);
+                        break;
+                }
+            }
+            sb.Append('"');
+            return sb.ToString();
         }
 
         /// <summary>

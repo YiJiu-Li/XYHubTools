@@ -33,7 +33,8 @@ namespace YZJ.AnimationCreator
             string clipName,
             ClipType type,
             PhaseAnimationConfig cfg,
-            GameObject targetObject
+            GameObject targetObject,
+            bool isAppear
         )
         {
             if (targetObject == null || _template == null)
@@ -86,10 +87,10 @@ namespace YZJ.AnimationCreator
                 $"[AnimationClipBuilder] {clipName}: 共处理 {allRenderers.Count} 个 Renderer"
             );
 
-            // 控制子物体粒子系统的显示/隐藏
+            // 控制子物体粒子系统的显示/隐藏（出现/消失由调用方显式指定，不再依赖剪辑名拼音）
             if (_template.controlChildParticles)
             {
-                AddParticleSystemCurves(clip, targetObject, cfg, clipName.Contains("chuxian"));
+                AddParticleSystemCurves(clip, targetObject, cfg, isAppear);
             }
 
             return clip;

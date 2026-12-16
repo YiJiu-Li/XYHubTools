@@ -600,8 +600,8 @@ namespace YiJiu.UnityCopyApp
                             continue;
                         }
 
-                        string depAbs = Path.GetFullPath(Path.Combine(ProjectRoot, dep));
-                        if (!File.Exists(depAbs))
+                        string depAbs = ResolveAssetOrPackagePath(dep);
+                        if (string.IsNullOrEmpty(depAbs) || !File.Exists(depAbs))
                             continue;
                         if (IsSameOrInside(srcFull, depAbs))
                             continue; // 源目录内资源已经包含在复制计划中
@@ -702,8 +702,8 @@ namespace YiJiu.UnityCopyApp
                     }
                 }
 
-                string abs = Path.GetFullPath(Path.Combine(ProjectRoot, file));
-                if (!File.Exists(abs))
+                string abs = ResolveAssetOrPackagePath(file);
+                if (string.IsNullOrEmpty(abs) || !File.Exists(abs))
                     continue;
                 string relative = file.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
                     ? file.Substring("Assets/".Length)
@@ -757,7 +757,7 @@ namespace YiJiu.UnityCopyApp
             int skippedExisting = 0;
             int copyFailed = 0;
             var copied = new List<CopyEntry>(total);
-            var skippedDests = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var skippedMetas = new List<CopyEntry>();
 
             // ── 1. 复制文件 ──────────────────────────────────────────────
             for (int i = 0; i < total; i++)
@@ -765,21 +765,12 @@ namespace YiJiu.UnityCopyApp
                 ct.ThrowIfCancellationRequested();
                 CopyEntry entry = plan[i];
 
-                if (entry.IsMeta)
-                {
-                    string pairedAssetDest = entry.DestPath.Substring(0, entry.DestPath.Length - 5);
-                    if (skippedDests.Contains(pairedAssetDest))
-                    {
-                        skippedDests.Add(entry.DestPath);
-                        continue;
-                    }
-                }
-
                 if (!overwriteExisting && File.Exists(entry.DestPath))
                 {
                     skippedExisting++;
-                    skippedDests.Add(entry.DestPath);
-                    if (!entry.IsMeta)
+                    if (entry.IsMeta)
+                        skippedMetas.Add(entry);
+                    else
                         AddLog($"跳过已存在文件: {entry.DestPath}", LogType.Warning);
                     continue;
                 }
@@ -812,6 +803,9 @@ namespace YiJiu.UnityCopyApp
             }
 
             // ── 2. 为复制过来的 .meta 生成新 GUID 映射 ──────────────────
+            // 新复制出来的 .meta 分配新 GUID；被跳过的 .meta（目标已存在）保留目标现有 GUID，
+            // 并把源 GUID 映射到目标现有 GUID —— 否则本次新复制的文件仍引用源 GUID，
+            // 而目标里同名资源用的是另一次复制生成的新 GUID，会形成悬空引用。
             UpdateProgressAndStatus(0.62f, "生成新的 GUID 映射...");
             var guidMap = new Dictionary<string, string>(StringComparer.Ordinal);
             int metaWithoutGuid = 0;
@@ -829,14 +823,39 @@ namespace YiJiu.UnityCopyApp
                 if (!guidMap.ContainsKey(origGuid))
                     guidMap[origGuid] = Guid.NewGuid().ToString("N");
             }
+            int keptExistingGuid = 0;
+            foreach (CopyEntry entry in skippedMetas)
+            {
+                ct.ThrowIfCancellationRequested();
+                string origGuid = ReadMetaGuid(entry.SourcePath);
+                string existingGuid = ReadMetaGuid(entry.DestPath);
+                if (string.IsNullOrEmpty(origGuid) || string.IsNullOrEmpty(existingGuid))
+                {
+                    metaWithoutGuid++;
+                    continue;
+                }
+                if (string.Equals(origGuid, existingGuid, StringComparison.Ordinal))
+                    continue;
+                if (!guidMap.ContainsKey(origGuid))
+                {
+                    guidMap[origGuid] = existingGuid;
+                    keptExistingGuid++;
+                }
+            }
             if (metaWithoutGuid > 0)
                 AddLog($"有 {metaWithoutGuid} 个 .meta 未找到 guid 行，无法重新映射。", LogType.Warning);
-            AddLog($"需要重映射的 GUID 数量: {guidMap.Count}", LogType.Log, true);
+            AddLog(
+                $"需要重映射的 GUID 数量: {guidMap.Count}"
+                + (keptExistingGuid > 0 ? $"（其中 {keptExistingGuid} 个沿用目标已有 GUID）" : ""),
+                LogType.Log,
+                true
+            );
 
             // ── 3. 只在本次复制出的文件里替换 GUID 引用 ──────────────────
             UpdateProgressAndStatus(0.65f, "更新 GUID 引用...");
             int remappedFiles = 0;
             int binarySkipped = 0;
+            int nonUtf8Skipped = 0;
             for (int i = 0; i < copied.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -851,7 +870,15 @@ namespace YiJiu.UnityCopyApp
                         AddLog($"跳过二进制文件（无法改写其中的 GUID）: {Path.GetFileName(entry.DestPath)}");
                         continue;
                     }
-                    string content = File.ReadAllText(entry.DestPath);
+                    if (!TryReadUtf8Text(entry.DestPath, out string content, out bool hadBom))
+                    {
+                        nonUtf8Skipped++;
+                        AddLog(
+                            $"跳过非 UTF-8 文本文件（避免改写编码导致乱码）: {Path.GetFileName(entry.DestPath)}",
+                            LogType.Warning
+                        );
+                        continue;
+                    }
                     string updated = content;
                     foreach (var kv in guidMap)
                     {
@@ -860,7 +887,7 @@ namespace YiJiu.UnityCopyApp
                     }
                     if (!string.Equals(updated, content, StringComparison.Ordinal))
                     {
-                        File.WriteAllText(entry.DestPath, updated, new UTF8Encoding(false));
+                        File.WriteAllText(entry.DestPath, updated, new UTF8Encoding(hadBom));
                         remappedFiles++;
                         AddLog($"更新 GUID 引用: {Path.GetFileName(entry.DestPath)}");
                     }
@@ -881,7 +908,8 @@ namespace YiJiu.UnityCopyApp
                 + $"更新 GUID 引用文件 {remappedFiles} 个，重映射 GUID {guidMap.Count} 个"
                 + (skippedExisting > 0 ? $"，跳过已存在 {skippedExisting} 个" : "")
                 + (copyFailed > 0 ? $"，失败 {copyFailed} 个" : "")
-                + (binarySkipped > 0 ? $"，二进制跳过 {binarySkipped} 个" : ""),
+                + (binarySkipped > 0 ? $"，二进制跳过 {binarySkipped} 个" : "")
+                + (nonUtf8Skipped > 0 ? $"，非 UTF-8 跳过 {nonUtf8Skipped} 个" : ""),
                 LogType.Log,
                 true
             );
@@ -1083,6 +1111,87 @@ namespace YiJiu.UnityCopyApp
                 Debug.LogError($"读取 .meta 时出错: {metaPath}, {ex.Message}");
             }
             return null;
+        }
+
+        /// <summary>
+        /// 把 "Assets/..." 或 "Packages/<包名>/..." 资源路径解析为磁盘绝对路径。
+        /// 注册表包的物理位置在 Library/PackageCache/...，不在工程根 Packages/ 下，
+        /// 必须通过 PackageInfo.resolvedPath 解析，否则会被误判为文件不存在而跳过。
+        /// </summary>
+        private static string ResolveAssetOrPackagePath(string assetPath)
+        {
+            if (string.IsNullOrEmpty(assetPath))
+                return null;
+            if (assetPath.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = assetPath.Substring("Packages/".Length);
+                int slash = rest.IndexOf('/');
+                string packageName = slash > 0 ? rest.Substring(0, slash) : rest;
+                string inner = slash > 0 ? rest.Substring(slash + 1) : "";
+                try
+                {
+                    foreach (
+                        var package in UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages()
+                    )
+                    {
+                        if (
+                            package == null
+                            || !string.Equals(
+                                package.name,
+                                packageName,
+                                StringComparison.OrdinalIgnoreCase
+                            )
+                            || string.IsNullOrEmpty(package.resolvedPath)
+                        )
+                        {
+                            continue;
+                        }
+                        return Path.GetFullPath(
+                            Path.Combine(
+                                package.resolvedPath,
+                                inner.Replace('/', Path.DirectorySeparatorChar)
+                            )
+                        );
+                    }
+                }
+                catch (Exception)
+                {
+                    // 解析失败时回退到工程根下的 Packages/（嵌入式包）
+                }
+            }
+            return Path.GetFullPath(
+                Path.Combine(ProjectRoot, assetPath.Replace('/', Path.DirectorySeparatorChar))
+            );
+        }
+
+        /// <summary>
+        /// 按 UTF-8 严格解码读取文本（保留 BOM 信息）。非合法 UTF-8（例如 GBK 文本）返回 false，
+        /// 调用方应跳过改写，避免用 UTF-8 重写后把原文件编码破坏成乱码。
+        /// </summary>
+        private static bool TryReadUtf8Text(string filePath, out string text, out bool hadBom)
+        {
+            text = null;
+            hadBom = false;
+            byte[] bytes = File.ReadAllBytes(filePath);
+            int offset = 0;
+            if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            {
+                hadBom = true;
+                offset = 3;
+            }
+            try
+            {
+                text = new UTF8Encoding(false, true).GetString(
+                    bytes,
+                    offset,
+                    bytes.Length - offset
+                );
+                return true;
+            }
+            catch (DecoderFallbackException)
+            {
+                return false;
+            }
         }
 
         /// <summary>

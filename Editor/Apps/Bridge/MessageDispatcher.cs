@@ -169,18 +169,45 @@ namespace Framework.XYEditor.Bridge
                     //  Console
                     case "get_console_logs":
                     {
-                        ConsoleService.EnsureHooked();
+                        // 挂事件 + JsonUtility 都在主线程执行
                         int count;
                         int.TryParse(msg.message, out count);
-                        return YZJBridge.Ok(
-                            reqId,
-                            ConsoleService.GetRecent(count > 0 ? count : 50)
-                        );
+                        var tcs = new TaskCompletionSource<BridgeEnvelope>();
+                        YZJBridge.PostToMainThread(() =>
+                        {
+                            try
+                            {
+                                ConsoleService.EnsureHooked();
+                                tcs.SetResult(
+                                    YZJBridge.Ok(
+                                        reqId,
+                                        ConsoleService.GetRecent(count > 0 ? count : 50)
+                                    )
+                                );
+                            }
+                            catch (Exception ex)
+                            {
+                                tcs.SetException(ex);
+                            }
+                        });
+                        return await tcs.Task;
                     }
                     case "clear_console":
                     {
-                        ConsoleService.EnsureHooked();
-                        return YZJBridge.Ok(reqId, ConsoleService.Clear());
+                        var tcs = new TaskCompletionSource<BridgeEnvelope>();
+                        YZJBridge.PostToMainThread(() =>
+                        {
+                            try
+                            {
+                                ConsoleService.EnsureHooked();
+                                tcs.SetResult(YZJBridge.Ok(reqId, ConsoleService.Clear()));
+                            }
+                            catch (Exception ex)
+                            {
+                                tcs.SetException(ex);
+                            }
+                        });
+                        return await tcs.Task;
                     }
                     // ═══════════════════════════════════════════════════
                     //  Selection & Find
@@ -320,9 +347,24 @@ namespace Framework.XYEditor.Bridge
                     //  事件订阅（推 → 拉模型）
                     case "subscribe":
                     {
-                        YZJBridge.PostToMainThread(() => EventBus.EnsureHooked());
-                        string sub = EventBus.Subscribe(msg.message ?? "all");
-                        return YZJBridge.Ok(reqId, "{\"sub\":\"" + sub + "\"}");
+                        // 事件钩子只能在主线程挂接，等主线程执行完再返回，保证订阅语义确定
+                        var tcs = new TaskCompletionSource<BridgeEnvelope>();
+                        YZJBridge.PostToMainThread(() =>
+                        {
+                            try
+                            {
+                                EventBus.EnsureHooked();
+                                string sub = EventBus.Subscribe(msg.message ?? "all");
+                                tcs.SetResult(
+                                    YZJBridge.Ok(reqId, "{\"sub\":\"" + sub + "\"}")
+                                );
+                            }
+                            catch (Exception ex)
+                            {
+                                tcs.SetException(ex);
+                            }
+                        });
+                        return await tcs.Task;
                     }
                     case "unsubscribe":
                     {

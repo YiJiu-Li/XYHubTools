@@ -651,7 +651,7 @@ namespace Framework.XYEditor.TextureCompressor
                 }
                 if (addedHasHistory)
                 {
-                    _status += "\n注意：有贴图之前已被本工具覆盖压缩过（Library 中留有原件备份）；"
+                    _status += "\n注意：有贴图之前已被本工具覆盖压缩过（备份目录中留有原件备份）；"
                         + "再次压缩会以当前已压缩文件为输入，如需重压请先从备份恢复原件。";
                 }
             }
@@ -877,7 +877,11 @@ namespace Framework.XYEditor.TextureCompressor
                     throw inner ?? new Exception("未知错误");
                 }
                 if (task.IsCanceled)
-                    throw new OperationCanceledException();
+                {
+                    _progress = 0f;
+                    _status = "压缩已取消。";
+                    return;
+                }
 
                 TextureCompressionBatchResult result = task.Result;
                 if (session != _session)

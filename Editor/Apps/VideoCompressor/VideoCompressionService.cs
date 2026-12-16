@@ -166,12 +166,22 @@ namespace Framework.XYEditor.VideoCompressor
                         File.Replace(partialPath, request.OutputPath, null);
                     else
                         File.Move(partialPath, request.OutputPath);
+                    long outputBytes = new FileInfo(request.OutputPath).Length;
+                    bool larger = outputBytes >= inputBytes;
                     progress?.Report(new VideoCompressionProgress(1f, "压缩完成"));
                     return new VideoCompressionResult
                     {
                         OutputPath = request.OutputPath,
                         InputBytes = inputBytes,
-                        OutputBytes = new FileInfo(request.OutputPath).Length,
+                        OutputBytes = outputBytes,
+                        LargerThanInput = larger,
+                        Note = larger
+                            ? "压缩后文件没有变小（"
+                                + FormatMegabytes(inputBytes) + " → " + FormatMegabytes(outputBytes)
+                                + "）。视频重编码结果可能变大，如不需要请删除输出文件"
+                                + (request.OverwriteSource ? "（源文件已被替换，无法恢复）" : "")
+                                + "。"
+                            : null,
                     };
                 }
                 finally
@@ -180,6 +190,11 @@ namespace Framework.XYEditor.VideoCompressor
                         File.Delete(partialPath);
                 }
             }
+        }
+
+        private static string FormatMegabytes(long bytes)
+        {
+            return (bytes / (1024d * 1024d)).ToString("F2") + " MB";
         }
 
         private static string GetTemporaryDirectory(string inputPath)

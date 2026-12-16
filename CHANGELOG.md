@@ -5,6 +5,28 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.8.1] - 2026-12-17
+
+### 修复
+- MCP Bridge：`unity_set_property` 支持省略组件类型前缀（如 `Cube|m_LocalScale.x|2` 直接命中 Transform）；首段不是已知组件类型时回退为字段路径查找。
+- MCP Bridge：`get_console_logs` / `clear_console` / `subscribe` 的日志与事件挂载改为加锁并切到主线程执行，避免 socket 线程重复订阅；编译完成事件改用编译状态给出成功/失败摘要。
+- MCP Bridge：`.vscode/mcp.json` 改为合并写入（支持 JSONC 注释）：保留用户其它 MCP server 与顶层字段，只替换 `xybridge*` 条目；解析失败时保留原文件仅告警。
+- MCP Bridge：服务端改为流式分块读行，累计超过单行上限（16MB）立即断开，不再整行读入内存；连接写锁在异常时也会释放。
+- MCP Bridge：`unity_get_scene_graph` 增加 2000 对象上限并返回 `truncated` 标记；读取场景对象 tag 时对无效 tag 容错。
+- MCP Bridge：截图失败时不再泄漏临时 RenderTexture / 贴图，错误信息正确转义；自检面板运行标志异常时也能复位。
+- MCP Bridge：修复 `ShaderGraphService.LoadForWrite` 补全 `.shadergraph` 后缀的处理顺序。
+- GitPushWatcher：分支解析与推送检测（git 进程调用）全部移到后台线程，不再在主线程同步阻塞；git 进程超时后的读取线程回收更安全。
+- GitPushWatcher：通知面板对作者、分支、提交信息等来源字符串做富文本转义，避免特殊字符破坏排版。
+- GPU 噪声：域变形 / 噪声混合 / 渐变映射改为双 RenderTexture 交替读写，修复同一张 RT 同时作为输入与输出的问题。
+- 资源 GUID 重生成：`StartAssetEditing` 用 try/finally 保证 `StopAssetEditing` 一定执行；校验改为所有选中 GUID 均有效才算有效。
+- 材质动画：`BuildClip` 显式传入「出现/消失」标记，不再依赖动画名是否包含拼音 `chuxian`。
+- 模型材质导入：未找到贴图的警告改为每个材质汇总一条；备用贴图匹配增加名称分隔边界，避免前缀相同导致误配。
+- Pipeline 自升级：版本比较将缺少 `-xy.N` 补丁号的版本视为补丁 0（如 `1.2.3` → `1.2.3-xy.5` 判定为升级）。
+- 贴图压缩：对比窗口支持 BMP / TIFF（经内置 FFmpeg 转临时 PNG 后显示）；输入校验移入后台线程；取消任务不再弹出失败对话框；修正备份目录提示文案。
+- 资源复制（CopyApp）：目标已存在同名资源被跳过时，新副本中对它的引用改指向目标已有资源；注册表包（PackageCache）依赖可正确解析；GUID 替换使用严格 UTF-8 解码，非 UTF-8 文本跳过并警告。
+- Shader Library：下载路径拒绝 `..` 与绝对路径越界；HTTP 请求补充读写超时。
+- 视频压缩：压缩结果未变小时给出提示；Git 推送监听命令行参数转义按 Windows argv 规则处理；Profiler 清空改用 `ProfilerDriver.ClearAllFrames()`。
+
 ## [2.8.0] - 2026-12-16
 
 ### 修复

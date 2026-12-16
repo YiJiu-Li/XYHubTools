@@ -38,6 +38,13 @@ namespace Framework.XYEditor.Bridge
         internal static volatile bool IsPaused;
         internal static volatile string ActiveScenePath = "";
 
+        // ───────────────── 线程归属 ─────────────────
+        // 在静态构造（InitializeOnLoad，主线程）时记录；供事件挂接处判断是否可直接调 Unity API
+        private static readonly int _mainThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+
+        internal static bool IsMainThread =>
+            System.Threading.Thread.CurrentThread.ManagedThreadId == _mainThreadId;
+
         // ═══════════════════════════════════════════════════════════════
         //  生命周期
         // ═══════════════════════════════════════════════════════════════

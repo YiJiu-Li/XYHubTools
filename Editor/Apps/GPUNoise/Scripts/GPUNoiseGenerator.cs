@@ -373,53 +373,89 @@ namespace Framework.GPUNoise
             // 分派计算
             noiseComputeShader.Dispatch(kernel, threadGroups, threadGroups, 1);
 
-            // 应用后处理效果
-            ApplyPostProcessing(renderTexture);
-
-            return renderTexture;
+            // 应用后处理效果（可能切换到新的 RT，返回最终结果）
+            return ApplyPostProcessing(renderTexture);
         }
 
         /// <summary>
         /// 应用后处理效果（域变形、渐变映射、噪声混合）
+        /// 用两张 RT 做 ping-pong，避免把 _SourceTex 与 Result 绑到同一张贴图造成读写竞争。
+        /// 返回值可能不是传入的 renderTexture（奇数个 pass 时是新建的临时 RT），调用方用返回值。
         /// </summary>
-        private void ApplyPostProcessing(RenderTexture renderTexture)
+        private RenderTexture ApplyPostProcessing(RenderTexture renderTexture)
         {
             int threadGroups = Mathf.CeilToInt(resolution / 8.0f);
+            RenderTexture current = renderTexture;
+            RenderTexture other = null;
 
             // 1. 域变形 (Domain Warping)
             if (enableDomainWarp)
             {
-                noiseComputeShader.SetTexture(domainWarpKernel, "_SourceTex", renderTexture);
-                noiseComputeShader.SetTexture(domainWarpKernel, "Result", renderTexture);
+                if (other == null) other = CreateTempTarget();
+                noiseComputeShader.SetTexture(domainWarpKernel, "_SourceTex", current);
+                noiseComputeShader.SetTexture(domainWarpKernel, "Result", other);
                 noiseComputeShader.SetFloat("_WarpStrength", warpStrength);
                 noiseComputeShader.SetFloat("_WarpScale", warpScale);
                 noiseComputeShader.SetInt("_WarpIterations", warpIterations);
                 noiseComputeShader.SetInt("_Resolution", resolution);
                 noiseComputeShader.SetFloat("_Seed", seed);
                 noiseComputeShader.Dispatch(domainWarpKernel, threadGroups, threadGroups, 1);
+                SwapTargets(ref current, ref other);
             }
 
             // 2. 噪声混合 (Noise Blending)
             if (enableBlend && blendTexture != null)
             {
-                noiseComputeShader.SetTexture(noiseBlendKernel, "_SourceTex", renderTexture);
+                if (other == null) other = CreateTempTarget();
+                noiseComputeShader.SetTexture(noiseBlendKernel, "_SourceTex", current);
                 noiseComputeShader.SetTexture(noiseBlendKernel, "_BlendTex", blendTexture);
-                noiseComputeShader.SetTexture(noiseBlendKernel, "Result", renderTexture);
+                noiseComputeShader.SetTexture(noiseBlendKernel, "Result", other);
                 noiseComputeShader.SetFloat("_BlendFactor", blendFactor);
                 noiseComputeShader.SetInt("_BlendMode", (int)blendMode);
                 noiseComputeShader.SetInt("_Resolution", resolution);
                 noiseComputeShader.Dispatch(noiseBlendKernel, threadGroups, threadGroups, 1);
+                SwapTargets(ref current, ref other);
             }
 
             // 3. 渐变映射 (Gradient Mapping)
             if (enableGradientMap && gradientTexture != null)
             {
-                noiseComputeShader.SetTexture(gradientMapKernel, "_SourceTex", renderTexture);
+                if (other == null) other = CreateTempTarget();
+                noiseComputeShader.SetTexture(gradientMapKernel, "_SourceTex", current);
                 noiseComputeShader.SetTexture(gradientMapKernel, "_GradientTex", gradientTexture);
-                noiseComputeShader.SetTexture(gradientMapKernel, "Result", renderTexture);
+                noiseComputeShader.SetTexture(gradientMapKernel, "Result", other);
                 noiseComputeShader.SetInt("_Resolution", resolution);
                 noiseComputeShader.Dispatch(gradientMapKernel, threadGroups, threadGroups, 1);
+                SwapTargets(ref current, ref other);
             }
+
+            // 经过任意一次 pass 后，other 里放的是被淘汰的旧结果 RT，释放掉
+            if (other != null)
+            {
+                other.Release();
+                DestroyImmediate(other);
+            }
+            return current;
+        }
+
+        private RenderTexture CreateTempTarget()
+        {
+            RenderTexture rt = new RenderTexture(
+                resolution,
+                resolution,
+                0,
+                RenderTextureFormat.ARGB32
+            );
+            rt.enableRandomWrite = true;
+            rt.Create();
+            return rt;
+        }
+
+        private static void SwapTargets(ref RenderTexture a, ref RenderTexture b)
+        {
+            RenderTexture t = a;
+            a = b;
+            b = t;
         }
 
         /// <summary>

@@ -104,7 +104,7 @@ namespace Framework.XYEditor.Bridge
             ProfilerDriver.profileEditor = true;
             if (XyJ.Bool(a, "deep", false)) ProfilerDriver.deepProfiling = true;
             if (XyJ.Bool(a, "gpu", false)) ProfilerDriver.profileGPU = true;
-            if (XyJ.Bool(a, "reset", false)) ProfilerDriver.ResetHistory();
+            if (XyJ.Bool(a, "reset", false)) ProfilerDriver.ClearAllFrames();
             ProfilerDriver.enabled = true;
 
             var sb = new StringBuilder(320);

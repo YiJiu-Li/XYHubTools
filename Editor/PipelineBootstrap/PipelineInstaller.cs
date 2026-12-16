@@ -224,8 +224,10 @@ namespace XY.PipelineBootstrap
                 var comparison = int.Parse(currentMatch.Groups[i].Value).CompareTo(int.Parse(targetMatch.Groups[i].Value));
                 if (comparison != 0) return comparison < 0;
             }
-            if (!currentMatch.Groups[4].Success || !targetMatch.Groups[4].Success) return false;
-            return int.Parse(currentMatch.Groups[4].Value) < int.Parse(targetMatch.Groups[4].Value);
+            // 没有 -xy.N 后缀等价于 xy 补丁号 0，这样同主版本的补丁升级（如 1.2.3 → 1.2.3-xy.5）才会被判为更旧
+            var currentPatch = currentMatch.Groups[4].Success ? int.Parse(currentMatch.Groups[4].Value) : 0;
+            var targetPatch = targetMatch.Groups[4].Success ? int.Parse(targetMatch.Groups[4].Value) : 0;
+            return currentPatch < targetPatch;
         }
 
         // Explicit entry points for automation. Startup migration is limited to older archives

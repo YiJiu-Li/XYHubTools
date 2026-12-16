@@ -612,6 +612,8 @@ namespace Framework.XYEditor.VideoCompressor
                     "压缩完成：" + FormatBytes(item.Result.InputBytes) + " → "
                     + FormatBytes(item.Result.OutputBytes)
                 );
+                if (!string.IsNullOrEmpty(item.Result.Note))
+                    lines.Add(item.Result.Note);
                 lines.Add(ToDisplayPath(item.OutputPath));
             }
             else
@@ -631,6 +633,18 @@ namespace Framework.XYEditor.VideoCompressor
                 failures++;
                 lines.Add("失败：" + DisplayName(item.Item) + " — " + Clip(item.Error, 300));
             }
+
+            int largerCount = 0;
+            for (int i = 0; i < result.Items.Count; i++)
+            {
+                if (result.Items[i].Succeeded && result.Items[i].Result.LargerThanInput)
+                    largerCount++;
+            }
+            if (largerCount > 0)
+                lines.Add(
+                    "注意：" + largerCount + " 个结果没有比源文件更小（视频重编码可能变大），"
+                    + "如不需要请删除对应输出文件。"
+                );
 
             return string.Join("\n", lines.ToArray());
         }

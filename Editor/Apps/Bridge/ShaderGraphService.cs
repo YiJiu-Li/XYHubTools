@@ -669,6 +669,10 @@ namespace Framework.XYEditor.Bridge
             full = null;
             errorJson = null;
             string assetPath = Str(args, "path");
+            if (string.IsNullOrEmpty(assetPath)) { errorJson = Fail("缺少 path"); return false; }
+            // 与 op=create 一致：允许省略 .shadergraph 后缀，且必须在解析完整路径之前补全
+            if (!assetPath.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase))
+                assetPath += ".shadergraph";
             if (!TryFullPath(assetPath, out full, out string err)) { errorJson = Fail(err); return false; }
             if (!File.Exists(full)) { errorJson = Fail("文件不存在: " + assetPath); return false; }
 
@@ -686,9 +690,6 @@ namespace Framework.XYEditor.Bridge
                     return false;
                 }
             }
-
-            if (!assetPath.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase))
-                assetPath = assetPath.Substring(0, assetPath.Length - ".shadergraph".Length) + ".shadergraph";
 
             Snapshot(assetPath, full); // 改动前留底，供 op=undo 回滚
             try { graph = ShaderGraphApi.LoadGraph(full); }

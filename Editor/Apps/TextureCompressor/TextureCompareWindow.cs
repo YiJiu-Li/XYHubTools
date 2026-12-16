@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using UnityEditor;
 using UnityEngine;
@@ -62,17 +63,93 @@ namespace Framework.XYEditor.TextureCompressor
 
         private static Texture2D LoadTexture(string path)
         {
-            byte[] bytes = File.ReadAllBytes(path);
-            var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false);
-            if (!texture.LoadImage(bytes, false))
+            string tempPng = null;
+            try
             {
-                DestroyImmediate(texture);
+                string loadPath = path;
+                if (TextureCompressionCore.TryGetSourceFormat(path, out TextureSourceFormat format)
+                    && (format == TextureSourceFormat.Bmp || format == TextureSourceFormat.Tiff))
+                {
+                    // Texture2D.LoadImage 不支持 BMP / TIFF，先用包内 FFmpeg 转成临时 PNG
+                    tempPng = Path.Combine(
+                        Path.GetTempPath(),
+                        "xy_compare_" + Guid.NewGuid().ToString("N") + ".png"
+                    );
+                    if (!TryConvertToPng(path, tempPng))
+                        return null;
+                    loadPath = tempPng;
+                }
+
+                byte[] bytes = File.ReadAllBytes(loadPath);
+                var texture = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                if (!texture.LoadImage(bytes, false))
+                {
+                    DestroyImmediate(texture);
+                    return null;
+                }
+                texture.hideFlags = HideFlags.HideAndDontSave;
+                texture.wrapMode = TextureWrapMode.Clamp;
+                texture.filterMode = FilterMode.Point;
+                return texture;
+            }
+            catch (IOException)
+            {
                 return null;
             }
-            texture.hideFlags = HideFlags.HideAndDontSave;
-            texture.wrapMode = TextureWrapMode.Clamp;
-            texture.filterMode = FilterMode.Point;
-            return texture;
+            catch (UnauthorizedAccessException)
+            {
+                return null;
+            }
+            finally
+            {
+                if (tempPng != null)
+                {
+                    try
+                    {
+                        if (File.Exists(tempPng))
+                            File.Delete(tempPng);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
+
+        private static bool TryConvertToPng(string inputPath, string outputPath)
+        {
+            string ffmpeg = TextureCompressionService.ResolveFfmpegPath();
+            if (string.IsNullOrEmpty(ffmpeg) || !File.Exists(ffmpeg))
+                return false;
+
+            try
+            {
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = ffmpeg,
+                    Arguments = TextureCompressionCore.BuildFfmpegToPngArguments(inputPath, outputPath),
+                    WorkingDirectory = Path.GetDirectoryName(ffmpeg),
+                    UseShellExecute = false,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                };
+                using (var process = Process.Start(startInfo))
+                {
+                    if (process == null)
+                        return false;
+                    // 只重定向 stderr：ReadToEnd 阻塞到进程退出，不存在双管道死锁
+                    process.StandardError.ReadToEnd();
+                    if (!process.WaitForExit(15000))
+                    {
+                        try { process.Kill(); } catch (InvalidOperationException) { }
+                        return false;
+                    }
+                    return process.ExitCode == 0 && File.Exists(outputPath);
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         private void OnDisable()

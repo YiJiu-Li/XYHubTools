@@ -300,36 +300,48 @@ namespace Framework.XYEditor.Bridge
         {
             if (_testsRunning) return;
             _testsRunning = true;
-            _testResults.Clear();
-            SaveTestResults();
-
-            int skipped = 0;
-            foreach (var c in BridgeSelfTest.AllCases)
+            try
             {
-                // 破坏性用例默认跳过：它们会重新导入资源 / 刷新 AssetDatabase，
-                // 可能触发域重载打断本轮自检，反而看不到结果
-                if (c.Destructive && !_includeDestructive)
-                {
-                    skipped++;
-                    continue;
-                }
-                _testResults.Add(await BridgeSelfTest.RunOneAsync(c));
-                // 每个用例后立即落盘，万一中途域重载也能保住已完成的部分
+                _testResults.Clear();
                 SaveTestResults();
-            }
 
-            _testsRunning = false;
-            int passed = 0;
-            foreach (var r in _testResults)
-                if (r.Ok)
-                    passed++;
-            string msg = $"[Run All] {passed}/{_testResults.Count} passed";
-            if (skipped > 0)
-                msg += $"，跳过 {skipped} 个破坏性用例";
-            AddLog(msg);
-            UnityEngine.Debug.Log("[BridgeSelfTest] " + msg);
-            _showTests = true;
-            RequestPanelRepaint();
+                int skipped = 0;
+                foreach (var c in BridgeSelfTest.AllCases)
+                {
+                    // 破坏性用例默认跳过：它们会重新导入资源 / 刷新 AssetDatabase，
+                    // 可能触发域重载打断本轮自检，反而看不到结果
+                    if (c.Destructive && !_includeDestructive)
+                    {
+                        skipped++;
+                        continue;
+                    }
+                    _testResults.Add(await BridgeSelfTest.RunOneAsync(c));
+                    // 每个用例后立即落盘，万一中途域重载也能保住已完成的部分
+                    SaveTestResults();
+                }
+
+                int passed = 0;
+                foreach (var r in _testResults)
+                    if (r.Ok)
+                        passed++;
+                string msg = $"[Run All] {passed}/{_testResults.Count} passed";
+                if (skipped > 0)
+                    msg += $"，跳过 {skipped} 个破坏性用例";
+                AddLog(msg);
+                UnityEngine.Debug.Log("[BridgeSelfTest] " + msg);
+                _showTests = true;
+                RequestPanelRepaint();
+            }
+            catch (System.Exception ex)
+            {
+                AddLog("[Run All] 异常: " + ex.Message);
+                UnityEngine.Debug.LogException(ex);
+            }
+            finally
+            {
+                // 无论成功失败都要释放运行标志，否则按钮会永久失效
+                _testsRunning = false;
+            }
         }
 
         private async void RunSingleTest(int idx)
@@ -343,28 +355,39 @@ namespace Framework.XYEditor.Bridge
 
             if (_testsRunning) return;
             _testsRunning = true;
-            var result = await BridgeSelfTest.RunOneAsync(c);
-            _testsRunning = false;
-            bool replaced = false;
-            for (int i = 0; i < _testResults.Count; i++)
+            try
             {
-                if (_testResults[i].Idx == idx)
+                var result = await BridgeSelfTest.RunOneAsync(c);
+                bool replaced = false;
+                for (int i = 0; i < _testResults.Count; i++)
                 {
-                    _testResults[i] = result;
-                    replaced = true;
-                    break;
+                    if (_testResults[i].Idx == idx)
+                    {
+                        _testResults[i] = result;
+                        replaced = true;
+                        break;
+                    }
                 }
+                if (!replaced)
+                    _testResults.Add(result);
+
+                SaveTestResults();
+
+                string msg =
+                    $"[#{idx:00} {c.Name}] {(result.Ok ? "OK" : "FAIL")} {result.Detail} ({result.ElapsedMs:0}ms)";
+                AddLog(msg);
+                UnityEngine.Debug.Log("[BridgeSelfTest] " + msg);
+                RequestPanelRepaint();
             }
-            if (!replaced)
-                _testResults.Add(result);
-
-            SaveTestResults();
-
-            string msg =
-                $"[#{idx:00} {c.Name}] {(result.Ok ? "OK" : "FAIL")} {result.Detail} ({result.ElapsedMs:0}ms)";
-            AddLog(msg);
-            UnityEngine.Debug.Log("[BridgeSelfTest] " + msg);
-            RequestPanelRepaint();
+            catch (System.Exception ex)
+            {
+                AddLog($"[#{idx:00} {c.Name}] 异常: " + ex.Message);
+                UnityEngine.Debug.LogException(ex);
+            }
+            finally
+            {
+                _testsRunning = false;
+            }
         }
 
         private void DrawTestPanel()

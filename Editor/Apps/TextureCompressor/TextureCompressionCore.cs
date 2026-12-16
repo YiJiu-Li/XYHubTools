@@ -348,6 +348,22 @@ namespace Framework.XYEditor.TextureCompressor
                 + " -frames:v 1 -pix_fmt rgba64le -f framemd5 -";
         }
 
+        /// <summary>
+        /// 把贴图转成单帧 PNG。编辑器内置的 Texture2D.LoadImage 不支持 BMP / TIFF，
+        /// 对比查看时先用包内 FFmpeg 转成临时 PNG 再解码。
+        /// </summary>
+        public static string BuildFfmpegToPngArguments(string inputPath, string outputPath)
+        {
+            if (string.IsNullOrWhiteSpace(inputPath))
+                throw new ArgumentException("输入贴图路径不能为空。", nameof(inputPath));
+            if (string.IsNullOrWhiteSpace(outputPath))
+                throw new ArgumentException("输出贴图路径不能为空。", nameof(outputPath));
+            return "-hide_banner -loglevel error -nostdin -y -i "
+                + Quote(inputPath)
+                + " -frames:v 1 -an "
+                + Quote(outputPath);
+        }
+
         public static void GetLossyQualityRange(
             TextureLossyQuality quality,
             out int qualityMin,

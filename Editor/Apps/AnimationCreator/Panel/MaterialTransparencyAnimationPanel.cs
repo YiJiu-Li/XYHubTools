@@ -391,7 +391,7 @@ namespace YZJ
                 _specificMaterialIndex
             );
             string clipName = $"{go.name}_{phase}_{type}";
-            var clip = builder.BuildClip(clipName, type, cfg, go);
+            var clip = builder.BuildClip(clipName, type, cfg, go, phase == "chuxian");
 
             if (clip != null)
                 SaveClip(clip, clipName);
@@ -444,7 +444,7 @@ namespace YZJ
             foreach (ClipType type in enabledTypes)
             {
                 string appearName = $"{go.name}_chuxian_{type}";
-                var appearClip = builder.BuildClip(appearName, type, appearCfg, go);
+                var appearClip = builder.BuildClip(appearName, type, appearCfg, go, true);
                 if (appearClip != null)
                 {
                     string path = AssetDatabase.GenerateUniqueAssetPath(
@@ -455,7 +455,7 @@ namespace YZJ
                 }
 
                 string disappearName = $"{go.name}_xiaoshi_{type}";
-                var disappearClip = builder.BuildClip(disappearName, type, disappearCfg, go);
+                var disappearClip = builder.BuildClip(disappearName, type, disappearCfg, go, false);
                 if (disappearClip != null)
                 {
                     string path = AssetDatabase.GenerateUniqueAssetPath(

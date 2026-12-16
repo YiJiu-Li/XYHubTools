@@ -35,7 +35,7 @@ namespace Framework.XYEditor.GitPushWatcher
 
         // ── 状态 ──────────────────────────────────────────────────────────
         private static double s_nextCheckTime;
-        private static bool s_isFetching;
+        private static volatile bool s_isFetching;
         private static FileSystemWatcher s_fsWatcher;
         private static string s_watchedGitDir;
         private static readonly object s_lock = new object();
@@ -209,17 +209,28 @@ namespace Framework.XYEditor.GitPushWatcher
                 return;
             }
 
-            string branch = ResolveBranch();
             string remote = GitPushWatcherSettings.Remote;
+            string configuredBranch = GitPushWatcherSettings.Branch;
+            string lastSeenHash = GitPushWatcherSettings.LastSeenRemoteHash;
+            string lastSeenBranch = GitPushWatcherSettings.LastSeenBranch;
 
             s_isFetching = true;
             Log($"开始 git fetch {remote} --prune ...", LogLevel.Info);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
+                // git 子进程全部在后台线程执行，主线程只做状态更新与 UI 事件
+                string branch = ResolveBranchOnBackground(repoRoot, configuredBranch);
                 GitCommandResult fetchResult = RunGit(
                     repoRoot,
                     $"fetch {QuoteArg(remote)} --prune"
+                );
+                PushCheckResult detect = DetectPushOnBackground(
+                    repoRoot,
+                    branch,
+                    remote,
+                    lastSeenHash,
+                    lastSeenBranch
                 );
 
                 EnqueueMainThread(() =>
@@ -236,7 +247,7 @@ namespace Framework.XYEditor.GitPushWatcher
                         LastError = null;
                         Log("git fetch 完成", LogLevel.Info);
                     }
-                    DetectPush(repoRoot, branch, remote);
+                    ApplyDetectResult(detect);
                 });
             });
         }
@@ -254,20 +265,35 @@ namespace Framework.XYEditor.GitPushWatcher
                 return;
             }
 
-            string branch = ResolveBranch();
             string remote = GitPushWatcherSettings.Remote;
+            string configuredBranch = GitPushWatcherSettings.Branch;
+            string lastSeenHash = GitPushWatcherSettings.LastSeenRemoteHash;
+            string lastSeenBranch = GitPushWatcherSettings.LastSeenBranch;
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                EnqueueMainThread(() =>
-                {
-                    DetectPush(repoRoot, branch, remote);
-                });
+                string branch = ResolveBranchOnBackground(repoRoot, configuredBranch);
+                PushCheckResult detect = DetectPushOnBackground(
+                    repoRoot,
+                    branch,
+                    remote,
+                    lastSeenHash,
+                    lastSeenBranch
+                );
+                EnqueueMainThread(() => ApplyDetectResult(detect));
             });
         }
 
         // ── 检测推送核心逻辑 ──────────────────────────────────────────────
-        private static void DetectPush(string repoRoot, string branch, string remote)
+        //  ⚠ 只在后台线程调用：不得访问任何 Unity API（EditorPrefs / Application 等）
+        //  与主线程静态状态（LastFetchTime / LastSnapshot / 事件）。
+        private static PushCheckResult DetectPushOnBackground(
+            string repoRoot,
+            string branch,
+            string remote,
+            string lastSeenHash,
+            string lastSeenBranch
+        )
         {
             var remoteHashResult = RunGit(repoRoot, $"rev-parse {QuoteArg(remote)}/{QuoteArg(branch)}");
             string remoteHash = remoteHashResult.Ok ? (remoteHashResult.Stdout ?? "").Trim() : "";
@@ -304,15 +330,17 @@ namespace Framework.XYEditor.GitPushWatcher
                 }
             }
 
-            string lastHash = GitPushWatcherSettings.LastSeenRemoteHash;
-            string lastBranch = GitPushWatcherSettings.LastSeenBranch;
-            bool branchChanged = !string.Equals(lastBranch, branch, StringComparison.Ordinal);
+            bool branchChanged = !string.Equals(lastSeenBranch, branch, StringComparison.Ordinal);
             bool isNewPush =
                 behind > 0
                 && (
-                    (!string.IsNullOrEmpty(remoteHash) && remoteHash != lastHash)
+                    (!string.IsNullOrEmpty(remoteHash) && remoteHash != lastSeenHash)
                     || branchChanged
                 );
+
+            List<CommitEntry> commits = null;
+            if (behind > 0)
+                commits = FetchCommitDetails(repoRoot, localHash, remoteHash, behind);
 
             var snapshot = new GitStatusSnapshot
             {
@@ -322,47 +350,65 @@ namespace Framework.XYEditor.GitPushWatcher
                 RemoteHash = remoteHash,
                 Ahead = ahead,
                 Behind = behind,
-                LastFetchTime = LastFetchTime,
                 IsRepo = !string.IsNullOrEmpty(repoRoot),
                 NewCommitsSummary = logSummary,
             };
-            LastSnapshot = snapshot;
+
+            return new PushCheckResult
+            {
+                Snapshot = snapshot,
+                Branch = branch,
+                Remote = remote,
+                LocalHash = localHash,
+                RemoteHash = remoteHash,
+                Behind = behind,
+                LogSummary = logSummary,
+                Commits = commits,
+                IsNewPush = isNewPush,
+            };
+        }
+
+        // ── 把后台检测结果落到主线程状态 / UI 事件 ────────────────────────
+        private static void ApplyDetectResult(PushCheckResult res)
+        {
+            if (res == null || res.Snapshot == null)
+                return;
+
+            res.Snapshot.LastFetchTime = LastFetchTime;
+            LastSnapshot = res.Snapshot;
             EmitTick();
 
-            List<CommitEntry> commits = null;
-            if (behind > 0)
-                commits = FetchCommitDetails(repoRoot, localHash, remoteHash, behind);
+            if (!res.IsNewPush)
+                return;
 
-            if (isNewPush)
+            var evt = new PushEvent
             {
-                var evt = new PushEvent
-                {
-                    Branch = branch,
-                    Remote = remote,
-                    RemoteHash = remoteHash,
-                    LocalHash = localHash,
-                    CommitCount = behind,
-                    DetectedAt = DateTime.Now,
-                    Summary = logSummary,
-                    Commits = commits,
-                    PrimaryAuthor = commits != null && commits.Count > 0 ? commits[0].Author : "",
-                };
-                lock (s_lock)
-                {
-                    bool exists = s_history.Exists(
-                        e =>
-                            string.Equals(e.RemoteHash, evt.RemoteHash, StringComparison.Ordinal)
-                            && string.Equals(e.Branch, evt.Branch, StringComparison.Ordinal)
-                    );
-                    if (!exists)
-                        s_history.Insert(0, evt);
-                    if (s_history.Count > MAX_HISTORY)
-                        s_history.RemoveAt(s_history.Count - 1);
-                }
-                Log($"检测到 {behind} 个新 commit: {branch}", LogLevel.Info);
-                GitPushWatcherNotifier.ShowEvent(evt);
-                OnPushDetected?.Invoke(evt);
+                Branch = res.Branch,
+                Remote = res.Remote,
+                RemoteHash = res.RemoteHash,
+                LocalHash = res.LocalHash,
+                CommitCount = res.Behind,
+                DetectedAt = DateTime.Now,
+                Summary = res.LogSummary,
+                Commits = res.Commits,
+                PrimaryAuthor =
+                    res.Commits != null && res.Commits.Count > 0 ? res.Commits[0].Author : "",
+            };
+            lock (s_lock)
+            {
+                bool exists = s_history.Exists(
+                    e =>
+                        string.Equals(e.RemoteHash, evt.RemoteHash, StringComparison.Ordinal)
+                        && string.Equals(e.Branch, evt.Branch, StringComparison.Ordinal)
+                );
+                if (!exists)
+                    s_history.Insert(0, evt);
+                if (s_history.Count > MAX_HISTORY)
+                    s_history.RemoveAt(s_history.Count - 1);
             }
+            Log($"检测到 {res.Behind} 个新 commit: {res.Branch}", LogLevel.Info);
+            GitPushWatcherNotifier.ShowEvent(evt);
+            OnPushDetected?.Invoke(evt);
         }
 
         /// <summary>
@@ -570,19 +616,13 @@ namespace Framework.XYEditor.GitPushWatcher
             return "";
         }
 
-        private static string ResolveBranch()
+        private static string ResolveBranchOnBackground(string repoRoot, string configured)
         {
-            string configured = GitPushWatcherSettings.Branch;
             if (!string.IsNullOrWhiteSpace(configured))
                 return configured;
 
-            string repoRoot = s_cachedRepoRoot;
             if (string.IsNullOrEmpty(repoRoot))
-            {
-                EnsurePathsResolved();
-                repoRoot = s_cachedRepoRoot;
-            }
-            if (string.IsNullOrEmpty(repoRoot)) return "";
+                return "";
 
             var r = RunGit(repoRoot, "symbolic-ref --short HEAD");
             if (r.Ok && !string.IsNullOrWhiteSpace(r.Stdout))
@@ -621,14 +661,28 @@ namespace Framework.XYEditor.GitPushWatcher
 
                     string stdout = "";
                     string stderr = "";
-                    var stdoutThread = new Thread(() => stdout = proc.StandardOutput.ReadToEnd());
-                    var stderrThread = new Thread(() => stderr = proc.StandardError.ReadToEnd());
+                    var stdoutThread = new Thread(() =>
+                    {
+                        try { stdout = proc.StandardOutput.ReadToEnd(); }
+                        catch { /* 进程被 Kill / 流已释放 */ }
+                    });
+                    var stderrThread = new Thread(() =>
+                    {
+                        try { stderr = proc.StandardError.ReadToEnd(); }
+                        catch { /* 进程被 Kill / 流已释放 */ }
+                    });
+                    stdoutThread.IsBackground = true;
+                    stderrThread.IsBackground = true;
                     stdoutThread.Start();
                     stderrThread.Start();
 
                     if (!proc.WaitForExit(15000))
                     {
                         try { proc.Kill(); } catch { }
+                        // 等进程与读线程收尾，避免 using 释放流后读线程继续访问
+                        try { proc.WaitForExit(2000); } catch { }
+                        stdoutThread.Join(1000);
+                        stderrThread.Join(1000);
                         return new GitCommandResult { Ok = false, Stderr = "git 命令超时（15s）" };
                     }
 
@@ -649,11 +703,44 @@ namespace Framework.XYEditor.GitPushWatcher
             }
         }
 
+        /// <summary>
+        /// 按 Windows 命令行（CommandLineToArgvW / CRT）规则转义单个参数：
+        /// 反斜杠只在引号前需要加倍；末尾反斜杠在闭合引号前也要加倍。
+        /// 原来的实现把所有反斜杠都翻倍，路径里会多出反斜杠（含引号或尾部反斜杠时解析错误）。
+        /// </summary>
         private static string QuoteArg(string s)
         {
             if (string.IsNullOrEmpty(s)) return "\"\"";
-            if (s.IndexOfAny(new[] { ' ', '\t', '"', '\\' }) < 0) return s;
-            return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+            if (s.IndexOfAny(new[] { ' ', '\t', '"', '\n', '\v' }) < 0) return s;
+
+            var sb = new StringBuilder(s.Length + 8);
+            sb.Append('"');
+            int backslashes = 0;
+            foreach (char c in s)
+            {
+                if (c == '\\')
+                {
+                    backslashes++;
+                    continue;
+                }
+                if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                    continue;
+                }
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(c);
+            }
+            if (backslashes > 0)
+                sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
 
         // ── 日志转发 ──────────────────────────────────────────────────────
@@ -704,6 +791,20 @@ namespace Framework.XYEditor.GitPushWatcher
         public static void ClearHistory()
         {
             lock (s_lock) { s_history.Clear(); }
+        }
+
+        /// <summary>后台检测结果（跨线程传递，仅数据）</summary>
+        private sealed class PushCheckResult
+        {
+            public GitStatusSnapshot Snapshot;
+            public string Branch;
+            public string Remote;
+            public string LocalHash;
+            public string RemoteHash;
+            public int Behind;
+            public string LogSummary;
+            public List<CommitEntry> Commits;
+            public bool IsNewPush;
         }
     }
 

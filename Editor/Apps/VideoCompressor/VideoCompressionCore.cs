@@ -87,6 +87,11 @@ namespace Framework.XYEditor.VideoCompressor
         public string OutputPath;
         public long InputBytes;
         public long OutputBytes;
+
+        /// <summary>输出文件不小于源文件时为 true（视频重编码可能变大，仅提示，不阻止写入）。</summary>
+        public bool LargerThanInput;
+
+        public string Note;
     }
 
     public static class VideoCompressionCore

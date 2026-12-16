@@ -355,6 +355,7 @@ namespace YZJ
             );
 
             // 从模板获取贴图映射，为每个贴图属性查找匹配的贴图
+            var missingProperties = new List<string>();
             foreach (var mapping in template.texturePropertyMappings)
             {
                 string propertyName = mapping.shaderPropertyName;
@@ -378,6 +379,18 @@ namespace YZJ
                         $"<color=cyan>[ModelMaterialImporter]</color> 材质 {material.name} 分配贴图 {propertyName}: {texture.name}"
                     );
                 }
+                else
+                {
+                    missingProperties.Add(propertyName);
+                }
+            }
+
+            // 每个材质只汇总一条警告，避免映射多、贴图缺失时刷屏
+            if (missingProperties.Count > 0)
+            {
+                Debug.LogWarning(
+                    $"[ModelMaterialImporter] 材质 {materialName} 未找到贴图: {string.Join(", ", missingProperties)}"
+                );
             }
         }
 
@@ -441,19 +454,19 @@ namespace YZJ
                 }
             }
 
-            // 备用匹配：包含基础名且以后缀结尾
+            // 备用匹配：贴图名按 '_' 边界包含完整基础名且以 '_' + 后缀结尾（如 T_MoNiDian_DiZuo_m_ARM）。
+            // 加边界约束，避免 Cube 误配到 BigCube_m_ARM 这类包含关系的贴图。
             foreach (string texturePath in texturePaths)
             {
                 string textureName = Path.GetFileNameWithoutExtension(texturePath);
+                if (!ContainsNameToken(textureName, baseName))
+                    continue;
 
                 foreach (string suffix in suffixes)
                 {
                     string cleanSuffix = suffix.TrimStart('_');
 
-                    if (
-                        textureName.Contains(baseName, StringComparison.OrdinalIgnoreCase)
-                        && textureName.EndsWith(cleanSuffix, StringComparison.OrdinalIgnoreCase)
-                    )
+                    if (textureName.EndsWith("_" + cleanSuffix, StringComparison.OrdinalIgnoreCase))
                     {
                         Debug.Log(
                             $"<color=green>[ModelMaterialImporter]</color> 备用匹配成功: {textureName}"
@@ -465,10 +478,26 @@ namespace YZJ
                 }
             }
 
-            Debug.LogWarning(
-                $"<color=red>[ModelMaterialImporter]</color> 材质 {materialName} (基础名: {baseName}) 未找到匹配的贴图"
-            );
             return null;
+        }
+
+        /// <summary>name 是否按 '_' 边界包含完整 token（大小写不敏感）。</summary>
+        private static bool ContainsNameToken(string name, string token)
+        {
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(token))
+                return false;
+
+            int index = 0;
+            while ((index = name.IndexOf(token, index, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                bool startOk = index == 0 || name[index - 1] == '_';
+                int end = index + token.Length;
+                bool endOk = end == name.Length || name[end] == '_';
+                if (startOk && endOk)
+                    return true;
+                index = end;
+            }
+            return false;
         }
 
         /// <summary>

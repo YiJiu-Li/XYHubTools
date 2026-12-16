@@ -43,6 +43,7 @@ namespace Framework.XYEditor.ShaderLibrary
                 req.ContentType = "application/json";
                 req.Accept = "application/json";
                 req.Timeout = 15000;
+                req.ReadWriteTimeout = 30000;
 
                 if (!string.IsNullOrEmpty(token))
                     req.Headers["authorization"] = "Bearer " + token;
@@ -99,6 +100,7 @@ namespace Framework.XYEditor.ShaderLibrary
                 req.Method = "GET";
                 req.Accept = "application/octet-stream";
                 req.Timeout = 30000;
+                req.ReadWriteTimeout = 60000;
 
                 if (!string.IsNullOrEmpty(token))
                     req.Headers["authorization"] = "Bearer " + token;

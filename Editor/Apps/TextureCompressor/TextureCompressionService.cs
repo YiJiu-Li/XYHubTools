@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEditor.PackageManager;
@@ -78,36 +79,6 @@ namespace Framework.XYEditor.TextureCompressor
                 throw new FileNotFoundException("源贴图文件不存在。", request.InputPath);
             if (!TextureCompressionCore.TryGetSourceFormat(request.InputPath, out TextureSourceFormat format))
                 throw new IOException("仅支持 PNG / JPG / TGA / TIFF / BMP 贴图：" + request.InputPath);
-            if (!TextureCompressionCore.IsValidImageFile(request.InputPath, format))
-            {
-                try
-                {
-                    using (new FileStream(
-                        request.InputPath,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.ReadWrite | FileShare.Delete
-                    ))
-                    {
-                    }
-                }
-                catch (IOException exception)
-                {
-                    throw new IOException(
-                        "无法读取源贴图（可能被其他程序占用）：" + request.InputPath,
-                        exception
-                    );
-                }
-                catch (UnauthorizedAccessException exception)
-                {
-                    throw new IOException("没有权限读取源贴图：" + request.InputPath, exception);
-                }
-
-                throw new IOException(
-                    "源贴图不是有效的 " + TextureCompressionCore.GetFormatDisplayName(format)
-                    + " 文件：" + request.InputPath
-                );
-            }
 
             if (format == TextureSourceFormat.Jpeg)
             {
@@ -178,6 +149,10 @@ namespace Framework.XYEditor.TextureCompressor
                 }
             }
 
+            // 输入完整性校验可能很重（TGA 需要整图解码），必须留在后台线程里做，
+            // 不能放在 CompressAsync 返回 Task 之前的同步段，否则会卡住调用方（主线程）。
+            ValidateInputOrThrow(fullInputPath, format, out TgaImage decodedTga);
+
             bool overwritingOutput = request.Overwrite || request.OverwriteSource;
             long inputBytes = new FileInfo(fullInputPath).Length;
             string stagingDirectory = CreateStagingDirectory(fullInputPath);
@@ -235,6 +210,7 @@ namespace Framework.XYEditor.TextureCompressor
                         fullInputPath,
                         candidatePath,
                         format,
+                        decodedTga,
                         progress,
                         cancellationToken,
                         out usedLossy,
@@ -306,6 +282,48 @@ namespace Framework.XYEditor.TextureCompressor
             {
                 DeleteDirectoryQuietly(stagingDirectory);
             }
+        }
+
+        private static void ValidateInputOrThrow(
+            string fullInputPath,
+            TextureSourceFormat format,
+            out TgaImage decodedTga
+        )
+        {
+            decodedTga = null;
+            bool valid = format == TextureSourceFormat.Tga
+                ? TextureCompressionCore.TryDecodeTga(fullInputPath, out decodedTga)
+                : TextureCompressionCore.IsValidImageFile(fullInputPath, format);
+            if (valid)
+                return;
+
+            try
+            {
+                using (new FileStream(
+                    fullInputPath,
+                    FileMode.Open,
+                    FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete
+                ))
+                {
+                }
+            }
+            catch (IOException exception)
+            {
+                throw new IOException(
+                    "无法读取源贴图（可能被其他程序占用）：" + fullInputPath,
+                    exception
+                );
+            }
+            catch (UnauthorizedAccessException exception)
+            {
+                throw new IOException("没有权限读取源贴图：" + fullInputPath, exception);
+            }
+
+            throw new IOException(
+                "源贴图不是有效的 " + TextureCompressionCore.GetFormatDisplayName(format)
+                + " 文件：" + fullInputPath
+            );
         }
 
         private void ProducePngCandidate(
@@ -447,6 +465,7 @@ namespace Framework.XYEditor.TextureCompressor
             string fullInputPath,
             string candidatePath,
             TextureSourceFormat format,
+            TgaImage decodedOriginal,
             IProgress<TextureCompressionProgress> progress,
             CancellationToken cancellationToken,
             out bool usedLossy,
@@ -460,7 +479,19 @@ namespace Framework.XYEditor.TextureCompressor
             warning = false;
             note = null;
 
-            if (!TextureCompressionCore.TryReadRasterInfo(fullInputPath, format, out RasterInfo info))
+            RasterInfo info;
+            if (format == TextureSourceFormat.Tga && decodedOriginal != null)
+            {
+                info = new RasterInfo
+                {
+                    Width = decodedOriginal.Width,
+                    Height = decodedOriginal.Height,
+                    BitsPerPixel = decodedOriginal.HasTransparency ? 32 : 24,
+                    SamplesPerPixel = decodedOriginal.HasTransparency ? 4 : 3,
+                    HasAlpha = decodedOriginal.HasTransparency,
+                };
+            }
+            else if (!TextureCompressionCore.TryReadRasterInfo(fullInputPath, format, out info))
                 throw new IOException("无法解析贴图文件：" + fullInputPath);
 
             if (format == TextureSourceFormat.Bmp && request.Mode == TextureCompressionMode.Lossless)
@@ -556,7 +587,14 @@ namespace Framework.XYEditor.TextureCompressor
             }
 
             progress?.Report(new TextureCompressionProgress(0.7f, "正在校验像素一致性…"));
-            if (!VerifyLosslessRaster(fullInputPath, candidatePath, format, cancellationToken, out string verifyError))
+            if (!VerifyLosslessRaster(
+                fullInputPath,
+                candidatePath,
+                format,
+                decodedOriginal,
+                cancellationToken,
+                out string verifyError
+            ))
             {
                 DeleteFileQuietly(candidatePath);
                 throw new IOException("无损压缩像素校验失败，已保留原文件：" + verifyError);
@@ -567,6 +605,7 @@ namespace Framework.XYEditor.TextureCompressor
             string inputPath,
             string outputPath,
             TextureSourceFormat format,
+            TgaImage decodedOriginal,
             CancellationToken cancellationToken,
             out string error
         )
@@ -574,8 +613,14 @@ namespace Framework.XYEditor.TextureCompressor
             error = null;
             if (format == TextureSourceFormat.Tga)
             {
-                if (!TextureCompressionCore.TryDecodeTga(inputPath, out TgaImage original)
-                    || !TextureCompressionCore.TryDecodeTga(outputPath, out TgaImage candidate))
+                TgaImage original = decodedOriginal;
+                if (original == null
+                    && !TextureCompressionCore.TryDecodeTga(inputPath, out original))
+                {
+                    error = "无法解码 TGA 进行校验。";
+                    return false;
+                }
+                if (!TextureCompressionCore.TryDecodeTga(outputPath, out TgaImage candidate))
                 {
                     error = "无法解码 TGA 进行校验。";
                     return false;
@@ -770,9 +815,25 @@ namespace Framework.XYEditor.TextureCompressor
                 if (!Directory.Exists(directory))
                     return false;
 
-                string prefix = Path.GetFileNameWithoutExtension(fullInputPath) + ".";
-                string extension = Path.GetExtension(fullInputPath).ToLowerInvariant();
-                return Directory.GetFiles(directory, prefix + "*" + extension).Length > 0;
+                // 备份文件名固定为 <源名>.<yyyyMMdd-HHmmss-fff>-<6位hex><扩展名>，
+                // 精确匹配，避免 a.b.png 的备份被误判为 a.png 的历史。
+                string baseName = Path.GetFileNameWithoutExtension(fullInputPath);
+                string extension = Path.GetExtension(fullInputPath);
+                var pattern = new Regex(
+                    "^"
+                        + Regex.Escape(baseName)
+                        + @"\.\d{8}-\d{6}-\d{3}-[0-9a-f]{6}"
+                        + Regex.Escape(extension)
+                        + "$",
+                    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant
+                );
+                string[] files = Directory.GetFiles(directory);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    if (pattern.IsMatch(Path.GetFileName(files[i])))
+                        return true;
+                }
+                return false;
             }
             catch (IOException)
             {

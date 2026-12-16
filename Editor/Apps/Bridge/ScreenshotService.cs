@@ -46,7 +46,7 @@ namespace Framework.XYEditor.Bridge
             }
             catch (Exception ex)
             {
-                return "{\"error\":\"" + ex.Message.Replace("\"", "\\\"") + "\"}";
+                return "{\"error\":\"" + JsonEscape.String(ex.Message) + "\"}";
             }
             finally
             {
@@ -67,16 +67,13 @@ namespace Framework.XYEditor.Bridge
                 return null;
 
             var oldSize = gameView.position;
+            Texture2D tex = null;
             try
             {
                 gameView.position = new Rect(oldSize.x, oldSize.y, width, height);
                 gameView.Focus();
 
-                var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
-                var pixelRect = gameViewType.GetField(
-                    "m_Pos",
-                    BindingFlags.NonPublic | BindingFlags.Instance
-                );
+                tex = new Texture2D(width, height, TextureFormat.RGB24, false);
                 // Fallback: read from screen
                 var rect = gameView.position;
                 tex.ReadPixels(
@@ -86,6 +83,13 @@ namespace Framework.XYEditor.Bridge
                 );
                 tex.Apply();
                 return tex;
+            }
+            catch
+            {
+                // 读取失败时释放半成品贴图，避免泄漏
+                if (tex != null)
+                    UnityEngine.Object.DestroyImmediate(tex);
+                throw;
             }
             finally
             {
@@ -104,23 +108,34 @@ namespace Framework.XYEditor.Bridge
                 return null;
 
             var oldTargetTexture = camera.targetTexture;
+            RenderTexture rt = null;
+            Texture2D tex = null;
             try
             {
-                var rt = RenderTexture.GetTemporary(width, height, 24);
+                rt = RenderTexture.GetTemporary(width, height, 24);
                 camera.targetTexture = rt;
                 camera.Render();
 
-                var tex = new Texture2D(width, height, TextureFormat.RGB24, false);
+                tex = new Texture2D(width, height, TextureFormat.RGB24, false);
                 RenderTexture.active = rt;
                 tex.ReadPixels(new Rect(0, 0, width, height), 0, 0);
                 tex.Apply();
-                RenderTexture.active = null;
-                RenderTexture.ReleaseTemporary(rt);
-                return tex;
+                var result = tex;
+                tex = null; // 成功返回，所有权交给调用方
+                return result;
+            }
+            catch
+            {
+                if (tex != null)
+                    UnityEngine.Object.DestroyImmediate(tex);
+                throw;
             }
             finally
             {
+                RenderTexture.active = null;
                 camera.targetTexture = oldTargetTexture;
+                if (rt != null)
+                    RenderTexture.ReleaseTemporary(rt);
             }
         }
 
@@ -162,7 +177,7 @@ namespace Framework.XYEditor.Bridge
                 }
                 System.IO.File.WriteAllBytes(path, png);
                 return "{\"ok\":true,\"path\":\""
-                    + path.Replace("\\", "\\\\").Replace("\"", "\\\"")
+                    + JsonEscape.String(path)
                     + "\",\"width\":"
                     + tex.width
                     + ",\"height\":"
@@ -171,7 +186,7 @@ namespace Framework.XYEditor.Bridge
             }
             catch (Exception ex)
             {
-                return "{\"error\":\"" + ex.Message.Replace("\"", "\\\"") + "\"}";
+                return "{\"error\":\"" + JsonEscape.String(ex.Message) + "\"}";
             }
             finally
             {

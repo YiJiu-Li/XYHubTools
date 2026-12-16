@@ -41,6 +41,7 @@ namespace Framework.XYEditor.Bridge
         private static readonly Queue<EventItem> _queue = new Queue<EventItem>(64);
         private const int MaxQueue = 200;
         private static bool _hooked;
+        private static readonly object _hookLock = new object();
 
         [Serializable]
         public class EventItem
@@ -55,13 +56,24 @@ namespace Framework.XYEditor.Bridge
         {
             if (_hooked)
                 return;
-            _hooked = true;
-            ConsoleService.EnsureHooked();
-            ConsoleService.OnNewEntry += OnConsoleEntry;
-            CompilationPipeline.compilationFinished += OnCompileFinished;
-            EditorSceneManager.sceneOpened += OnSceneOpened;
-            EditorSceneManager.sceneSaved += OnSceneSaved;
-            EditorSceneManager.newSceneCreated += OnNewScene;
+            // 下面挂的都是 Unity 主线程事件：socket 线程调用时转投主线程，避免跨线程订阅
+            if (!YZJBridge.IsMainThread)
+            {
+                YZJBridge.PostToMainThread(EnsureHooked);
+                return;
+            }
+            lock (_hookLock)
+            {
+                if (_hooked)
+                    return;
+                _hooked = true;
+                ConsoleService.EnsureHooked();
+                ConsoleService.OnNewEntry += OnConsoleEntry;
+                CompilationPipeline.compilationFinished += OnCompileFinished;
+                EditorSceneManager.sceneOpened += OnSceneOpened;
+                EditorSceneManager.sceneSaved += OnSceneSaved;
+                EditorSceneManager.newSceneCreated += OnNewScene;
+            }
         }
 
         // ── 订阅控制 ──
@@ -122,7 +134,7 @@ namespace Framework.XYEditor.Bridge
         // ── 拉取（带可选超时毫秒） ──
         public static string Poll(int timeoutMs, int maxItems)
         {
-            EnsureHooked();
+            // 钩子由 Subscribe 在主线程挂好；这里不再触碰 Unity API（Poll 常在 socket 线程执行）
             if (maxItems <= 0 || maxItems > MaxQueue)
                 maxItems = 50;
             if (timeoutMs < 0)
@@ -193,25 +205,21 @@ namespace Framework.XYEditor.Bridge
         {
             if ((_sub & Sub.Compile) == 0)
                 return;
-            string summary;
+            // compilationFinished 的参数类型没有可用的错误计数（旧实现反射 messageCount/errorCount 恒为 null）。
+            // 编译失败标志由 EditorUtility.scriptCompilationFailed 给出，语义准确。
+            bool failed = false;
             try
             {
-                // result 是 CompilationResults；用反射取 messages 数
-                var t = result.GetType();
-                var msgCount = t.GetProperty("messageCount")?.GetValue(result);
-                var errors = t.GetProperty("errorCount")?.GetValue(result);
-                summary = $"compile finished: {msgCount} msgs, {errors} errors";
+                failed = EditorUtility.scriptCompilationFailed;
             }
-            catch
-            {
-                summary = "compile finished";
-            }
+            catch { }
+            string summary = failed ? "compile failed" : "compile succeeded";
 
             Enqueue(
                 new EventItem
                 {
                     type = EVT_COMPILE,
-                    level = "info",
+                    level = failed ? "error" : "info",
                     message = summary,
                     ts_ms = NowMs(),
                 }

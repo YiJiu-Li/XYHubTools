@@ -606,10 +606,11 @@ namespace Framework.XYEditor.ShaderLibrary
                 string localRel = _preserveStructure
                     ? serverPath
                     : Path.GetFileName(serverPath);
-                string localAbs = Path.Combine(
-                    absTarget,
-                    localRel.Replace('/', Path.DirectorySeparatorChar)
-                );
+                if (!TryResolveInside(absTarget, localRel, out string localAbs))
+                {
+                    _downloadLog.Add($"⚠️ 跳过非法路径（超出目标目录）：{serverPath}");
+                    continue;
+                }
                 string localMetaAbs = localAbs + ".meta";
                 string localGuid = null;
                 if (File.Exists(localMetaAbs))
@@ -663,10 +664,12 @@ namespace Framework.XYEditor.ShaderLibrary
                 if (kvp.Key.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
                     continue;
                 string localRel = _preserveStructure ? kvp.Key : Path.GetFileName(kvp.Key);
-                string localAbs = Path.Combine(
-                    absTarget,
-                    localRel.Replace('/', Path.DirectorySeparatorChar)
-                );
+                if (!TryResolveInside(absTarget, localRel, out string localAbs))
+                {
+                    _downloadLog.Add($"❌ 跳过非法路径（超出目标目录）：{kvp.Key}");
+                    failed++;
+                    continue;
+                }
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(localAbs));
@@ -813,6 +816,37 @@ namespace Framework.XYEditor.ShaderLibrary
         }
 
         // ── #include 与 GUID 解析 ────────────────────────────────────────
+
+        /// <summary>
+        /// 把服务端返回的相对路径解析到目标目录内，并拒绝 ".."、绝对路径等越界路径。
+        /// </summary>
+        private static bool TryResolveInside(string root, string relative, out string fullPath)
+        {
+            fullPath = null;
+            if (string.IsNullOrEmpty(root) || string.IsNullOrEmpty(relative))
+                return false;
+            try
+            {
+                string rootFull = Path.GetFullPath(root)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string combined = Path.GetFullPath(
+                    Path.Combine(rootFull, relative.Replace('/', Path.DirectorySeparatorChar))
+                );
+                if (
+                    !combined.StartsWith(
+                        rootFull + Path.DirectorySeparatorChar,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                )
+                    return false;
+                fullPath = combined;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
 
         private static string ExtractMetaGuid(string metaContent)
         {

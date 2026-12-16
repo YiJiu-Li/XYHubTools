@@ -432,6 +432,13 @@ namespace Framework.XYEditor.Tools
                     {
                         string path = AssetDatabase.GUIDToAssetPath("b8e55ac7c58e00c489f5f56ab9eac946");
                         if (string.IsNullOrEmpty(path))
+                        {
+                            // GUID 被重新生成过时，按文件名兜底查找
+                            string[] found = AssetDatabase.FindAssets("GesturePlayground t:Scene");
+                            if (found.Length > 0)
+                                path = AssetDatabase.GUIDToAssetPath(found[0]);
+                        }
+                        if (string.IsNullOrEmpty(path))
                             _notice = "未找到 GesturePlayground 演示场景";
                         else if (UnityEditor.SceneManagement.EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo())
                             UnityEditor.SceneManagement.EditorSceneManager.OpenScene(path);

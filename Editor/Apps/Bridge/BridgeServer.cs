@@ -38,6 +38,8 @@ namespace Framework.XYEditor.Bridge
         private const int SchemaVersion = 2;
 
         private const int TextReaderWriterBufferSize = 16 * 1024;
+        /// <summary>单条请求信封的最大长度（字符）。正常请求远小于此值，防止异常/恶意输入撑爆内存。</summary>
+        private const int MaxEnvelopeLineLength = 16 * 1024 * 1024;
         private const string LoopbackHost = "127.0.0.1";
 
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
@@ -377,22 +379,60 @@ namespace Framework.XYEditor.Bridge
                         writer
                     );
 
-                    while (!ct.IsCancellationRequested)
+                    // 按块读字符流并自行切行：超长行在累计到上限时立即断开，
+                    // 而不是像 ReadLineAsync 那样先把整行读进内存再检查长度。
+                    char[] readBuffer = new char[4096];
+                    var lineBuilder = new StringBuilder(512);
+                    bool overLimit = false;
+                    while (!ct.IsCancellationRequested && !overLimit)
                     {
-                        string line = await reader.ReadLineAsync();
-                        if (line == null)
+                        int read = await reader.ReadAsync(readBuffer, 0, readBuffer.Length);
+                        if (read <= 0)
+                        {
+                            // EOF：把不带换行结尾的残留内容也当一行处理
+                            if (lineBuilder.Length > 0)
+                            {
+                                string tail = lineBuilder.ToString().TrimEnd('\r');
+                                if (!string.IsNullOrWhiteSpace(tail))
+                                    _ = ProcessIncomingLineAsync(tail, writer);
+                            }
                             break;
-                        if (string.IsNullOrWhiteSpace(line))
-                            continue;
-                        _ = ProcessIncomingLineAsync(line, writer);
-                    }
+                        }
 
-                    StreamWriter dropped;
-                    _connections.TryRemove(client, out dropped);
-                    // 等待可能仍在进行的写入完成，避免随后 Dispose(writer/stream)
-                    // 与并发写冲突；获取后立即释放，等价于同步等待写锁空闲
-                    await WriteLock.WaitAsync();
-                    WriteLock.Release();
+                        for (int i = 0; i < read; i++)
+                        {
+                            char c = readBuffer[i];
+                            if (c == '\n')
+                            {
+                                string line = lineBuilder.ToString().TrimEnd('\r');
+                                lineBuilder.Clear();
+                                if (string.IsNullOrWhiteSpace(line))
+                                    continue;
+                                if (line.Length > MaxEnvelopeLineLength)
+                                {
+                                    Debug.LogError(
+                                        "[XY Bridge] 请求过长，已断开连接：" + line.Length + " 字符"
+                                    );
+                                    overLimit = true;
+                                    break;
+                                }
+                                _ = ProcessIncomingLineAsync(line, writer);
+                                continue;
+                            }
+
+                            lineBuilder.Append(c);
+                            if (lineBuilder.Length > MaxEnvelopeLineLength)
+                            {
+                                Debug.LogError(
+                                    "[XY Bridge] 请求过长，已断开连接：超过 "
+                                        + MaxEnvelopeLineLength
+                                        + " 字符"
+                                );
+                                overLimit = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             catch (IOException) { }
@@ -405,6 +445,15 @@ namespace Framework.XYEditor.Bridge
             {
                 StreamWriter dropped;
                 _connections.TryRemove(client, out dropped);
+                // 等待可能仍在进行的写入完成，避免随后 Dispose(writer/stream) 与并发写冲突。
+                // 必须放在 finally：异常断开（catch 分支）时同样要等写锁，否则 in-flight 响应
+                // 会在 writer 被释放后继续写，触发 ObjectDisposedException。
+                try
+                {
+                    await WriteLock.WaitAsync();
+                    WriteLock.Release();
+                }
+                catch (ObjectDisposedException) { }
                 // 只有所有连接都断开时才取消进行中的 execute_code：多连接下，
                 // 一条临时探测连接断开不该打断另一条连接正在跑的代码。
                 if (_connections.IsEmpty)

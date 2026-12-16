@@ -240,7 +240,8 @@ namespace Framework.XYEditor.Bridge
             {
                 path = path,
                 active = go.activeInHierarchy,
-                tag = go.tag,
+                // 场景里引用了未注册的 tag 时 go.tag 会抛 UnityException，单对象容错
+                tag = SafeTag(go),
                 layer = go.layer,
                 componentCount = all.Length,
                 // 用官方计数做交叉校验：两个口径不一致时，规则里以 missingScripts 为准
@@ -322,7 +323,19 @@ namespace Framework.XYEditor.Bridge
             }
 
             string embedded = Path.Combine(Application.dataPath, "XYHubTools", "Agent~", "rules");
-            return Directory.Exists(embedded) ? embedded : embedded;
+            return embedded;
+        }
+
+        private static string SafeTag(GameObject go)
+        {
+            try
+            {
+                return go.tag;
+            }
+            catch
+            {
+                return "";
+            }
         }
     }
 }

@@ -203,10 +203,10 @@ namespace Framework.XYEditor.GitPushWatcher
             // ── 主体：分支 + 提交数 + 检出时间 ───────────────────────────
             string authorTag = string.IsNullOrEmpty(_event.PrimaryAuthor)
                 ? ""
-                : $"   作者 <b>{_event.PrimaryAuthor}</b>";
+                : $"   作者 <b>{Esc(_event.PrimaryAuthor)}</b>";
             string body =
-                $"<b>{_event.Remote}/{_event.Branch}</b>  领先本地 <b>{_event.CommitCount}</b> 个 commit{authorTag}\n"
-                + $"最新: <color=#7fbfff>{_event.ShortHash}</color>   检出: {DateTime.Now:HH:mm:ss}";
+                $"<b>{Esc(_event.Remote)}/{Esc(_event.Branch)}</b>  领先本地 <b>{_event.CommitCount}</b> 个 commit{authorTag}\n"
+                + $"最新: <color=#7fbfff>{Esc(_event.ShortHash)}</color>   检出: {DateTime.Now:HH:mm:ss}";
             float bodyH = _bodyStyle.CalcHeight(new GUIContent(body), w);
             GUI.Label(new Rect(pad, y, w, bodyH), body, _bodyStyle);
             y += bodyH + 6;
@@ -247,7 +247,7 @@ namespace Framework.XYEditor.GitPushWatcher
                 {
                     string line = lines[i].TrimEnd();
                     if (line.Length > 70) line = line.Substring(0, 70) + "...";
-                    sb.AppendLine("• " + line);
+                    sb.AppendLine("• " + Esc(line));
                 }
                 GUI.Label(new Rect(0, 0, w - 16, n * 16f + 4f), sb.ToString(), _metaStyle);
                 GUI.EndScrollView();
@@ -293,25 +293,33 @@ namespace Framework.XYEditor.GitPushWatcher
             // 第 1 行: hash + 时间   ~14
             // 第 2 行: 作者         ~14
             // 第 3 行: subject（可换行）~ CalcHeight
-            float subjectH = _subjectStyle.CalcHeight(new GUIContent(c.Subject ?? ""), w);
+            float subjectH = _subjectStyle.CalcHeight(new GUIContent(Esc(c.Subject ?? "")), w);
             return 14f + 14f + subjectH + 4f;
         }
 
         private void DrawCommitRow(CommitEntry c, float x, float y, float w)
         {
             // 第 1 行：hash + 时间
-            string line1 = $"<b>{c.ShortHash}</b>   <color=#888888>{c.DisplayTime}</color>";
+            string line1 = $"<b>{Esc(c.ShortHash)}</b>   <color=#888888>{c.DisplayTime}</color>";
             GUI.Label(new Rect(x, y, w, 14), line1, _metaStyle);
 
             // 第 2 行：作者
             string author = string.IsNullOrEmpty(c.AuthorEmail)
-                ? c.DisplayAuthor
-                : $"{c.DisplayAuthor} <color=#888888>&lt;{c.AuthorEmail}&gt;</color>";
+                ? Esc(c.DisplayAuthor)
+                : $"{Esc(c.DisplayAuthor)} <color=#888888>&lt;{Esc(c.AuthorEmail)}&gt;</color>";
             GUI.Label(new Rect(x, y + 14, w, 14), author, _metaStyle);
 
-            // 第 3 行：subject
-            float subjectH = _subjectStyle.CalcHeight(new GUIContent(c.Subject ?? ""), w);
-            GUI.Label(new Rect(x, y + 28, w, subjectH), c.Subject ?? "", _subjectStyle);
+            // 第 3 行：subject（提交信息可能含 < > &，富文本样式下必须转义）
+            string subject = Esc(c.Subject ?? "");
+            float subjectH = _subjectStyle.CalcHeight(new GUIContent(subject), w);
+            GUI.Label(new Rect(x, y + 28, w, subjectH), subject, _subjectStyle);
+        }
+
+        /// <summary>富文本转义：作者/分支/提交标题来自 git 仓库，可能包含 &lt; &gt; &amp;。</summary>
+        private static string Esc(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
         }
     }
 }

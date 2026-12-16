@@ -249,19 +249,18 @@ namespace Framework.XYEditor.Bridge
                     + EscapeJson(targetName)
                     + "\"}";
 
-            // 解析 "ComponentType.field..." 前缀，缩小查找范围
+            // 解析 "ComponentType.field..." 前缀，缩小查找范围。
+            // 注意：字段名本身可能含 '.'（如 m_LocalScale.x），若首段不是已知组件类型，
+            // 则把整段 propPath 当字段路径处理，而不是直接报 component type not found。
             Type wantedType = null;
             string fieldPath = propPath;
             int dot = propPath.IndexOf('.');
             if (dot > 0)
             {
                 string typeName = propPath.Substring(0, dot).Trim();
-                fieldPath = propPath.Substring(dot + 1).Trim();
                 wantedType = ResolveComponentType(typeName);
-                if (wantedType == null)
-                    return "{\"error\":\"component type not found: "
-                        + EscapeJson(typeName)
-                        + "\"}";
+                if (wantedType != null)
+                    fieldPath = propPath.Substring(dot + 1).Trim();
             }
 
             var components = go.GetComponents<Component>();

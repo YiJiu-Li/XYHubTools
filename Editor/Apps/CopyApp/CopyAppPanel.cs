@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Framework.XYEditor;
@@ -40,9 +41,12 @@ namespace YiJiu.UnityCopyApp
         private string singleFileDestinationPath = "";
         private bool includeCodes = false;
         private bool includePackages = false;
+        private bool includeDependencies = true;
+        private bool overwriteExisting = false;
 
-        // ── 重绘回调 ──────────────────────────────────────────────────────
+        // ── 重绘回调 / 主线程上下文 ───────────────────────────────────────
         private readonly Action _repaint;
+        private SynchronizationContext _mainThreadContext;
 
         // ── 日志条目 ──────────────────────────────────────────────────────
         private class LogEntry
@@ -50,6 +54,15 @@ namespace YiJiu.UnityCopyApp
             public string message;
             public Color color = Color.white;
             public DateTime timestamp = DateTime.Now;
+        }
+
+        /// <summary>一个待复制的文件（源路径与目标路径均为绝对路径）。</summary>
+        private sealed class CopyEntry
+        {
+            public string SourcePath;
+            public string DestPath;
+            public bool IsMeta;
+            public bool FromDependency;
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -75,6 +88,8 @@ namespace YiJiu.UnityCopyApp
                 );
             includeCodes = EditorPrefs.GetBool("UnityCopyApp_IncludeCodes", false);
             includePackages = EditorPrefs.GetBool("UnityCopyApp_IncludePackages", false);
+            includeDependencies = EditorPrefs.GetBool("UnityCopyApp_IncludeDependencies", true);
+            overwriteExisting = EditorPrefs.GetBool("UnityCopyApp_OverwriteExisting", false);
         }
 
         /// <summary>停用时调用：保存 EditorPrefs 并取消任务</summary>
@@ -85,6 +100,8 @@ namespace YiJiu.UnityCopyApp
             EditorPrefs.SetString("UnityCopyApp_SingleFileDestPath", singleFileDestinationPath);
             EditorPrefs.SetBool("UnityCopyApp_IncludeCodes", includeCodes);
             EditorPrefs.SetBool("UnityCopyApp_IncludePackages", includePackages);
+            EditorPrefs.SetBool("UnityCopyApp_IncludeDependencies", includeDependencies);
+            EditorPrefs.SetBool("UnityCopyApp_OverwriteExisting", overwriteExisting);
 
             cancellationTokenSource?.Cancel();
             cancellationTokenSource = null;
@@ -123,21 +140,29 @@ namespace YiJiu.UnityCopyApp
                 {
                     if (currentMode == CopyMode.Directory)
                     {
-                        if (
-                            string.IsNullOrEmpty(sourcePath)
-                            || string.IsNullOrEmpty(destinationPath)
-                        )
+                        if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(destinationPath))
                         {
                             EditorUtility.DisplayDialog("错误", "请选择源目录和目标目录", "确定");
                             return;
                         }
-                        if (!System.IO.Directory.Exists(sourcePath))
+                        string srcAbs = ResolvePath(sourcePath);
+                        string dstAbs = ResolvePath(destinationPath);
+                        if (!Directory.Exists(srcAbs))
                         {
-                            EditorUtility.DisplayDialog("错误", "源目录不存在", "确定");
+                            EditorUtility.DisplayDialog("错误", "源目录不存在：" + srcAbs, "确定");
+                            return;
+                        }
+                        if (IsSameOrInside(srcAbs, dstAbs) || IsSameOrInside(dstAbs, srcAbs))
+                        {
+                            EditorUtility.DisplayDialog(
+                                "错误",
+                                "源目录和目标目录不能相同或互相包含：\n" + srcAbs + "\n" + dstAbs,
+                                "确定"
+                            );
                             return;
                         }
                         logEntries.Clear();
-                        StartCopyOperation();
+                        StartCopyOperation(srcAbs, dstAbs);
                     }
                     else
                     {
@@ -150,6 +175,15 @@ namespace YiJiu.UnityCopyApp
                         if (string.IsNullOrEmpty(assetPath))
                         {
                             EditorUtility.DisplayDialog("错误", "无法获取所选资源的路径", "确定");
+                            return;
+                        }
+                        if (AssetDatabase.IsValidFolder(assetPath))
+                        {
+                            EditorUtility.DisplayDialog(
+                                "错误",
+                                "单文件模式请选择具体的资源文件，而不是文件夹；复制整个文件夹请使用目录模式。",
+                                "确定"
+                            );
                             return;
                         }
                         logEntries.Clear();
@@ -180,7 +214,41 @@ namespace YiJiu.UnityCopyApp
                 "选择目标目录"
             );
 
+            includeDependencies = EditorGUILayout.Toggle(
+                new GUIContent(
+                    "包含外部依赖",
+                    "复制被引用的文件夹外资源（材质、贴图、预制体等），使副本成为独立的新资源；关闭后副本仍会引用原资源"
+                ),
+                includeDependencies
+            );
+            if (includeDependencies)
+            {
+                includePackages = EditorGUILayout.Toggle(
+                    "包含Packages依赖",
+                    includePackages
+                );
+                if (!includePackages)
+                    EditorGUILayout.HelpBox(
+                        "不包含Packages依赖：以 'Packages/' 开头的依赖不会复制，副本仍引用包内资源。",
+                        MessageType.Info
+                    );
+            }
+            else
+            {
+                EditorGUILayout.HelpBox(
+                    "未包含外部依赖：副本中指向源目录外资源的引用仍指向原资源，只有源目录内的资源会被复制并重新分配 GUID。",
+                    MessageType.Warning
+                );
+            }
+
             includeCodes = EditorGUILayout.Toggle("包含代码文件", includeCodes);
+            overwriteExisting = EditorGUILayout.Toggle(
+                new GUIContent(
+                    "覆盖目标已存在的文件",
+                    "目标位置已存在同名文件时：不勾选则跳过（保留目标原文件）；勾选则覆盖并生成新 GUID"
+                ),
+                overwriteExisting
+            );
 
             XYEditorGUI.DrawSection(
                 "代码文件过滤项（不勾选时将排除以下文件类型）：",
@@ -196,6 +264,11 @@ namespace YiJiu.UnityCopyApp
             if (includeCodes)
                 EditorGUILayout.HelpBox(
                     "包含代码文件选项将复制脚本(.cs)和其他代码相关文件。",
+                    MessageType.Info
+                );
+            else
+                EditorGUILayout.HelpBox(
+                    "未勾选包含代码文件：脚本不会复制，副本中的脚本引用仍指向原脚本。",
                     MessageType.Info
                 );
         }
@@ -223,6 +296,13 @@ namespace YiJiu.UnityCopyApp
                 {
                     includeCodes = EditorGUILayout.Toggle("包含代码文件", includeCodes);
                     includePackages = EditorGUILayout.Toggle("包含Packages依赖", includePackages);
+                    overwriteExisting = EditorGUILayout.Toggle(
+                        new GUIContent(
+                            "覆盖目标已存在的文件",
+                            "目标位置已存在同名文件时：不勾选则跳过（保留目标原文件）；勾选则覆盖并生成新 GUID"
+                        ),
+                        overwriteExisting
+                    );
                     if (!includePackages)
                         EditorGUILayout.HelpBox(
                             "不包含Packages依赖选项将排除所有以 'Packages/' 开头的依赖文件。",
@@ -245,6 +325,11 @@ namespace YiJiu.UnityCopyApp
             if (includeCodes)
                 EditorGUILayout.HelpBox(
                     "包含代码文件选项将复制脚本(.cs)和其他代码相关文件。",
+                    MessageType.Info
+                );
+            else
+                EditorGUILayout.HelpBox(
+                    "未勾选包含代码文件：脚本不会复制，副本中的脚本引用仍指向原脚本。",
                     MessageType.Info
                 );
         }
@@ -291,21 +376,50 @@ namespace YiJiu.UnityCopyApp
         //  复制操作
         // ═══════════════════════════════════════════════════════════════════
 
-        private void StartCopyOperation()
+        private void StartCopyOperation(string srcAbs, string dstAbs)
         {
             isProcessing = true;
             progress = 0f;
-            currentStatus = "准备中...";
+            currentStatus = "正在分析目录与依赖...";
+            _mainThreadContext = SynchronizationContext.Current;
             cancellationTokenSource = new CancellationTokenSource();
+            CancellationToken token = cancellationTokenSource.Token;
+
+            // 依赖分析需要 AssetDatabase，必须在主线程完成
+            int excludedCode = 0;
+            int skippedPackages = 0;
+            List<CopyEntry> plan;
+            try
+            {
+                plan = BuildDirectoryPlan(srcAbs, dstAbs, out excludedCode, out skippedPackages);
+            }
+            catch (Exception ex)
+            {
+                isProcessing = false;
+                AddLog($"分析复制计划失败: {ex.Message}", LogType.Error);
+                Debug.LogException(ex);
+                return;
+            }
+
+            if (excludedCode > 0)
+                AddLog($"已过滤 {excludedCode} 个代码文件（副本中的脚本引用仍指向原脚本）", LogType.Warning, true);
+            if (skippedPackages > 0)
+                AddLog($"已排除 {skippedPackages} 个Packages目录中的依赖文件", LogType.Warning, true);
+            if (!includeDependencies)
+                AddLog(
+                    "未包含外部依赖：副本中指向源目录外资源的引用仍指向原资源。",
+                    LogType.Warning,
+                    true
+                );
 
             Task.Run(async () =>
             {
                 try
                 {
-                    await CopyDirectoryDeepAsync(
-                        sourcePath,
-                        destinationPath,
-                        cancellationTokenSource.Token
+                    await ExecutePlanAsync(
+                        plan,
+                        $"资源目录复制: {srcAbs} -> {dstAbs}",
+                        token
                     );
                 }
                 catch (OperationCanceledException)
@@ -319,13 +433,7 @@ namespace YiJiu.UnityCopyApp
                 }
                 finally
                 {
-                    EditorApplication.delayCall += () =>
-                    {
-                        isProcessing = false;
-                        progress = 1.0f;
-                        currentStatus = "完成";
-                        _repaint();
-                    };
+                    FinishOnMainThread();
                 }
             });
         }
@@ -334,36 +442,42 @@ namespace YiJiu.UnityCopyApp
         {
             isProcessing = true;
             progress = 0f;
-            currentStatus = "准备中...";
+            currentStatus = "正在分析依赖...";
+            _mainThreadContext = SynchronizationContext.Current;
             cancellationTokenSource = new CancellationTokenSource();
+            CancellationToken token = cancellationTokenSource.Token;
 
-            UpdateProgressAndStatus(0.1f, "正在分析依赖...");
-            string[] dependencies = AssetDatabase.GetDependencies(assetPath, true);
-            var allFiles = new List<string>(dependencies);
-            if (!allFiles.Contains(assetPath))
-                allFiles.Add(assetPath);
-
-            int originalCount = allFiles.Count;
-            if (!includePackages)
+            string dstAbs = ResolvePath(singleFileDestinationPath);
+            int skippedPackages = 0;
+            int excludedCode = 0;
+            List<CopyEntry> plan;
+            try
             {
-                allFiles = allFiles.Where(p => !p.StartsWith("Packages/")).ToList();
-                int filtered = originalCount - allFiles.Count;
-                if (filtered > 0)
-                    AddLog($"已排除 {filtered} 个Packages目录中的依赖文件", LogType.Warning, true);
+                plan = BuildSingleFilePlan(assetPath, dstAbs, out skippedPackages, out excludedCode);
+            }
+            catch (Exception ex)
+            {
+                isProcessing = false;
+                AddLog($"分析依赖失败: {ex.Message}", LogType.Error);
+                Debug.LogException(ex);
+                return;
             }
 
-            AddLog($"总共需要复制 {allFiles.Count} 个文件", LogType.Log, true);
-            UpdateProgressAndStatus(0.2f, "分析完成，准备复制文件...");
+            if (excludedCode > 0)
+                AddLog($"已过滤 {excludedCode} 个代码文件（副本中的脚本引用仍指向原脚本）", LogType.Warning, true);
+            if (skippedPackages > 0)
+                AddLog($"已排除 {skippedPackages} 个Packages目录中的依赖文件", LogType.Warning, true);
+
+            AddLog($"总共需要复制 {plan.Count(e => !e.IsMeta)} 个文件", LogType.Log, true);
 
             Task.Run(async () =>
             {
                 try
                 {
-                    await CopySingleFileDeepAsync(
-                        assetPath,
-                        singleFileDestinationPath,
-                        allFiles.ToArray(),
-                        cancellationTokenSource.Token
+                    await ExecutePlanAsync(
+                        plan,
+                        $"单文件复制: {assetPath} -> {dstAbs}",
+                        token
                     );
                 }
                 catch (OperationCanceledException)
@@ -377,16 +491,405 @@ namespace YiJiu.UnityCopyApp
                 }
                 finally
                 {
-                    EditorApplication.delayCall += () =>
-                    {
-                        isProcessing = false;
-                        progress = 1.0f;
-                        currentStatus = "完成";
-                        _repaint();
-                    };
+                    FinishOnMainThread();
                 }
             });
         }
+
+        private void FinishOnMainThread()
+        {
+            PostToMain(() =>
+            {
+                isProcessing = false;
+                progress = 1.0f;
+                currentStatus = "完成";
+                AssetDatabase.Refresh();
+                _repaint();
+            });
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        //  复制计划（主线程）
+        // ═══════════════════════════════════════════════════════════════════
+
+        private List<CopyEntry> BuildDirectoryPlan(
+            string srcAbs,
+            string dstAbs,
+            out int excludedCodeCount,
+            out int skippedPackagesCount
+        )
+        {
+            excludedCodeCount = 0;
+            skippedPackagesCount = 0;
+            var entries = new List<CopyEntry>();
+            var destOwner = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var sourceAssetPaths = new List<string>();
+
+            string srcFull = NormalizeFull(srcAbs);
+            List<string> files = GetAllFiles(srcFull);
+            foreach (string file in files)
+            {
+                string ext = Path.GetExtension(file).ToLowerInvariant();
+                if (!includeCodes && ext == ".cs")
+                {
+                    excludedCodeCount++;
+                    continue;
+                }
+                if (!includeCodes && ext == ".meta")
+                {
+                    string inner = file.Substring(0, file.Length - 5);
+                    if (Path.GetExtension(inner).ToLowerInvariant() == ".cs")
+                        continue;
+                }
+
+                string relative = GetRelativePath(srcFull, file);
+                string dest = Path.Combine(dstAbs, relative);
+                if (destOwner.ContainsKey(dest))
+                    continue;
+                destOwner[dest] = file;
+                bool isMeta = ext == ".meta";
+                entries.Add(new CopyEntry { SourcePath = file, DestPath = dest, IsMeta = isMeta });
+                if (!isMeta)
+                    sourceAssetPaths.Add(file);
+            }
+
+            if (includeDependencies)
+            {
+                var processedAssets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string assetAbs in sourceAssetPaths)
+                {
+                    string assetPath = ToProjectRelative(assetAbs);
+                    if (string.IsNullOrEmpty(assetPath)
+                        || !assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (!processedAssets.Add(assetPath))
+                        continue;
+
+                    string[] deps;
+                    try
+                    {
+                        deps = AssetDatabase.GetDependencies(assetPath, true);
+                    }
+                    catch (Exception ex)
+                    {
+                        AddLog($"分析依赖失败 {assetPath}: {ex.Message}", LogType.Warning);
+                        continue;
+                    }
+
+                    foreach (string dep in deps)
+                    {
+                        if (string.IsNullOrEmpty(dep)
+                            || string.Equals(dep, assetPath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        bool isPackage = dep.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase);
+                        if (!dep.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase) && !isPackage)
+                            continue;
+                        string depExt = Path.GetExtension(dep).ToLowerInvariant();
+                        if (!includeCodes && depExt == ".cs")
+                        {
+                            excludedCodeCount++;
+                            continue;
+                        }
+                        if (isPackage && !includePackages)
+                        {
+                            skippedPackagesCount++;
+                            continue;
+                        }
+
+                        string depAbs = Path.GetFullPath(Path.Combine(ProjectRoot, dep));
+                        if (!File.Exists(depAbs))
+                            continue;
+                        if (IsSameOrInside(srcFull, depAbs))
+                            continue; // 源目录内资源已经包含在复制计划中
+
+                        string relFromAssets = dep.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                            ? dep.Substring("Assets/".Length)
+                            : dep;
+                        string dest = Path.Combine(
+                            dstAbs,
+                            relFromAssets.Replace('/', Path.DirectorySeparatorChar)
+                        );
+                        if (destOwner.TryGetValue(dest, out string owner))
+                        {
+                            if (string.Equals(owner, depAbs, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            // 与源目录内文件重名：放到独立目录避免互相覆盖
+                            dest = Path.Combine(
+                                dstAbs,
+                                "__ExternalDependencies",
+                                relFromAssets.Replace('/', Path.DirectorySeparatorChar)
+                            );
+                            if (destOwner.TryGetValue(dest, out owner))
+                            {
+                                if (string.Equals(owner, depAbs, StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                                AddLog($"跳过重复依赖: {dep}", LogType.Warning);
+                                continue;
+                            }
+                        }
+                        destOwner[dest] = depAbs;
+                        entries.Add(
+                            new CopyEntry
+                            {
+                                SourcePath = depAbs,
+                                DestPath = dest,
+                                IsMeta = false,
+                                FromDependency = true,
+                            }
+                        );
+                        string depMeta = depAbs + ".meta";
+                        if (File.Exists(depMeta))
+                        {
+                            string destMeta = dest + ".meta";
+                            if (!destOwner.ContainsKey(destMeta))
+                            {
+                                destOwner[destMeta] = depMeta;
+                                entries.Add(
+                                    new CopyEntry
+                                    {
+                                        SourcePath = depMeta,
+                                        DestPath = destMeta,
+                                        IsMeta = true,
+                                        FromDependency = true,
+                                    }
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            return entries;
+        }
+
+        private List<CopyEntry> BuildSingleFilePlan(
+            string assetPath,
+            string dstAbs,
+            out int skippedPackagesCount,
+            out int excludedCodeCount
+        )
+        {
+            skippedPackagesCount = 0;
+            excludedCodeCount = 0;
+            var entries = new List<CopyEntry>();
+            var destOwner = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            string[] dependencies = AssetDatabase.GetDependencies(assetPath, true);
+            var allFiles = new List<string>(dependencies);
+            if (!allFiles.Contains(assetPath))
+                allFiles.Add(assetPath);
+
+            foreach (string file in allFiles)
+            {
+                if (string.IsNullOrEmpty(file))
+                    continue;
+                string ext = Path.GetExtension(file).ToLowerInvariant();
+                if (!includeCodes && ext == ".cs")
+                {
+                    excludedCodeCount++;
+                    continue;
+                }
+                if (file.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!includePackages)
+                    {
+                        skippedPackagesCount++;
+                        continue;
+                    }
+                }
+
+                string abs = Path.GetFullPath(Path.Combine(ProjectRoot, file));
+                if (!File.Exists(abs))
+                    continue;
+                string relative = file.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                    ? file.Substring("Assets/".Length)
+                    : file;
+                string dest = Path.Combine(
+                    dstAbs,
+                    relative.Replace('/', Path.DirectorySeparatorChar)
+                );
+                if (!destOwner.ContainsKey(dest))
+                {
+                    destOwner[dest] = abs;
+                    entries.Add(new CopyEntry { SourcePath = abs, DestPath = dest, IsMeta = false });
+                }
+                string metaAbs = abs + ".meta";
+                if (File.Exists(metaAbs))
+                {
+                    string destMeta = dest + ".meta";
+                    if (!destOwner.ContainsKey(destMeta))
+                    {
+                        destOwner[destMeta] = metaAbs;
+                        entries.Add(new CopyEntry { SourcePath = metaAbs, DestPath = destMeta, IsMeta = true });
+                    }
+                }
+            }
+
+            return entries;
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        //  执行复制（后台线程）
+        // ═══════════════════════════════════════════════════════════════════
+
+        private async Task ExecutePlanAsync(List<CopyEntry> plan, string header, CancellationToken ct)
+        {
+            AddLog(header + " 开始", LogType.Log, true);
+            if (plan.Count == 0)
+            {
+                AddLog("没有需要复制的文件。", LogType.Warning, true);
+                return;
+            }
+
+            await Task.Run(() => ExecutePlanCore(plan, ct), ct);
+        }
+
+        private void ExecutePlanCore(List<CopyEntry> plan, CancellationToken ct)
+        {
+            int total = plan.Count;
+            int copiedAssets = 0;
+            int copiedMeta = 0;
+            int copiedDeps = 0;
+            int skippedExisting = 0;
+            int copyFailed = 0;
+            var copied = new List<CopyEntry>(total);
+            var skippedDests = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // ── 1. 复制文件 ──────────────────────────────────────────────
+            for (int i = 0; i < total; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                CopyEntry entry = plan[i];
+
+                if (entry.IsMeta)
+                {
+                    string pairedAssetDest = entry.DestPath.Substring(0, entry.DestPath.Length - 5);
+                    if (skippedDests.Contains(pairedAssetDest))
+                    {
+                        skippedDests.Add(entry.DestPath);
+                        continue;
+                    }
+                }
+
+                if (!overwriteExisting && File.Exists(entry.DestPath))
+                {
+                    skippedExisting++;
+                    skippedDests.Add(entry.DestPath);
+                    if (!entry.IsMeta)
+                        AddLog($"跳过已存在文件: {entry.DestPath}", LogType.Warning);
+                    continue;
+                }
+
+                try
+                {
+                    string destDir = Path.GetDirectoryName(entry.DestPath);
+                    if (!string.IsNullOrEmpty(destDir))
+                        Directory.CreateDirectory(destDir);
+                    File.Copy(entry.SourcePath, entry.DestPath, true);
+                    copied.Add(entry);
+                    if (entry.IsMeta)
+                        copiedMeta++;
+                    else
+                    {
+                        copiedAssets++;
+                        if (entry.FromDependency)
+                            copiedDeps++;
+                    }
+                    UpdateProgressAndStatus(
+                        0.05f + 0.55f * ((i + 1) / (float)total),
+                        $"复制文件 {i + 1}/{total}: {Path.GetFileName(entry.DestPath)}"
+                    );
+                }
+                catch (Exception ex)
+                {
+                    copyFailed++;
+                    AddLog($"复制文件失败: {entry.SourcePath} -> {entry.DestPath} - {ex.Message}", LogType.Error);
+                }
+            }
+
+            // ── 2. 为复制过来的 .meta 生成新 GUID 映射 ──────────────────
+            UpdateProgressAndStatus(0.62f, "生成新的 GUID 映射...");
+            var guidMap = new Dictionary<string, string>(StringComparer.Ordinal);
+            int metaWithoutGuid = 0;
+            foreach (CopyEntry entry in copied)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!entry.IsMeta)
+                    continue;
+                string origGuid = ReadMetaGuid(entry.SourcePath);
+                if (string.IsNullOrEmpty(origGuid))
+                {
+                    metaWithoutGuid++;
+                    continue;
+                }
+                if (!guidMap.ContainsKey(origGuid))
+                    guidMap[origGuid] = Guid.NewGuid().ToString("N");
+            }
+            if (metaWithoutGuid > 0)
+                AddLog($"有 {metaWithoutGuid} 个 .meta 未找到 guid 行，无法重新映射。", LogType.Warning);
+            AddLog($"需要重映射的 GUID 数量: {guidMap.Count}", LogType.Log, true);
+
+            // ── 3. 只在本次复制出的文件里替换 GUID 引用 ──────────────────
+            UpdateProgressAndStatus(0.65f, "更新 GUID 引用...");
+            int remappedFiles = 0;
+            int binarySkipped = 0;
+            for (int i = 0; i < copied.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                CopyEntry entry = copied[i];
+                if (guidMap.Count == 0)
+                    break;
+                try
+                {
+                    if (IsBinaryFile(entry.DestPath))
+                    {
+                        binarySkipped++;
+                        AddLog($"跳过二进制文件（无法改写其中的 GUID）: {Path.GetFileName(entry.DestPath)}");
+                        continue;
+                    }
+                    string content = File.ReadAllText(entry.DestPath);
+                    string updated = content;
+                    foreach (var kv in guidMap)
+                    {
+                        if (updated.IndexOf(kv.Key, StringComparison.Ordinal) >= 0)
+                            updated = updated.Replace(kv.Key, kv.Value);
+                    }
+                    if (!string.Equals(updated, content, StringComparison.Ordinal))
+                    {
+                        File.WriteAllText(entry.DestPath, updated, new UTF8Encoding(false));
+                        remappedFiles++;
+                        AddLog($"更新 GUID 引用: {Path.GetFileName(entry.DestPath)}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AddLog($"处理文件时出错 {Path.GetFileName(entry.DestPath)}: {ex.Message}", LogType.Error);
+                }
+                UpdateProgressAndStatus(
+                    0.65f + 0.3f * ((i + 1) / (float)copied.Count),
+                    $"更新 GUID 引用 ({i + 1}/{copied.Count}): {Path.GetFileName(entry.DestPath)}"
+                );
+            }
+
+            AddLog("-----------------------------------", LogType.Log, true);
+            AddLog(
+                $"复制完成：资源 {copiedAssets} 个（其中外部依赖 {copiedDeps} 个），meta {copiedMeta} 个，"
+                + $"更新 GUID 引用文件 {remappedFiles} 个，重映射 GUID {guidMap.Count} 个"
+                + (skippedExisting > 0 ? $"，跳过已存在 {skippedExisting} 个" : "")
+                + (copyFailed > 0 ? $"，失败 {copyFailed} 个" : "")
+                + (binarySkipped > 0 ? $"，二进制跳过 {binarySkipped} 个" : ""),
+                LogType.Log,
+                true
+            );
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        //  日志 / 进度（线程安全地回到主线程）
+        // ═══════════════════════════════════════════════════════════════════
 
         private void AddLog(string message, LogType logType = LogType.Log, bool forceShow = false)
         {
@@ -425,7 +928,7 @@ namespace YiJiu.UnityCopyApp
                     break;
             }
 
-            EditorApplication.delayCall += () =>
+            PostToMain(() =>
             {
                 if (forceShow || showDetailedLogs || logType != LogType.Log)
                 {
@@ -453,345 +956,160 @@ namespace YiJiu.UnityCopyApp
                         break;
                 }
                 _repaint();
-            };
+            });
         }
 
         private void UpdateProgressAndStatus(float p, string s)
         {
-            EditorApplication.delayCall += () =>
+            PostToMain(() =>
             {
                 progress = p;
                 currentStatus = s;
                 _repaint();
-            };
+            });
         }
 
-        // ═══════════════════════════════════════════════════════════════════
-        //  文件复制实现（与原始代码相同）
-        // ═══════════════════════════════════════════════════════════════════
-
-        private string[] GetCodeExtensions() => new[] { ".cs" };
-
-        private bool IsPackagePath(string path) => path.StartsWith("Packages/");
-
-        private async Task CopySingleFileDeepAsync(
-            string sourceAssetPath,
-            string destinationBasePath,
-            string[] allFilesToCopy,
-            CancellationToken cancellationToken
-        )
+        private void PostToMain(Action action)
         {
-            AddLog(
-                $"单文件复制开始: {sourceAssetPath} -> {destinationBasePath}",
-                LogType.Log,
-                true
-            );
-            var allFiles = new List<string>(allFilesToCopy);
-
-            if (!includeCodes)
-            {
-                var codeExt = GetCodeExtensions();
-                var filtered = allFiles
-                    .Where(f => !codeExt.Any(e => f.ToLower().EndsWith(e)))
-                    .ToList();
-                int removedCount = allFiles.Count - filtered.Count;
-                if (removedCount > 0)
-                    AddLog($"已过滤 {removedCount} 个代码文件", LogType.Warning, true);
-                allFiles = filtered;
-            }
-
-            var guidMap = new Dictionary<string, string>();
-            int filesCopied = 0;
-            foreach (var file in allFiles)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                filesCopied++;
-                float fp = 0.2f + 0.6f * (filesCopied / (float)allFiles.Count);
-                UpdateProgressAndStatus(
-                    fp,
-                    $"复制文件 {filesCopied}/{allFiles.Count}: {Path.GetFileName(file)}"
-                );
-
-                try
-                {
-                    string relative = file.StartsWith("Assets/")
-                        ? file.Substring("Assets/".Length)
-                        : file;
-                    string destFile = Path.Combine(destinationBasePath, relative);
-                    string destDir = Path.GetDirectoryName(destFile);
-                    if (!Directory.Exists(destDir))
-                        Directory.CreateDirectory(destDir);
-                    File.Copy(file, destFile, true);
-                    AddLog($"复制文件: {file} -> {destFile}");
-
-                    string metaFile = file + ".meta";
-                    if (File.Exists(metaFile))
-                    {
-                        string destMeta = destFile + ".meta";
-                        File.Copy(metaFile, destMeta, true);
-                        using (var reader = new StreamReader(metaFile))
-                        {
-                            reader.ReadLine();
-                            string guidLine = reader.ReadLine();
-                            if (guidLine != null && guidLine.StartsWith("guid:"))
-                            {
-                                string orig = guidLine.Substring(6).Trim();
-                                guidMap[orig] = Guid.NewGuid().ToString("N");
-                            }
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AddLog($"复制文件时出错: {file} - {ex.Message}", LogType.Error);
-                }
-            }
-
-            UpdateProgressAndStatus(0.8f, "文件复制完成，更新GUID引用...");
-            await ReplaceGuidsInFilesAsync(destinationBasePath, guidMap, cancellationToken);
-            UpdateProgressAndStatus(1.0f, "完成");
-            AddLog("-----------------------------------", LogType.Log, true);
-            AddLog(
-                $"单文件复制完成: {sourceAssetPath} -> {destinationBasePath}",
-                LogType.Log,
-                true
-            );
-            EditorApplication.delayCall += () =>
-            {
-                AssetDatabase.Refresh();
-                Debug.Log("已刷新资源文件夹");
-            };
-        }
-
-        private async Task CopyDirectoryDeepAsync(string src, string dst, CancellationToken ct)
-        {
-            AddLog($"资源目录复制开始: {src} -> {dst}", LogType.Log, true);
-            await Task.Run(() => CopyDirectoryRecursively(src, dst, ct), ct);
-            UpdateProgressAndStatus(0.2f, "目录复制完成，开始处理Meta文件...");
-
-            var metaFiles = await Task.Run(
-                () => GetFilesRecursively(dst, f => f.ToLower().EndsWith(".meta")),
-                ct
-            );
-            UpdateProgressAndStatus(0.3f, "Meta文件列表获取完成，开始处理GUID...");
-
-            var guidTable = new List<(string orig, string newG)>();
-            foreach (var metaFile in metaFiles)
-            {
-                ct.ThrowIfCancellationRequested();
-                try
-                {
-                    using (var file = new StreamReader(metaFile))
-                    {
-                        file.ReadLine();
-                        string guidLine = file.ReadLine();
-                        if (guidLine != null && guidLine.StartsWith("guid:"))
-                            guidTable.Add(
-                                (guidLine.Substring(6).Trim(), Guid.NewGuid().ToString("N"))
-                            );
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AddLog($"处理Meta文件时出错 {metaFile}: {ex.Message}", LogType.Error);
-                }
-            }
-
-            UpdateProgressAndStatus(0.4f, "GUID处理完成，开始获取所有文件...");
-            var allFiles = await Task.Run(() => GetFilesRecursively(dst), ct);
-            AddLog($"所有GUID数量: {guidTable.Count}", LogType.Log, true);
-            AddLog($"所有文件数量: {allFiles.Count}", LogType.Log, true);
-            UpdateProgressAndStatus(0.5f, "开始替换文件中的GUID引用...");
-
-            int processed = 0;
-            foreach (var fileToModify in allFiles)
-            {
-                ct.ThrowIfCancellationRequested();
-                processed++;
-                float fp = 0.5f + 0.5f * (processed / (float)allFiles.Count);
-                UpdateProgressAndStatus(
-                    fp,
-                    $"处理文件 ({processed}/{allFiles.Count}): {Path.GetFileName(fileToModify)}"
-                );
-
-                bool isBinary = await Task.Run(() => CheckForBinary(fileToModify), ct);
-                if (isBinary)
-                {
-                    AddLog($"跳过二进制文件: {Path.GetFileName(fileToModify)}");
-                    continue;
-                }
-
-                try
-                {
-                    string content = File.ReadAllText(fileToModify);
-                    bool changed = false;
-                    foreach (var (orig, newG) in guidTable)
-                    {
-                        string old = content;
-                        content = content.Replace(orig, newG);
-                        if (old != content)
-                        {
-                            changed = true;
-                            AddLog(
-                                $"替换GUID: {Path.GetFileName(fileToModify)} ({orig} -> {newG})"
-                            );
-                        }
-                    }
-                    if (changed)
-                    {
-                        File.WriteAllText(fileToModify, content);
-                        AddLog($"更新文件: {Path.GetFileName(fileToModify)}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AddLog(
-                        $"处理文件时出错 {Path.GetFileName(fileToModify)}: {ex.Message}",
-                        LogType.Error
-                    );
-                }
-            }
-
-            UpdateProgressAndStatus(1.0f, "完成");
-            AddLog("-----------------------------------", LogType.Log, true);
-            AddLog($"目录文件复制完毕: {src} -> {dst}", LogType.Log, true);
-            EditorApplication.delayCall += () =>
-            {
-                AssetDatabase.Refresh();
-                Debug.Log("已刷新资源文件夹");
-            };
-        }
-
-        private async Task ReplaceGuidsInFilesAsync(
-            string directory,
-            Dictionary<string, string> guidMap,
-            CancellationToken ct
-        )
-        {
-            if (guidMap.Count == 0)
-            {
-                AddLog("没有需要更新的GUID");
+            if (action == null)
                 return;
-            }
-            AddLog($"开始更新GUID引用，共有 {guidMap.Count} 个GUID需要替换");
-            var allFiles = await Task.Run(() => GetFilesRecursively(directory), ct);
-
-            foreach (var fileToModify in allFiles)
-            {
-                ct.ThrowIfCancellationRequested();
-                bool isBinary = await Task.Run(() => CheckForBinary(fileToModify), ct);
-                if (isBinary)
-                {
-                    AddLog($"跳过二进制文件: {Path.GetFileName(fileToModify)}");
-                    continue;
-                }
-                try
-                {
-                    string content = File.ReadAllText(fileToModify);
-                    bool changed = false;
-                    foreach (var kv in guidMap)
-                    {
-                        string old = content;
-                        content = content.Replace(kv.Key, kv.Value);
-                        if (old != content)
-                        {
-                            changed = true;
-                            AddLog(
-                                $"替换GUID: {Path.GetFileName(fileToModify)} ({kv.Key} -> {kv.Value})"
-                            );
-                        }
-                    }
-                    if (changed)
-                    {
-                        File.WriteAllText(fileToModify, content);
-                        AddLog($"更新文件: {Path.GetFileName(fileToModify)}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    AddLog(
-                        $"处理文件时出错 {Path.GetFileName(fileToModify)}: {ex.Message}",
-                        LogType.Error
-                    );
-                }
-            }
+            SynchronizationContext context = _mainThreadContext;
+            if (context != null)
+                context.Post(_ => action(), null);
+            else
+                EditorApplication.delayCall += () => action();
         }
 
-        private void CopyDirectoryRecursively(string src, string dst, CancellationToken ct)
-        {
-            string[] excludeExt = includeCodes ? Array.Empty<string>() : GetCodeExtensions();
-            var dir = new DirectoryInfo(src);
-            if (!Directory.Exists(dst))
-                Directory.CreateDirectory(dst);
+        // ═══════════════════════════════════════════════════════════════════
+        //  辅助方法
+        // ═══════════════════════════════════════════════════════════════════
 
-            foreach (var file in dir.GetFiles())
-            {
-                ct.ThrowIfCancellationRequested();
-                string ext = file.Extension.Trim().ToLower();
-                if (excludeExt.Contains(ext))
-                {
-                    AddLog($"排除文件: {file.Name} (类型: {ext})");
-                    continue;
-                }
-                if (ext == ".meta")
-                {
-                    string baseExt = Path.GetExtension(
-                            file.FullName.Substring(0, file.FullName.Length - 5)
-                        )
-                        .ToLower();
-                    if (excludeExt.Contains(baseExt))
-                    {
-                        AddLog($"排除文件: {file.Name} (关联文件类型: {baseExt})");
-                        continue;
-                    }
-                }
-                file.CopyTo(Path.Combine(dst, file.Name), true);
-                AddLog($"复制文件: {file.Name}");
-            }
-            foreach (var subdir in dir.GetDirectories())
-            {
-                ct.ThrowIfCancellationRequested();
-                CopyDirectoryRecursively(subdir.FullName, Path.Combine(dst, subdir.Name), ct);
-            }
+        private static string[] GetCodeExtensions() => new[] { ".cs" };
+
+        private static string ProjectRoot =>
+            Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+
+        private static string ResolvePath(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return path;
+            string trimmed = path.Trim();
+            return Path.IsPathRooted(trimmed)
+                ? Path.GetFullPath(trimmed)
+                : Path.GetFullPath(Path.Combine(ProjectRoot, trimmed));
         }
 
-        private static List<string> GetFilesRecursively(
-            string path,
-            Func<string, bool> criteria = null,
-            List<string> files = null
-        )
+        private static string NormalizeFull(string path)
         {
-            files ??= new List<string>();
-            try
-            {
-                var current = Directory.GetFiles(path);
-                files.AddRange(criteria == null ? current : current.Where(criteria));
-                foreach (var dir in Directory.GetDirectories(path))
-                    GetFilesRecursively(dir, criteria, files);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError($"获取文件列表时出错: {path}, {ex.Message}");
-            }
+            return Path.GetFullPath(path)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+
+        private static bool IsSameOrInside(string parent, string child)
+        {
+            string p = NormalizeFull(parent);
+            string c = NormalizeFull(child);
+            if (string.Equals(p, c, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return c.StartsWith(p + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ToProjectRelative(string fullPath)
+        {
+            string root = NormalizeFull(ProjectRoot);
+            string full = Path.GetFullPath(fullPath);
+            if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return null;
+            return full.Substring(root.Length + 1).Replace('\\', '/');
+        }
+
+        private static string GetRelativePath(string baseDir, string fullPath)
+        {
+            string baseFull = NormalizeFull(baseDir);
+            string full = Path.GetFullPath(fullPath);
+            if (full.StartsWith(baseFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                return full.Substring(baseFull.Length + 1);
+            return Path.GetFileName(full);
+        }
+
+        private static List<string> GetAllFiles(string root)
+        {
+            var files = new List<string>();
+            CollectFiles(root, files);
             return files;
         }
 
-        private static bool CheckForBinary(string filePath)
+        private static void CollectFiles(string directory, List<string> files)
         {
             try
             {
-                using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read))
+                files.AddRange(Directory.GetFiles(directory));
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"获取文件列表时出错: {directory}, {ex.Message}");
+            }
+            try
+            {
+                foreach (string sub in Directory.GetDirectories(directory))
+                    CollectFiles(sub, files);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"获取子目录时出错: {directory}, {ex.Message}");
+            }
+        }
+
+        private static string ReadMetaGuid(string metaPath)
+        {
+            try
+            {
+                using (var reader = new StreamReader(metaPath))
+                {
+                    string line;
+                    int lineIndex = 0;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        if (line.StartsWith("guid:", StringComparison.Ordinal))
+                            return line.Substring(5).Trim();
+                        lineIndex++;
+                        if (lineIndex > 8)
+                            break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"读取 .meta 时出错: {metaPath}, {ex.Message}");
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// 判断文件是否为二进制。按 NUL 字节与控制字符比例判断，
+        /// 允许 UTF-8 / 本地编码文本（中文等非 ASCII 字节不再被误判为二进制）。
+        /// </summary>
+        private static bool IsBinaryFile(string filePath)
+        {
+            try
+            {
+                using (var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
                     var buffer = new byte[8192];
                     int bytesRead = stream.Read(buffer, 0, buffer.Length);
+                    if (bytesRead <= 0)
+                        return false;
+                    int control = 0;
                     for (int i = 0; i < bytesRead; i++)
                     {
                         byte b = buffer[i];
-                        if (b == 0 || b > 127)
+                        if (b == 0)
                             return true;
+                        if (b < 0x09 || (b > 0x0D && b < 0x20) || b == 0x7F)
+                            control++;
                     }
+                    return control * 10 > bytesRead;
                 }
-                return false;
             }
             catch (Exception ex)
             {

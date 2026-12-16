@@ -19,6 +19,12 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 - 内置 Windows FFmpeg，支持多选批量、进度显示、取消、覆盖已有输出或覆盖源文件
 - 使用说明见 [视频压缩工具](Editor/Apps/VideoCompressor/README.md)
 
+### 🖼️ 贴图压缩
+- 选择项目内的 PNG / JPG / TGA / TIFF / BMP 贴图（支持多选或选择文件夹），用内置开源工具压缩源贴图，默认输出到各自源目录的 `Compressed/`
+- 内置 Windows **oxipng 10.2.1**（MIT，PNG 无损）、**pngquant 2.17.0**（GPLv3，PNG 有损）、**jpegoptim 1.5.7**（GPLv3，JPG 无损优化 / 有损重编码，MozJPEG 库）与 **FFmpeg 9.1**（TGA RLE / TIFF Deflate 无损，TGA/TIFF/BMP 8 位调色板有损）
+- 只有比原文件更小且结构有效才写入；覆盖已有输出仅限固定 `.compressed` 路径，覆盖源文件前可选备份原件（默认工程根目录 `TextureBackups/`）；支持原图/结果对比窗口、批量、进度、取消
+- 使用说明见 [贴图压缩工具](Editor/Apps/TextureCompressor/README.md)
+
 ### 🎬 材质透明度动画创建器
 - 支持 **透明度**、**轴向溶解**、**整体溶解** 三种动画类型
 - 可视化时间轴预览

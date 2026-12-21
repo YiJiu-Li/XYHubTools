@@ -16,8 +16,8 @@
       "reproduction": "A 仅有 Pipeline、B 仅有 TCP；再模拟已发送后断开，以及保持七秒无回复后在原预算内完成。",
       "appliesTo": {
         "unity": "2022.3.53f1",
-        "package": "2.9.0",
-        "server": "2.3.0",
+        "package": "2.10.0",
+        "server": "2.4.0",
         "sdk": "No Rokid SDK required by fixture"
       },
       "regressions": [
@@ -42,8 +42,8 @@
       "reproduction": "锁定包的四条引用可解析；独立可选示例的第七行无法证明。",
       "appliesTo": {
         "unity": "2022.3.53f1",
-        "package": "2.9.0",
-        "server": "2.3.0",
+        "package": "2.10.0",
+        "server": "2.4.0",
         "sdk": "No Rokid SDK required by fixture"
       },
       "regressions": [
@@ -67,8 +67,8 @@
       "reproduction": "二十步的第七步目标同名；另测预检后旧值或连接会话变化。",
       "appliesTo": {
         "unity": "2022.3.53f1",
-        "package": "2.9.0",
-        "server": "2.3.0",
+        "package": "2.10.0",
+        "server": "2.4.0",
         "sdk": "No Rokid SDK required by fixture"
       },
       "regressions": [
@@ -93,8 +93,8 @@
       "reproduction": "显式 AddComponent、会误导的注释/字符串、重复 GUID 或同名类并存。",
       "appliesTo": {
         "unity": "2022.3.53f1",
-        "package": "2.9.0",
-        "server": "2.3.0",
+        "package": "2.10.0",
+        "server": "2.4.0",
         "sdk": "No Rokid SDK required by fixture"
       },
       "regressions": [
@@ -110,6 +110,8 @@
       "title": "旧请求返回与旧会话写入是两回事",
       "keywords": [
         "SkyBoxCtr",
+        "MissingReferenceException",
+        "asyncRisks",
         "天空盒",
         "延迟回调",
         "同材质",
@@ -122,17 +124,18 @@
       "reproduction": "A 退出后 B 进入；B 先完成，再放行 A。受护分支只有迟到返回；负对照绕过守卫并记录真实写入。",
       "appliesTo": {
         "unity": "2022.3.53f1",
-        "package": "2.9.0",
-        "server": "2.3.0",
+        "package": "2.10.0",
+        "server": "2.4.0",
         "sdk": "No Rokid SDK required by fixture"
       },
       "regressions": [
         "Editor/Apps/Bridge/VerifyTests/XYLifecycleEditTests.cs::GuardedDelayedA",
         "Editor/Apps/Bridge/VerifyTests/XYLifecycleEditTests.cs::StaleWriteNegativeControl",
+        "MCP~/test_async_review.py::test_late_sky_and_destroyed_manager",
         "MCP~/test_trace_hook.py::test_remote_mutation_not_an_option"
       ],
-      "observed": "离线 C# 可控 loader/槽位负对照：材质相等仍能定位旧会话实际写；同一核在受护分支没有旧写。",
-      "notProven": "SkyBoxCtr 是待查假设；没有当前点位、真实 RenderSettings.skybox setter、Play Mode 或真机证据。"
+      "observed": "业务副本受控重入对照中，旧请求覆盖新标记后访问已销毁的组件。临时保护保留迟到返回，阻止了回写和组件初始化。撤掉保护后再次复现。",
+      "notProven": "生产发生频率、设备端表现和其他点位是否同因仍是假设。复核时以当前工程为准。"
     },
     {
       "id": "verify.evidence",
@@ -152,8 +155,8 @@
       "reproduction": "用四种受控场景核对首次、快退、旧请求受护和刻意污染。核对每个测试的专属结果和首次异常来源。",
       "appliesTo": {
         "unity": "2022.3.53f1",
-        "package": "2.9.0",
-        "server": "2.3.0",
+        "package": "2.10.0",
+        "server": "2.4.0",
         "sdk": "No Rokid SDK required by fixture"
       },
       "regressions": [

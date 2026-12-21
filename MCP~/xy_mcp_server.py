@@ -27,7 +27,7 @@ from contextlib import contextmanager
 import urllib.request, urllib.error, urllib.parse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.4.0"
 with open(__file__, "rb") as _script_file:
     RUNNING_SCRIPT_SHA256 = hashlib.sha256(_script_file.read()).hexdigest()
 
@@ -394,7 +394,8 @@ class UnitySocket:
                     type(reply.get("processId")) is not int or reply["processId"] <= 0 or
                     reply["processId"] != self.instance.get("pid") or
                     not isinstance(session, str) or not session or session != self.instance.get("editorSessionId")):
-                self._last_error = "TCP 握手工程、进程或会话不一致；旧版缺少身份也不会下发命令"
+                self._last_error = ("TCP 握手工程、进程或会话不一致，未下发命令。请重新绑定目标工程。"
+                                    "若旧 Editor 缺少身份字段，请先核对 XY Hub Tools 插件及其配套 MCP 版本。")
                 return False
             self.editor_session = session
             self.editor_info = {k: reply.get(k) for k in
@@ -508,9 +509,16 @@ def script_info(path):
     try:
         with open(path, "rb") as stream:
             contents = stream.read()
-        return {"path": os.path.abspath(path), "sha256": hashlib.sha256(contents).hexdigest()}
+        result = {"path": os.path.abspath(path), "sha256": hashlib.sha256(contents).hexdigest()}
+        if str(path).endswith(".py"):
+            # Read declarations only. Never import a user or project copy of the server.
+            text = contents.decode("utf-8-sig", errors="replace")
+            match = re.search(r'^SERVER_VERSION\s*=\s*"(\d+(?:\.\d+){1,3})"', text, re.M)
+            result["version"] = match.group(1) if match else None
+            result["toolCount"] = len(re.findall(r'"name"\s*:\s*"unity_[^"]+"', text))
+        return result
     except OSError as e:
-        return {"path": os.path.abspath(path), "error": str(e)}
+        return {"path": os.path.abspath(path), "error": str(e), "missing": isinstance(e, FileNotFoundError)}
 
 
 def _package_artifact(root, name):
@@ -529,13 +537,121 @@ def _package_artifact(root, name):
         return None
 
 
-def bridge_health(project):
-    installed = script_info(os.path.join(os.path.expanduser("~"), ".xybridge", "xy_mcp_server.py"))
-    editor = UP.editor_info if _same_project(project, UP.editor_info.get("projectPath")) else {}
+def _version_number(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){1,3}", value):
+        return tuple(map(int, value.split(".")))
+
+
+def _agent_version(path, key, expected):
+    try:
+        with open(path, "rb") as stream:
+            data = json.loads(stream.read(1024 * 1024).decode("utf-8-sig"))
+        if isinstance(data, dict) and data.get(key) == expected and _version_number(data.get("version")):
+            return data["version"]
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _agent_health(project, pkg, warnings):
+    skill = "xy-unity-agent"
+    source = _agent_version(os.path.join(pkg["root"], "Agent~", "agent.json"), "id", skill) if pkg else None
+    root = os.path.join(project, ".agents", "skills", skill) if _canonical(project) else None
+    receipt = os.path.join(root, ".xy-agent-install.json") if root else None
+    installed = _agent_version(receipt, "owner", "com.yzj.xyhubtools/" + skill) if receipt else None
+    entry = "XY Tools/编辑器工具集 → XY Unity 智能体 → 安装 / 更新当前工程智能体技能包"
+    # The receipt is version evidence only. The installer checks all file hashes before any update.
+    state = "unknown"
+    if source and root:
+        if not os.path.lexists(root):
+            state = "missing"
+        elif not installed or not os.path.isfile(os.path.join(root, "SKILL.md")):
+            state = "unverified"
+        elif _version_number(installed) < _version_number(source):
+            state = "outdated"
+        elif _version_number(installed) > _version_number(source):
+            state = "newer"
+        else:
+            state = "version_match"
+    if state in ("missing", "outdated"):
+        warnings.append({"code": "agent_" + state, "message":
+            f"工程技能 {installed or '未安装'}，包内 {source}。请备份本地修改后通过「{entry}」更新。"})
+    elif state == "newer":
+        warnings.append({"code": "agent_newer", "message":
+            f"工程技能 {installed} 高于包内 {source}，请核对插件版本，避免降级。"})
+    elif state == "unverified":
+        warnings.append({"code": "agent_unverified", "message":
+            "工程技能安装记录或 SKILL.md 无法确认，请在「XY Unity 智能体」核对，避免覆盖本地修改。"})
+    elif state == "unknown" and pkg:
+        warnings.append({"code": "agent_unknown", "message": "无法核对工程技能版本，请检查包内 Agent~/agent.json 和工程路径。"})
+    return {"sourceVersion": source, "installedVersion": installed, "receiptPath": receipt, "state": state}
+
+
+def _version_health(project, editor):
+    # Usually the running script is one of the other two copies. Read each file once per check.
+    scripts = {}
+
+    def snapshot(path):
+        key = _norm(os.path.abspath(path))
+        if key not in scripts:
+            scripts[key] = script_info(path)
+        return scripts[key]
+
+    installed = snapshot(os.path.join(os.path.expanduser("~"), ".xybridge", "xy_mcp_server.py"))
+    disk = snapshot(__file__)
     # A confirmed UPM package may live in a cache or outside this project (file dependency).
     root = editor.get("packageRoot") or (os.path.join(project, "Assets", "XYHubTools") if project else None)
     pkg = _package_artifact(root, "com.yzj.xyhubtools")
-    source = script_info(os.path.join(pkg["root"], "MCP~", "xy_mcp_server.py")) if pkg else None
+    source = snapshot(os.path.join(pkg["root"], "MCP~", "xy_mcp_server.py")) if pkg else None
+    src_hash, user_hash = (source or {}).get("sha256"), installed.get("sha256")
+    src_version = _version_number((source or {}).get("version"))
+    user_version = _version_number(installed.get("version"))
+    restart = disk.get("sha256") != RUNNING_SCRIPT_SHA256
+    from_user = _same_project(__file__, installed.get("path"))
+    project_mode = bool(not from_user and not restart and src_hash and src_hash == RUNNING_SCRIPT_SHA256
+                        and _same_project(project, editor.get("projectPath"))
+                        and _same_project(project, UP.project_path) and not UP.binding_blocked
+                        and (_same_project(__file__, source.get("path")) or
+                             _norm(os.path.realpath(__file__)).startswith(_norm(_canonical(project)) + os.sep)))
+    update, warnings = None, []
+    if not source or not src_version or not source.get("toolCount"):
+        warnings.append({"code": "source_unknown", "message": "无法确认当前工程的 MCP 安装源，请核对已加载的 XY Hub Tools 包。"})
+    elif installed.get("missing"):
+        update = True
+    elif not user_version or not installed.get("toolCount"):
+        warnings.append({"code": "installed_unknown", "message": "用户级 MCP 无法识别，请先检查安装路径及本地修改。"})
+    elif user_version > src_version or installed["toolCount"] > source["toolCount"]:
+        warnings.append({"code": "installed_newer", "message": "用户级 MCP 版本或工具数量更高，请先核对本工程插件，避免降级。"})
+    else:
+        update = src_hash != user_hash
+    if project_mode and update:
+        warnings.append({"code":"shared_install_differs", "severity":"info", "message":
+            "当前工程独立 MCP 已与包内脚本匹配。共享安装不同或未安装，不影响当前连接，无需覆盖共享脚本。"})
+    elif update:
+        detail = ("用户级 MCP 尚未安装" if installed.get("missing") else
+                  f"用户级 MCP {installed['version']}（{installed['toolCount']} 个工具）与包内 "
+                  f"{source['version']}（{source['toolCount']} 个工具）的脚本哈希不同")
+        warnings.append({"code": "mcp_install_required", "message":
+            f"{detail}，单独重启无法同步。"
+            "请先暂停共享写入、核对并备份差异，再通过「XY Tools/编辑器工具集 → MCP Bridge → 安装 / 更新 MCP」更新并重连客户端。"})
+    if restart:
+        warnings.append({"code": "mcp_restart_required", "message": "运行脚本与启动时不同或已不可读，请核对脚本路径后重连客户端。"})
+    elif src_hash and src_hash != RUNNING_SCRIPT_SHA256:
+        warnings.append({"code": "running_differs", "message": "运行中的 MCP 与工程安装源不同，请核对客户端脚本路径及版本。"})
+    return {
+        "package": pkg, "installed": installed, "projectSource": source, "disk": disk,
+        "sourceMatchesInstalled": src_hash == user_hash if src_hash and user_hash else None,
+        "sourceMatchesRunning": src_hash == RUNNING_SCRIPT_SHA256 if src_hash else None,
+        "runningMatchesInstalled": user_hash == RUNNING_SCRIPT_SHA256 if user_hash else None,
+        "runningFromInstalled": from_user, "projectIndependent": project_mode,
+        "installUpdateScope": "shared", "activeScriptMatchesSource": bool(src_hash and src_hash == RUNNING_SCRIPT_SHA256 and not restart),
+        "restartRequired": restart, "installUpdateRequired": update,
+        "agent": _agent_health(project, pkg, warnings), "warnings": warnings,
+    }
+
+
+def bridge_health(project):
+    editor = UP.editor_info if _same_project(project, UP.editor_info.get("projectPath")) else {}
     pipe_pkg = _package_artifact(editor.get("pipelineRoot"), "com.unity.pipeline")
     peer, pipe_error = None, None
     if _same_project(project, UP.project_path) and not UP.binding_blocked:
@@ -549,16 +665,14 @@ def bridge_health(project):
                 pipe_error = str(e)
     return {
         "version": SERVER_VERSION, "pid": os.getpid(), "scriptPath": os.path.abspath(__file__),
-        "package": pkg, "server": {"version": SERVER_VERSION, "pid": os.getpid(),
+        **_version_health(project, editor),
+        "server": {"version": SERVER_VERSION, "pid": os.getpid(),
                                   "path": os.path.abspath(__file__), "runningSha256": RUNNING_SCRIPT_SHA256},
         "editor": ({**editor, "assemblyOnDisk": script_info(editor["editorAssemblyPath"])
                      if editor.get("editorAssemblyPath") else None} if editor else None),
         "pipeline": {"package": pipe_pkg, "verifiedPeer": peer, "identityError": pipe_error},
-        "runningSha256": RUNNING_SCRIPT_SHA256, "disk": script_info(__file__),
-        "installed": installed, "projectSource": source,
+        "runningSha256": RUNNING_SCRIPT_SHA256,
         "registeredTools": len(ALL_TOOLS), "exposedTools": len(TOOLS),
-        "restartRequired": script_info(__file__).get("sha256") != RUNNING_SCRIPT_SHA256,
-        "sourceMatchesInstalled": source.get("sha256") == installed.get("sha256") if source and "sha256" in source and "sha256" in installed else None,
     }
 
 
@@ -972,12 +1086,12 @@ def run_advanced_tool(name, args):
 ALL_TOOLS = [
     {
         "name": "unity_ping",
-        "description": "检查 Unity Editor 连接状态",
+        "description": "检查 Unity Editor 工程与会话身份，提示 MCP 或当前工程技能版本差异。",
         "inputSchema": {"type": "object", "properties": {}, "required": []},
     },
     {
         "name": "unity_status",
-        "description": "获取 Unity 状态、场景、MCP 运行版本与脚本哈希、工具数量、安装一致性和是否需要重启。",
+        "description": "只读核对 Unity 状态、包和 Editor 协议、MCP 运行/安装/包内脚本哈希与工具数、工程技能版本，区分更新与重启提示。",
         "inputSchema": {"type": "object", "properties": {}, "required": []},
     },
     {
@@ -1035,7 +1149,7 @@ ALL_TOOLS = [
     },
     {
         "name": "unity_trace",
-        "description": "只读分页读取当前 Unity Editor 的显式探针事件；每个客户端保留自己的 nextCursor。未接线不能据此判断回调或写入；gap 表明证据不连续，不重设已有读者游标。",
+        "description": "只读分页读取显式探针和可选 Play Mode 观察事件。observed 是组件采样或媒体回调，不能证明业务入口或资源写入。每个客户端保留自己的 nextCursor，gap 表明证据不连续。",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
             "cursor": {"type": "string", "description": "上页 nextCursor；首次可省略"},
             "limit": {"type": "integer", "minimum": 1, "maximum": 256, "default": 128}
@@ -1336,7 +1450,7 @@ ALL_TOOLS.append({
 })
 ALL_TOOLS.append({
     "name": "unity_audit_module",
-    "description": "只读体检：Unity 采集事实，按规则包（Agent~/rules/<pack>/rules.json）求值并返回结构化发现。不改工程、不落盘。规则是数据，新增规则无需重编译 Unity。scope=scene 检查当前场景（需要 Unity 开着）；scope=project 检查工程资产（GUID 重复 / asmdef 断裂 / 悬空引用），直接读文件，不需要 Unity。",
+    "description": "Unity 采集事实，按规则包（Agent~/rules/<pack>/rules.json）返回结构化发现。默认只读，只有明确指定 indexPersistence=readWrite 才会写 Library/XYBridge 下的索引缓存。scope=scene 检查当前场景（需要 Unity 开着）；scope=project 检查工程资产（GUID 重复 / asmdef 断裂 / 悬空引用），可离线运行。",
     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
         "scope": {"type": "string", "enum": ["scene", "project"], "default": "scene"},
         "projectPath": {"type": "string", "description": "scope=project 时体检哪个工程（根目录）。不填则用当前绑定的 Unity 工程"},
@@ -1345,10 +1459,18 @@ ALL_TOOLS.append({
         "ruleIds": {"type": "array", "items": {"type": "string"}, "maxItems": 50,
                     "description": "只跑指定规则 id"},
         "offline": {"type": "boolean", "description": "project only: no Editor discovery, no global rule fallback; provide projectPath"},
+        "indexPersistence": {"type": "string", "enum": ["memory", "readOnly", "readWrite"], "default": "memory",
+            "description": "仅 project。memory 不访问磁盘索引，readOnly 只读取已有索引，readWrite 允许原子更新 Library/XYBridge/audit-index-v1.json。只缓存 .meta 的版本指纹和 GUID，续扫游标不跨进程。"},
         "modulePath": {"type": "string", "description": "project-relative Assets folder; prioritize this module and discovered dependencies"},
         "dependencyPaths": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+        "optionalDependencyGuids": {"type": "array", "items": {"type": "string"}, "maxItems": 64,
+            "description": "调用方明确声明可选的 32 位十六进制资源 GUID。仅标记影响依据，保留所有告警。续扫需保持一致。"},
         "scanBudgetBytes": {"type": "integer", "minimum": 1, "maximum": 67108864, "default": 67108864},
-        "continuation": {"type": "string", "description": "resume the same project inventory; use nextContinuation once; results are per page"},
+        "continuation": {"type": "string", "description": "一次性续扫；每页重新比对文件清单、包和编译图，复用未变索引。查看 indexCache 与 scanProgress，变更后需从首页重启。"},
+        "reviewReferences": {"type": "boolean", "default": False,
+            "description": "project 资产页仍首查 60 个位置。启用后保留本页未解析及歧义引用供单独续查。资产续页须保持开启。"},
+        "referenceContinuation": {"type": "string",
+            "description": "传 nextReferenceContinuation 单独续查引用，不与 continuation 混用。保持同工程、模块、依赖和在线状态。单次最多 240 位置、60 个新 GUID 和 60 个材质属性。"},
         "sceneContinuation": {"type": "string", "description": "use nextSceneContinuation for the same unchanged hierarchy"},
         "maxObjects": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 2000},
         "maxFindings": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200}
@@ -1633,10 +1755,18 @@ def _is_builtin_guid(guid):
 # All offline decisions are tied to this project's Assets and locked package roots.
 # A miss in either a package cache or a platform-specific compiler list is not
 # proof that a reference is broken. Keep candidates + provenance for triage.
-_AUDIT_CACHE = {}          # bounded, process-local parsed metadata, no disk writes
+_AUDIT_CACHE = {}          # small package manifests and lock files only
+_AUDIT_INDEXES = {}        # project -> file revisions, parsed metadata and aggregate maps
+_AUDIT_INDEX_LIMIT = 200000  # maximum retained filesystem entries per project
+_AUDIT_DISK_LIMIT = 24 * 1024 * 1024
 _AUDIT_CURSORS = {}        # continuation -> exact inventory + streaming position
 _AUDIT_SAMPLE = 60
+_AUDIT_REFERENCE_CURSORS = {}
+_AUDIT_REFERENCE_TTL = 1800
+_AUDIT_REFERENCE_TARGET = 8192  # pause after the current bounded input chunk
+_AUDIT_REFERENCE_DETAILS = 240
 _AUDIT_MAX_LINE = 256 * 1024
+_AUDIT_TEX_ENV = re.compile(r"^    - ([a-zA-Z_][a-zA-Z_0-9]{0,255}):\s*$")
 
 
 def _audit_put(cache, key, value, limit):
@@ -1657,21 +1787,47 @@ def _audit_inside(path, root):
         return False
 
 
-def _audit_files(root, on_error):
-    for base, dirs, files in os.walk(root, onerror=on_error):
-        # Unity doesn't import .git, Agent~, Documentation~, etc.
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not d.endswith("~")
-                         and _audit_inside(os.path.join(base, d), root)
-                         and not os.path.islink(os.path.join(base, d)))
-        for name in sorted(files):
-            path = os.path.join(base, name)
-            if not name.startswith(".") and not os.path.islink(path):
-                yield path
+def _audit_inventory(root, base, errors):
+    # Do not trust directory mtimes for edits. scandir gets file revisions from
+    # the directory enumeration itself on Windows. Keep paths project-relative
+    # and skip links/junctions, including links used as .meta targets.
+    import stat
+    entries = {}
+    if not _audit_inside(base, root):
+        errors.append(("directory", _rel(root, base), "outside project"))
+        return entries
+    pending = [(base, _rel(root, base))]
+    while pending:
+        folder, prefix = pending.pop()
+        try:
+            with os.scandir(folder) as children:
+                for item in children:
+                    if item.name.startswith(".") or item.name.endswith("~"):
+                        continue
+                    rel = prefix + "/" + item.name
+                    try:
+                        st = item.stat(follow_symlinks=False)
+                    except OSError as ex:
+                        errors.append(("directory", rel, str(ex)))
+                        continue
+                    if getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        entries[rel] = None  # a folder also owns a .meta
+                        pending.append((item.path, rel))
+                    elif stat.S_ISREG(st.st_mode):
+                        entries[rel] = _audit_revision(st)
+        except OSError as ex:
+            errors.append(("directory", prefix, str(ex)))
+    return entries
+
+
+def _audit_revision(st):
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _audit_stat(path):
-    st = os.stat(path)
-    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return _audit_revision(os.stat(path))
 
 
 def _audit_reference_lines(text):
@@ -1717,6 +1873,12 @@ def _audit_cached(path, kind, stats):
         stats["cacheHits"] += 1
         return cached[1]
     stats["cacheMisses"] += 1
+    value = _audit_read_metadata(path, kind, state)
+    _audit_put(_AUDIT_CACHE, key, (state, value), 512)
+    return value
+
+
+def _audit_read_metadata(path, kind, state):
     if state[0] > 4 * 1024 * 1024 and kind != "meta":
         raise ValueError("metadata >4 MiB")
     with open(path, "rb") as stream:
@@ -1733,7 +1895,8 @@ def _audit_cached(path, kind, stats):
                 raise ValueError("expected an object")
             if kind == "asmdef":
                 value = dict(value, _auditLines=_audit_reference_lines(text))
-    _audit_put(_AUDIT_CACHE, key, (state, value), 8192)
+        if _audit_revision(os.fstat(stream.fileno())) != state:
+            raise ValueError("metadata changed during index read")
     return value
 
 
@@ -1754,7 +1917,7 @@ def _audit_editor(root, args):
     return None
 
 
-def _audit_package_roots(root, editor, stats, errors):
+def _audit_package_roots(root, editor, stats, errors, revisions):
     # Never enumerate unrelated versions in Library/PackageCache. Only exact
     # package.json identity + lock version is evidence. External paths are not
     # opened; the Editor may still attest their compiled assembly identities.
@@ -1762,8 +1925,14 @@ def _audit_package_roots(root, editor, stats, errors):
     cache = os.path.join(root, "Library", "PackageCache")
     roots, missing = [], []
     lock = os.path.join(packages, "packages-lock.json")
+    for path in (lock, os.path.join(packages, "manifest.json")):
+        try:
+            if os.path.isfile(path) and _audit_inside(path, root):
+                revisions[_rel(root, path)] = _audit_stat(path)
+        except OSError as ex:
+            errors.append(("package-record", _rel(root, path), str(ex)))
     locked = {}
-    if os.path.isfile(lock):
+    if _rel(root, lock) in revisions:
         try:
             locked = _audit_cached(lock, "json", stats)["dependencies"]
             if not isinstance(locked, dict):
@@ -1797,6 +1966,7 @@ def _audit_package_roots(root, editor, stats, errors):
                     or not (_audit_inside(manifest, cache) or _audit_inside(manifest, packages))):
                 continue
             try:
+                revisions[_rel(root, manifest)] = _audit_stat(manifest)
                 identity = _audit_cached(manifest, "json", stats)
             except (ValueError, OSError) as ex:
                 errors.append(("package-record", _rel(root, manifest), str(ex)))
@@ -1826,32 +1996,189 @@ def _audit_under(path, prefix):
     return bool(prefix) and (path == prefix or path.startswith(prefix + "/"))
 
 
-def _audit_collect_index(root, editor, stats, errors):
-    assets = os.path.join(root, "Assets")
-    roots, unavailable = _audit_package_roots(root, editor, stats, errors)
-    owners, by_guid, by_name, sources, content = {}, {}, {}, [], []
-    meta_seen = asset_metas = 0
-    for base, provenance in [(assets, "Assets")] + roots:
-        def error(exc):
-            errors.append(("directory", _rel(root, exc.filename or base), str(exc)))
-        for path in _audit_files(base, error):
-            ext = os.path.splitext(path)[1].lower()
-            if ext not in (".meta", ".asmdef") and not (provenance == "Assets" and ext in _AUDIT_EXTS):
-                continue
-            rel = _rel(root, path)
+def _audit_cache_location(root, create=False):
+    """Only a regular, private file beneath two real project directories."""
+    import stat
+    folder = os.path.realpath(root)
+    for part in ("Library", "XYBridge"):
+        folder = os.path.join(folder, part)
+        if create:
             try:
+                os.mkdir(folder, 0o700)
+            except FileExistsError:
+                pass
+        info = os.lstat(folder)
+        if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not _audit_inside(folder, root)):
+            raise OSError("unsafe index directory")
+    path = os.path.join(folder, "audit-index-v1.json")
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return path, None
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError("unsafe index file")
+    return path, _audit_revision(info)
+
+
+def _audit_fingerprint(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _audit_payload(project, entries):
+    return json.dumps([1, project, entries], sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _audit_load_disk(root, project, stats):
+    # The checksum detects damage, not authorship. No path, code, assembly
+    # metadata, Editor evidence or continuation is ever taken from the cache.
+    try:
+        path, stamp = _audit_cache_location(root)
+        if stamp is None:
+            raise FileNotFoundError()
+        if stamp[0] > _AUDIT_DISK_LIMIT:
+            raise ValueError("index too large")
+        with open(path, "rb") as stream:
+            raw = stream.read(_AUDIT_DISK_LIMIT + 1)
+        if len(raw) != stamp[0]:
+            raise ValueError("index size changed")
+        data = json.loads(raw.decode("ascii"))
+        if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
+                or data.get("project") != project or not isinstance(data.get("entries"), dict)):
+            raise ValueError("project or format mismatch")
+        entries = data["entries"]
+        if (len(entries) > _AUDIT_INDEX_LIMIT
+                or any(not re.fullmatch("[a-f0-9]{64}", k) or not isinstance(v, str)
+                       or not re.fullmatch("[a-f0-9]{32}", v) for k, v in entries.items())
+                or data.get("checksum") != hashlib.sha256(_audit_payload(project, entries)).hexdigest()):
+            raise ValueError("invalid index")
+        stats.update(diskRead="loaded", diskEntries=len(entries), diskBytes=len(raw))
+        return entries
+    except FileNotFoundError:
+        stats["diskRead"] = "missing"
+    except OSError:
+        stats["diskRead"] = "unavailable"
+    except (ValueError, RecursionError):
+        stats["diskRead"] = "invalid"
+    return {}
+
+
+def _audit_save_disk(root, project, current, stats, loaded=None):
+    if stats["indexPersistence"] != "readWrite" or not current["complete"]:
+        return
+    import tempfile
+    try:
+        path, stamp = _audit_cache_location(root, create=True)
+        if stamp and stamp == current.get("diskStamp"):
+            stats.update(diskWrite="unchanged", diskBytes=stamp[0], diskEntries=current["diskEntries"])
+            return
+        entries = {_audit_fingerprint(repr((rel, state))): guid
+                   for rel, (state, guid) in current["parsed"].items() if rel.lower().endswith(".meta")}
+        if stamp and stats["diskRead"] == "loaded" and entries == loaded:
+            stats["diskWrite"] = "unchanged"
+        else:
+            checksum = hashlib.sha256(_audit_payload(project, entries)).hexdigest()
+            raw = json.dumps(dict(version=1, project=project, checksum=checksum, entries=entries),
+                             separators=(",", ":")).encode("ascii")
+            if len(raw) > _AUDIT_DISK_LIMIT:
+                stats["diskWrite"] = "oversize"
+                return
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), prefix=".audit-", delete=False) as stream:
+                    temporary = stream.name
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                # Verify the destination again before replacing the old file.
+                if _audit_cache_location(root) != (path, stamp):
+                    raise OSError("cache destination changed")
+                os.replace(temporary, path)
+                temporary = None
+            finally:
+                if temporary:
+                    os.unlink(temporary)
+            stamp = _audit_stat(path)
+            stats.update(diskWrite="saved", diskBytes=len(raw), diskEntries=len(entries))
+        current.update(diskStamp=stamp, diskEntries=len(entries))
+    except OSError:
+        stats["diskWrite"] = "unavailable"
+
+
+def _audit_collect_index(root, editor, stats, errors, persistence="memory"):
+    started = time.perf_counter()
+    key = _audit_clean_path(root)
+    project = _audit_fingerprint(key)
+    stats.update(indexPersistence=persistence, diskRead="off" if persistence == "memory" else "memory",
+                 diskWrite="skipped" if persistence == "readWrite" else "off", diskHits=0, diskEntries=0, diskBytes=0)
+    previous = _AUDIT_INDEXES.get(key, {})
+    manifests = {}
+    roots, unavailable = _audit_package_roots(root, editor, stats, errors, manifests)
+    trees = {source: _audit_inventory(root, base, errors)
+             for base, source in [(os.path.join(root, "Assets"), "Assets")] + roots}
+    inventory = (trees, manifests, unavailable)
+    size = sum(map(len, trees.values()))
+    reads_before = stats["cacheMisses"]
+    stats.update(inventoryEntries=size, indexReused=False, indexRetained=False,
+                 validation="scandir paths, size, mtime_ns, ctime_ns; package manifests and Editor identities",
+                 inventoryMs=round((time.perf_counter() - started) * 1000, 2))
+    if not errors and previous.get("complete") and inventory == previous["inventory"]:
+        stats["cacheHits"] += len(previous["parsed"])
+        _audit_save_disk(root, project, previous, stats)
+        stats.update(indexReused=True, indexRetained=True, metadataReads=0,
+                     indexMs=round((time.perf_counter() - started) * 1000, 2))
+        _audit_put(_AUDIT_INDEXES, key, previous, 2)
+        return previous["result"]
+
+    # After an edit rebuild the derived maps from unchanged records and the
+    # changed files only. Absence from the new inventory removes deleted rows.
+    old = previous.get("parsed", {})
+    disk = _audit_load_disk(root, project, stats) if persistence != "memory" and not previous else {}
+    parsed = {}
+    digest = hashlib.sha256()
+    digest.update(repr(sorted(manifests.items())).encode("utf-8", "surrogatepass"))
+    owners, by_guid, by_name, sources, content = {}, {}, {}, [], []
+    meta_seen = asset_metas = asmdef_bytes = 0
+    for provenance, tree in sorted(trees.items()):
+        digest.update(provenance.encode("utf-8", "surrogatepass"))
+        for rel, state in sorted(tree.items()):
+            digest.update(repr((rel, state)).encode("utf-8", "surrogatepass"))
+            if state is None:
+                continue
+            ext = os.path.splitext(rel)[1].lower()
+            if ext not in (".meta", ".asmdef"):
+                if provenance == "Assets" and ext in _AUDIT_EXTS:
+                    content.append((rel, state))
+                continue
+            if ext == ".meta" and provenance == "Assets":
+                meta_seen += 1
+            if ext == ".asmdef":
+                asmdef_bytes += state[0]
+            try:
+                record = old.get(rel)
+                cached_guid = disk.get(_audit_fingerprint(repr((rel, state)))) if ext == ".meta" and disk else None
+                if record and record[0] == state:
+                    stats["cacheHits"] += 1
+                    value = record[1]
+                elif cached_guid:
+                    stats["cacheHits"] += 1
+                    stats["diskHits"] += 1
+                    value = cached_guid
+                else:
+                    stats["cacheMisses"] += 1
+                    value = _audit_read_metadata(os.path.join(root, rel), ext[1:], state)
+                parsed[rel] = (state, value)
                 if ext == ".meta":
-                    if provenance == "Assets":
-                        meta_seen += 1
-                    guid = _audit_cached(path, "meta", stats)
+                    guid = value
                     # Orphan .meta is valid duplicate-GUID evidence, not an asset/assembly.
-                    if os.path.exists(path[:-5]) and _audit_inside(path[:-5], base):
+                    if rel[:-5] in tree:
                         by_guid.setdefault(guid, []).append({"path": rel[:-5], "source": provenance})
                     if provenance == "Assets":
                         owners.setdefault(guid, []).append(rel)
                         asset_metas += 1
-                elif ext == ".asmdef":
-                    body = _audit_cached(path, "asmdef", stats)
+                else:
+                    body = value
                     name = body.get("name")
                     references = body.get("references", [])
                     if not isinstance(name, str) or not name or not isinstance(references, list) or not all(isinstance(ref, str) for ref in references):
@@ -1859,11 +2186,19 @@ def _audit_collect_index(root, editor, stats, errors):
                     by_name.setdefault(name, []).append({"path": rel, "source": provenance})
                     if provenance == "Assets":
                         sources.append((rel, name, references, body["_auditLines"]))
-                else:
-                    content.append((rel, _audit_stat(path)))
             except (OSError, ValueError) as ex:
                 errors.append((ext, rel, str(ex)))
-    return owners, by_guid, by_name, sources, content, unavailable, meta_seen, asset_metas
+    result = (owners, by_guid, by_name, sources, content, unavailable, meta_seen, asset_metas, digest.hexdigest())
+    if size <= _AUDIT_INDEX_LIMIT and asmdef_bytes <= 32 * 1024 * 1024:
+        current = {"inventory": inventory, "parsed": parsed, "complete": not errors, "result": result}
+        _audit_save_disk(root, project, current, stats, disk)
+        _audit_put(_AUDIT_INDEXES, key, current, 2)
+        stats["indexRetained"] = True
+    else:
+        _AUDIT_INDEXES.pop(key, None)
+    stats.update(metadataReads=stats["cacheMisses"] - reads_before,
+                 indexMs=round((time.perf_counter() - started) * 1000, 2))
+    return result
 
 
 _AUDIT_EXTS = frozenset(ext.lower() for ext in _SCAN_EXTS)
@@ -1910,6 +2245,7 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
     import heapq
     from collections import deque
     module, deps = scope_paths
+    review = args.get("reviewReferences", False)
     budget = int(args.get("scanBudgetBytes", _SCAN_BYTE_LIMIT))
     if not 1 <= budget <= _SCAN_BYTE_LIMIT:
         raise ValueError("scanBudgetBytes out of range")
@@ -1928,6 +2264,7 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
             # Do not let one huge file prevent progress on smaller peers.
             heapq.heappush(pending, (stat[0] > budget, tier, rel))
         state = {"signature": signature, "queue": pending, "promoted": set(), "done": set(),
+                 "skippedFiles": [], "skippedReasons": {},
                  "covered": set(), "deferred": deque(), "partials": {}, "active": None, "visitedBytes": 0}
     queue, done, covered = state["queue"], state["done"], state["covered"]
     seen = set()
@@ -1936,6 +2273,7 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
     findings, problems, touched = [], {}, []
     def issue(code):
         problems[code] = problems.get(code, 0) + 1
+        a.setdefault("reasons", set()).add(code)
     def parse_line(line, a):
         nonlocal ref_hits, unknown_count, ambiguous_count
         try:
@@ -1951,6 +2289,16 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
         match = _YAML_KEY.match(text.strip())
         if match:
             a["key"] = match.group(1)
+        if text.startswith("--- "):
+            a.update(key="", component="", inTextures=False, texture=None)
+        elif match and text[:1] and not text[0].isspace():
+            a.update(component=match.group(1), inTextures=False, texture=None)
+        if a.get("component") == "Material" and a["rel"].lower().endswith(".mat"):
+            if text.rstrip() == "    m_TexEnvs:":
+                a.update(inTextures=True, texture=None)
+            elif a.get("inTextures") and text.strip() and not text.startswith("      "):
+                prop = _AUDIT_TEX_ENV.match(text)
+                a.update(inTextures=bool(prop), texture=prop.group(1) if prop else None)
         for match in _GUID_REF.finditer(text):
             guid = match.group(1).lower()
             ref_hits += 1
@@ -1969,11 +2317,21 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
                 ambiguous_count += 1
             else:
                 unknown_count += 1
-            if len(findings) < _AUDIT_SAMPLE:
-                findings.append({"file": a["rel"], "line": a["line"], "key": a["key"], "guid": guid,
-                                 "status": "ambiguous" if hits else "unknown",
-                                 "source": "asset+locked-package index",
-                                 "candidateCount": len(hits), "candidates": hits[:4]})
+            if review or len(findings) < _AUDIT_SAMPLE:
+                row = {"file": a["rel"], "line": a["line"], "column": match.start(1) + 1,
+                       "key": a["key"][:256], "guid": guid,
+                       "status": "ambiguous" if hits else "unknown", "source": "asset+locked-package index",
+                       "candidateCount": len(hits), "candidates": hits[:4]}
+                if len(a["key"]) > 256:
+                    row["keyTruncated"] = True
+                if review:
+                    row["scope"] = _audit_reference_scope(a["rel"], module)
+                if a.get("texture") and text.startswith("        m_Texture:"):
+                    row["materialProperty"] = a["texture"]
+                if (a.get("component"), a["key"]) in {("Animator", "m_Controller"), ("Material", "m_Shader"),
+                                                      ("MonoBehaviour", "m_Script")} and text.startswith("  " + a["key"] + ":"):
+                    row["serializedBinding"] = a["component"] + "." + a["key"]
+                findings.append(row)
     while True:
         a = state["active"]
         if a is None:
@@ -1983,7 +2341,7 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
                 heapq.heappop(queue)
             if not queue and not state["deferred"]:
                 break
-            if read_bytes >= budget:
+            if read_bytes >= budget or (review and len(findings) >= _AUDIT_REFERENCE_TARGET):
                 break
             # Bound carry memory for concurrent long-line chunks (16 x 256 KiB max).
             if queue and len(state["partials"]) < 16:
@@ -1993,7 +2351,7 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
                 rel = state["deferred"].popleft()
                 a = state["partials"].pop(rel)
             state["active"] = a
-        if read_bytes >= budget:
+        if read_bytes >= budget or (review and len(findings) >= _AUDIT_REFERENCE_TARGET):
             break
         rel = a["rel"]
         path = os.path.join(root, rel)
@@ -2026,6 +2384,10 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
                                 parse_line(a["carry"], a)
                             a["line"] += 1
                             a["carry"], a["drop"] = b"", False
+                    # Stop only between chunks, never discard a match from a line already read.
+                    # Worst overshoot is one 64 KiB chunk plus a carried line (<= 256 KiB).
+                    if review and len(findings) >= _AUDIT_REFERENCE_TARGET:
+                        break
             if _audit_stat(path) != table[rel]:
                 raise ValueError("asset changed during scan; restart without continuation")
         except OSError:
@@ -2038,6 +2400,13 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
             done.add(rel)
             if not a["gap"]:
                 covered.add(rel)
+            else:
+                reasons = sorted(a.get("reasons", ()))
+                if len(state["skippedFiles"]) < _AUDIT_SAMPLE:
+                    state["skippedFiles"].append({"file": rel, "reasons": reasons})
+                for reason in reasons:
+                    counts = state["skippedReasons"]
+                    counts[reason] = counts.get(reason, 0) + 1
             state["active"] = None
     state["visitedBytes"] += read_bytes
     # Rotate partial files behind untouched peers. Even when *every* file
@@ -2056,32 +2425,190 @@ def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
     return {"totalFiles": len(content), "visitedThisPage": len(seen), "completedThisPage": len(done) - start_done,
             "fullyScannedThisPage": len(covered) - start_covered, "completedThroughPage": len(done), "fullyScannedThroughPage": len(covered),
             "skippedThroughPage": len(done) - len(covered), "bytesThisPage": read_bytes,
+            "skippedFilesSample": list(state["skippedFiles"]), "skippedFileReasonCounts": dict(state["skippedReasons"]),
+            "skippedFilesTruncated": len(done) - len(covered) > len(state["skippedFiles"]),
             "bytesThroughPage": state["visitedBytes"], "budgetBytes": budget, "hasMore": more,
             "nextContinuation": token, "activeFile": a.get("rel"), "activeOffset": a.get("offset"),
             "modulePath": module or None, "dependencyPaths": list(deps), "touchedSample": touched,
             "directOrTransitiveDependenciesPromoted": len(state["promoted"]),
             "issuesThisPage": problems, "referenceOccurrencesThisPage": ref_hits,
             "unknownOccurrencesThisPage": unknown_count, "ambiguousOccurrencesThisPage": ambiguous_count,
-            "referenceSampleThisPage": findings, "sampleTruncated": unknown_count + ambiguous_count > len(findings),
+            "referenceSampleThisPage": findings[:_AUDIT_SAMPLE], "sampleTruncated": unknown_count + ambiguous_count > _AUDIT_SAMPLE,
+            "referenceLimitReached": bool(review and more and len(findings) >= _AUDIT_REFERENCE_TARGET),
+            "_reviewRows": findings if review else None,
             "byteBudgetScope": "serialized asset contents; metadata enumeration/index reads reported separately",
             "resultsScope": "this page only; combine successive pages, never assume missing evidence is clean"}
 
 
-def _audit_verify_assets(root, editor, sample):
+def _audit_reference_scope(file, module):
+    # Classify the owner of the serialized field, not its unknown target.
+    parts = file.casefold().split("/")[:-1]
+    if any(p in ("sample", "samples", "example", "examples", "demo", "demos") for p in parts):
+        return "samples"
+    if _audit_under(file, module):
+        return "currentModule"
+    if parts[:2] == ["assets", "modules"]:
+        return "otherModules"
+    if parts[:2] == ["assets", "framework"]:
+        return "framework"
+    return "other"
+
+
+def _audit_review_identity(root, editor):
+    if not editor:
+        return None
+    inst = UP.instance or {}
+    if (UP.binding_blocked or not _same_project(root, inst.get("projectPath"))
+            or (UP.project_path and not _same_project(root, UP.project_path))
+            or not _same_project(root, editor.get("projectPath"))):
+        raise ValueError("audit Editor binding changed; restart for the selected project")
+    return (UP.editor_session, UP.generation, inst.get("pid"))
+
+
+def _audit_verify_assets(root, editor, sample, known=()):
     if not editor or not sample:
-        return {}
-    ids = sorted({r["guid"] for r in sample if r["status"] == "unknown"})
-    if not ids:
-        return {}
+        return {}, {}
+    ids = sorted({r["guid"] for r in sample if r["status"] == "unknown" and r["guid"] not in known})
+    properties = {(r["file"], r["materialProperty"]) for r in sample
+                  if r["status"] == "unknown" and r.get("materialProperty")}
+    # The same GUID can occur in many different materials. A cached GUID result
+    # never substitutes for a declaration check on this file and property.
+    if not ids and not properties:
+        return {}, {}
+    if len(ids) > 60 or len(properties) > 60:
+        raise ValueError("assetGuids batch exceeds Editor limit")
+    query = {"scope": "assetGuids", "projectPath": root, "guids": ids}
+    if properties:
+        query["materialProperties"] = [{"file": f, "property": p} for f, p in sorted(properties)]
     try:
-        response = UP.call("audit_module", json.dumps({"scope": "assetGuids", "projectPath": root, "guids": ids}), timeout_s=12)
+        response = UP.call("audit_module", json.dumps(query), timeout_s=12)
         data = json.loads(response.get("message", "")) if response.get("ok") else {}
         if (data.get("scope") == "assetGuids" and data.get("stable") is True
-                and data.get("projectPath") and _audit_clean_path(data["projectPath"]) == _audit_clean_path(root)):
-            return {r["guid"]: r["path"] for r in data.get("guidPaths", []) if r.get("guid") in ids and isinstance(r.get("path"), str)}
+                and _same_project(data.get("projectPath"), root)):
+            paths, declarations = {}, {}
+            for row in data.get("guidPaths") or []:
+                guid = row.get("guid")
+                if guid in paths:  # duplicate or conflicting identities are not proof
+                    return {}, {}
+                if guid in ids and isinstance(row.get("path"), str):
+                    paths[guid] = row["path"]
+            for row in data.get("materialProperties") or []:
+                key = (row.get("file"), row.get("property"))
+                if key in declarations:
+                    return paths, {}
+                if (key in properties and isinstance(row.get("shader"), str) and row["shader"]
+                        and type(row.get("hasProperty")) is bool and type(row.get("textureProperty")) is bool
+                        and (row["hasProperty"] or not row["textureProperty"])):
+                    declarations[key] = row
+            return paths, declarations
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         pass
-    return {}
+    return {}, {}
+
+
+def _audit_impact(row, declarations, optional):
+    if row["guid"] in optional:
+        return "optional", "调用方声明此 GUID 为可选依赖，未核实运行时降级路径。"
+    if row["status"] != "missing":
+        return "unconfirmed", "缺少稳定的当前工程 AssetDatabase 证据，或 GUID 有多个候选。"
+    prop = declarations.get((row["file"], row.get("materialProperty")))
+    if prop:
+        row["shaderEvidence"] = prop
+        if not prop["hasProperty"]:
+            return "suspectedLegacy", "当前 Shader 未声明该纹理属性，疑似历史残留。仍需排查运行时 Shader 切换。"
+        if prop["textureProperty"]:
+            return "currentBinding", "当前 Shader 声明了此纹理属性。尚未验证运行时渲染。"
+    if row.get("serializedBinding"):
+        return "currentBinding", "当前序列化组件字段存在此引用。尚未验证组件是否启用或运行时是否覆盖。"
+    return "unconfirmed", "已核实 GUID 未解析，缺少判断实际用途的证据。"
+
+
+def _audit_check_rows(root, editor, rows, known, optional, identity):
+    with UP._lock:
+        if identity != _audit_review_identity(root, editor):
+            raise ValueError("audit Editor session changed before verification")
+        confirmed, declarations = _audit_verify_assets(root, editor, rows, known)
+        if identity != _audit_review_identity(root, editor):
+            raise ValueError("audit Editor session changed during verification")
+    for row in rows:
+        guid = row["guid"]
+        if row["status"] == "unknown":
+            # None is the absence of stable evidence. Only an explicit empty path proves a miss.
+            path = known.setdefault(guid, confirmed.get(guid))
+            if path is not None:
+                row.update(source="Editor.AssetDatabase.GUIDToAssetPath",
+                           status="resolved" if path else "missing", resolvedPath=path)
+        if row["status"] != "resolved":
+            row["impact"], row["impactEvidence"] = _audit_impact(row, declarations, optional)
+
+
+def _audit_reference_counts(rows):
+    checked = [r for r in rows if r["status"] in ("missing", "resolved")]
+    missing = [r for r in checked if r["status"] == "missing"]
+    return {"occurrences": len(rows), "uniqueGuids": len({r["guid"] for r in rows}),
+            "files": len({r["file"] for r in rows}), "editorCheckedOccurrences": len(checked),
+            "editorCheckedGuids": len({r["guid"] for r in checked}),
+            "missingOccurrences": len(missing), "missingGuids": len({r["guid"] for r in missing}),
+            "ambiguousOccurrences": sum(r["status"] == "ambiguous" for r in rows),
+            "unverifiedOccurrences": sum(r["status"] == "unknown" for r in rows)}
+
+
+def _audit_reference_batch(root, editor, identity, signature, optional, *, page=None, cursor=None):
+    now = time.monotonic()
+    for key, value in list(_AUDIT_REFERENCE_CURSORS.items()):
+        if now >= value["expires"]:
+            _AUDIT_REFERENCE_CURSORS.pop(key, None)
+    if cursor:
+        state = _AUDIT_REFERENCE_CURSORS.get(cursor)
+        if not state or state["signature"] != signature:
+            raise ValueError("referenceContinuation expired or project, Editor session, inventory or scope changed")
+        del _AUDIT_REFERENCE_CURSORS[cursor]  # one use, independent of the asset scan cursor
+    else:
+        state = {"signature": signature, "rows": page.pop("_reviewRows"), "offset": 0, "known": {},
+                 "assetPageId": os.urandom(12).hex(), "assetCursor": page["nextContinuation"],
+                 "hadEarlierAssets": page["bytesThroughPage"] != page["bytesThisPage"],
+                 "skippedThroughPage": page["skippedThroughPage"], "hasMoreAssets": page["hasMore"]}
+    rows, start, known = state["rows"], state["offset"], state["known"]
+    batch, ids, props = [], set(), set()
+    limit = _AUDIT_REFERENCE_DETAILS if cursor else _AUDIT_SAMPLE
+    for row in rows[start:start + limit]:
+        if row["status"] == "unknown":
+            if row["guid"] not in known:
+                ids.add(row["guid"])
+            if row.get("materialProperty"):
+                props.add((row["file"], row["materialProperty"]))
+            if len(ids) > 60 or len(props) > 60:
+                break
+        batch.append(row)
+    _audit_check_rows(root, editor, batch, known, optional, identity)
+    state["offset"] = end = start + len(batch)
+    token = None
+    if end < len(rows):
+        state["expires"] = time.monotonic() + _AUDIT_REFERENCE_TTL
+        token = os.urandom(16).hex()
+        _audit_put(_AUDIT_REFERENCE_CURSORS, token, state, 8)
+    counts = _audit_reference_counts(rows)
+    groups = {scope: [] for scope in ("currentModule", "otherModules", "samples", "framework", "other")}
+    impacts = dict(currentBinding=0, suspectedLegacy=0, optional=0, unconfirmed=0)
+    for row in rows:
+        groups[row["scope"]].append(row)
+        if "impact" in row:
+            impacts[row["impact"]] += 1
+    review = {**counts, "assetPageId": state["assetPageId"], "offset": start, "returnedOccurrences": len(batch),
+              "visitedOccurrences": end, "remainingOccurrences": len(rows) - end,
+              "allOccurrencesVerified": counts["editorCheckedOccurrences"] == len(rows),
+              "impactCountsThroughReview": impacts, "byScope": {k: _audit_reference_counts(v) for k, v in groups.items()},
+              "skippedThroughPage": state["skippedThroughPage"], "hasMoreAssets": state["hasMoreAssets"],
+              "hadEarlierAssets": state["hadEarlierAssets"],
+              "skippedVerification": {"ambiguous": counts["ambiguousOccurrences"],
+                                      "noStableEditorEvidence": sum(r["status"] == "unknown" for r in rows[:end])},
+              "countScope": "仅本资产页未解析及歧义位置。复核进度累计，不可逐页相加。跨资产页或范围按明细 guid 去重，位置按 file、line、column 区分。示例目录优先归类。",
+              "detailsSource": "referenceReview.details" if cursor else "scanProgress.referenceSampleThisPage"}
+    if cursor:
+        review["details"] = batch
+    asset_cursor = state["assetCursor"]
+    return {"referenceReview": review, "nextReferenceContinuation": token,
+            "nextContinuation": asset_cursor if asset_cursor in _AUDIT_CURSORS else None}
 
 
 def _collect_project_facts(project_root, warnings, args=None, editor=None):
@@ -2090,43 +2617,60 @@ def _collect_project_facts(project_root, warnings, args=None, editor=None):
         raise ValueError("不是 Unity 工程（找不到 Assets 目录）: " + project_root)
     errors, stats = [], {"cacheHits": 0, "cacheMisses": 0}
     priorities = _audit_priority_paths(project_root, args)
-    owners, gids, names, sources, content, missing_packages, meta_count, parsed_meta = _audit_collect_index(
-        project_root, editor, stats, errors)
+    optional = {g.lower() for g in args.get("optionalDependencyGuids", [])}
+    if any(not re.fullmatch(r"[a-f0-9]{32}", g) for g in optional):
+        raise ValueError("optionalDependencyGuids must contain 32 hexadecimal digits per GUID")
+    cursor = args.get("referenceContinuation")
+    review = args.get("reviewReferences", bool(cursor))
+    identity = _audit_review_identity(project_root, editor)
+    owners, gids, names, sources, content, missing_packages, meta_count, parsed_meta, revision = _audit_collect_index(
+        project_root, editor, stats, errors, args.get("indexPersistence", "memory"))
+    # Stable hash includes source identity and file revisions, not cache hit counts.
+    # A cursor never carries evidence into a different project/scope/revision.
+    snapshot = hashlib.sha256()
+    for item in (_audit_clean_path(project_root), priorities, sorted(optional), revision, missing_packages, errors,
+                 editor or {}, bool(args.get("offline")), review, identity if review else None):
+        snapshot.update(json.dumps(item, sort_keys=True, ensure_ascii=True).encode())
+    if cursor:
+        result = _audit_reference_batch(project_root, editor, identity, snapshot.hexdigest(), optional, cursor=cursor)
+        return {**result, "referenceOnly": True, "projectPath": project_root.replace("\\", "/"),
+                "indexCache": stats, "indexIssueCount": len(errors), "unavailablePackageCount": len(missing_packages)}
     duplicates = [{"guid": g, "paths": sorted(paths)[:12], "pathCount": len(paths)}
                   for g, paths in sorted(owners.items()) if len(paths) > 1]
     evidence = _audit_asm_evidence(editor, gids, names, sources)
     grouped = {k: [row for row in evidence if row["status"] == k] for k in ("resolved", "ambiguous", "unknown", "broken")}
-    # Stable hash includes source identity and file revisions, not cache hit counts.
-    # A cursor never carries evidence into a different project/scope/revision.
-    snapshot = hashlib.sha256()
-    for item in (_audit_clean_path(project_root), priorities, sorted(content), sorted(gids.items()),
-                 sorted(names.items()), sources, missing_packages, errors, editor or {}):
-        snapshot.update(json.dumps(item, sort_keys=True, ensure_ascii=True).encode())
     page = _audit_asset_page(project_root, args, content, gids, snapshot.hexdigest(), priorities)
     sample = page["referenceSampleThisPage"]
-    confirmed = _audit_verify_assets(project_root, editor, sample)
-    dangling, verified = {}, 0
+    review_result = {}
+    if review:
+        review_result = _audit_reference_batch(project_root, editor, identity, snapshot.hexdigest(), optional, page=page)
+    else:
+        page.pop("_reviewRows")
+        _audit_check_rows(project_root, editor, sample, {}, optional, identity)
+    dangling = {}
+    impacts = dict(currentBinding=0, suspectedLegacy=0, optional=0, unconfirmed=0)
     for row in sample:
-        guid = row["guid"]
-        if guid not in confirmed:
-            continue
-        row["source"] = "Editor.AssetDatabase.GUIDToAssetPath"
-        verified += 1
-        row["status"] = "resolved" if confirmed[guid] else "missing"
-        row["resolvedPath"] = confirmed[guid]
-        if not confirmed[guid]:
-            dangling.setdefault(guid, []).append({k: row[k] for k in ("file", "line", "key")})
+        if row["status"] == "missing":
+            dangling.setdefault(row["guid"], []).append({k: row[k] for k in ("file", "line", "key")})
+        if "impact" in row:
+            impacts[row["impact"]] += 1
+    verified = sum(row["status"] in ("resolved", "missing") for row in sample)
     page["unverifiedOccurrencesThisPage"] = page["unknownOccurrencesThisPage"] - verified
     page["editorCheckedOccurrencesThisPage"] = verified
+    page["editorCheckedGuidsThisPage"] = len({row["guid"] for row in sample if row["status"] in ("resolved", "missing")})
     page["missingOccurrencesThisPage"] = sum(len(refs) for refs in dangling.values())
+    page["impactCountsInSample"] = impacts
+    page["impactScope"] = "仅本页未解析或歧义样本，按引用位置计数。字段或 Shader 声明不证明运行时影响，不能据此删除引用。"
     unknown = grouped["unknown"] + grouped["ambiguous"]
     if errors:
         warnings.append("部分索引不可读；详见 indexIssues。")
-    if page["hasMore"]:
+    if page["referenceLimitReached"]:
+        warnings.append("本页已达到引用保留上限，使用 nextContinuation 扫描剩余资产。")
+    elif page["hasMore"]:
         warnings.append("本页预算用尽；传 nextContinuation 继续，当前页不是全工程结论。")
     if page["skippedThroughPage"]:
         warnings.append("部分资产未能逐行读取；详见 scanProgress。")
-    return {"present": True, "projectPath": project_root.replace("\\", "/"),
+    return {**review_result, "present": True, "projectPath": project_root.replace("\\", "/"),
             "authority": "Editor.CompilationPipeline+UPM/locked files" if editor else "offline:Assets+packages-lock+verified package.json",
             "metaCount": meta_count, "parsedMetaCount": parsed_meta, "parsedGuidCount": len(owners),
             "duplicateGuidCount": len(duplicates), "duplicateGuids": duplicates[:_AUDIT_SAMPLE],
@@ -2221,6 +2765,8 @@ def _project_facts(args, warnings):
         project = _collect_project_facts(root, warnings, args, _audit_editor(root, args))
     except ValueError as e:
         return None, str(e)
+    if project.get("referenceOnly"):
+        return {"scope": "project", "project": project, "warnings": warnings}, None
     return {
         "scope": "project",
         "project": project,
@@ -2276,12 +2822,21 @@ def _load_rule_packs(facts, args, warnings):
 
 
 def run_audit(args):
-    """只读体检：不改工程、不落盘，失败也不影响 Unity 状态。"""
+    """默认只读。仅在显式允许后更新工程的 Library 索引缓存。"""
     scope = args.get("scope") or "scene"
-    if scope == "scene" and any(k in args for k in ("modulePath", "dependencyPaths", "scanBudgetBytes", "continuation", "offline")):
+    if scope == "scene" and any(k in args for k in ("modulePath", "dependencyPaths", "optionalDependencyGuids",
+                                                   "scanBudgetBytes", "continuation", "offline", "indexPersistence",
+                                                   "reviewReferences", "referenceContinuation")):
         raise ValueError("project scan options require scope=project")
     if scope == "project" and "sceneContinuation" in args:
         raise ValueError("sceneContinuation requires scope=scene")
+    if "referenceContinuation" in args:
+        if ("continuation" in args or not args.get("reviewReferences", True) or
+                not re.fullmatch(r"[0-9a-f]{32}", args["referenceContinuation"])):
+            return PipelineToolResult(json.dumps({
+                "ok": False, "errorCode": "invalidReferenceContinuation",
+                "error": "referenceContinuation requires a separate valid review cursor without continuation"
+            }), True)
     if scope == "scene":
         facts, error = _scene_facts(args)
     elif scope == "project":
@@ -2294,6 +2849,19 @@ def run_audit(args):
         )
 
     warnings = list(facts.get("warnings") or [])
+    project = facts.get("project") or {}
+    if project.get("referenceOnly"):
+        review = project["referenceReview"]
+        more = bool(project["nextReferenceContinuation"])
+        partial = bool(more or not review["allOccurrencesVerified"] or review["skippedThroughPage"]
+                       or review["hasMoreAssets"] or review["hadEarlierAssets"] or project["indexIssueCount"])
+        steps = ["仅复核原资产页引用，未追加资产扫描或重新执行规则。按 guid 跨页去重。"]
+        if more:
+            steps.append("传 nextReferenceContinuation 继续复核本资产页。")
+        if project.get("nextContinuation"):
+            steps.append("复核后用原资产 nextContinuation 及 reviewReferences=true 继续扫描。")
+        return tool_result(json.dumps({**project, "ok": True, "scope": scope, "partial": partial, "truncated": more,
+                                       "warnings": warnings, "nextSteps": steps}, ensure_ascii=False))
     try:
         packs = _load_rule_packs(facts, args, warnings)
     except ValueError as e:
@@ -2302,7 +2870,6 @@ def run_audit(args):
     max_findings = int(args.get("maxFindings") or 200)
 
     findings, reports, hits, evaluated = [], [], 0, 0
-    project = facts.get("project") or {}
     if not project.get("present"):
         project = {}
     page = project.get("scanProgress", {})
@@ -2394,6 +2961,10 @@ def run_audit(args):
     for rid in sorted(unknown_ids):
         reports.append({"ruleId": rid, "evaluated": False, "status": "skipped", "reason": "ruleId not present in loaded packs"})
     suggestions = []
+    if project.get("nextReferenceContinuation"):
+        suggestions.append("单独传 nextReferenceContinuation 作为 referenceContinuation，复核本资产页其余位置。资产续扫保留 reviewReferences=true。")
+    elif page.get("sampleTruncated"):
+        suggestions.append("本页仅复核前 60 处样本。如需全部位置，请从首个资产页开启 reviewReferences=true。")
     if page.get("hasMore"): suggestions.append("Pass nextContinuation with the same project/module/dependencies to continue; this page alone is not the entire project.")
     if facts.get("nextSceneContinuation"): suggestions.append("Pass nextSceneContinuation as sceneContinuation before the hierarchy changes.")
     if project.get("unknownAsmdefRefCount") or page.get("unverifiedOccurrencesThisPage"):
@@ -2401,7 +2972,8 @@ def run_audit(args):
     if hits > len(findings): suggestions.append("Filter ruleIds or raise maxFindings to inspect omitted hits.")
     if page.get("skippedThroughPage") or project.get("indexIssueCount"):
         suggestions.append("Inspect indexIssues and scanProgress.issuesThisPage for unsupported/unreadable input; do not equate it with a clean scan.")
-    cut = bool(hits > len(findings) or facts.get("truncated") or page.get("hasMore") or project.get("evidenceTruncated"))
+    cut = bool(hits > len(findings) or facts.get("truncated") or page.get("hasMore") or
+               project.get("nextReferenceContinuation") or project.get("evidenceTruncated"))
     if hits > len(findings):
         warnings.append("命中数超过 maxFindings=%d；规则仍全部求值。" % max_findings)
     partial = bool(cut or pack_failed or not evaluated or unknown_ids or
@@ -2414,7 +2986,7 @@ def run_audit(args):
     for key in ("projectPath", "authority", "metaCount", "scannedAssetCount", "duplicateGuidCount", "asmdefCount",
                 "brokenAsmdefRefCount", "resolvedAsmdefRefCount", "ambiguousAsmdefRefCount", "unknownAsmdefRefCount",
                 "assemblyEvidence", "indexCache", "indexIssues", "indexIssueCount", "unavailablePackages", "unavailablePackageCount",
-                "scanProgress", "danglingRefCount"):
+                "scanProgress", "danglingRefCount", "referenceReview", "nextReferenceContinuation"):
         output[key] = project.get(key)
     return tool_result(json.dumps(output, ensure_ascii=False))
 
@@ -2432,7 +3004,7 @@ def _xy_inventory_version(text):
     return match.group(1).strip() if match else None
 
 # Bounded, read-only module evidence. Do not import or execute a project-supplied inspector.
-_CTX_SECTIONS = ("config", "entry", "lifecycle", "mounts", "nodes", "resources", "loaders",
+_CTX_SECTIONS = ("config", "entry", "lifecycle", "asyncRisks", "mounts", "nodes", "resources", "loaders",
                  "dependencies", "reverseImpacts", "crossPointRisks")
 _CTX_SERIAL = (".asset", ".prefab", ".unity", ".mat", ".controller", ".anim", ".overridecontroller",
                ".playable", ".rendertexture", ".shadergraph", ".vfx", ".asmdef", ".asmref")
@@ -2442,19 +3014,33 @@ _CTX_CSTOKEN = re.compile(r'//[^\n]*|/\*[\s\S]*?(?:\*/|$)|"{3,}[\s\S]*?"{3,}|(?:
 _CTX_LIFE = re.compile(r"\b(?:void|IEnumerator|Task|UniTask|Awaitable|ValueTask)(?:\s*<[^;{}()]+>)?\s+"
                        r"((?:On)?(?:Enter|Exit|Leave|Release|Unload|Load|Init|Initialize)(?:Async)?|"
                        r"Awake|Start|OnEnable|OnDisable|OnDestroy|Dispose|OnApplicationQuit)\s*\(")
-_CTX_LOAD = re.compile(r"\b(?:(\w+)\s*\.\s*)?(Load(?:[A-Za-z0-9_]*))\s*(?:<[^<>{};()\n]+>)?\s*\(")
+_CTX_LOAD = re.compile(r"\b(?:((?:\w+\s*\.\s*)?\w+)\s*\.\s*)?(Load(?:[A-Za-z0-9_]*))\s*(?:<[^<>{};()\n]+>)?\s*\(")
+_CTX_CONST = re.compile(r"\bconst\s+(?:string|(?:System\.)?String)\s+(\w+)\s*=")
+_CTX_LITERAL = re.compile(r'\s*@?"([^"\\\r\n]{1,240})"\s*')
+_CTX_ARG = re.compile(r'\s*((?:\w+\s*\.\s*)?\w+)\s*')
 _CTX_MOUNT = re.compile(r"\bAddComponent\s*(?:<\s*([\w.]+)\s*>\s*\(|\(\s*typeof\s*\(\s*([\w.]+)|\()")
 _CTX_SCHEMA = {"name": "unity_module_context",
     "description": "只读定位 Unity 模块/点位。默认摘要含源码定位；expand 按 sections 展开。离线证据不等于运行轨迹；不会因业务脚本运行时挂载而报 Prefab 缺失。",
     "inputSchema": {"type":"object", "additionalProperties":False, "required":["projectPath","module"],
       "properties":{"projectPath":{"type":"string","description":"本机 Unity 工程绝对路径"},
-        "module":{"type":"string","description":"精确 Assets/... 模块目录、目录名、Ident 或 PoiCode；歧义不自动选"},
+        "module":{"type":"string","description":"精确 Assets/... 模块目录、目录名、Ident 或 PoiCode。仅匹配四位数字后缀时只返回候选，需按完整路径重查。"},
         "mode":{"type":"string","enum":["summary","expand"],"default":"summary"},
         "sections":{"type":"array","minItems":1,"maxItems":len(_CTX_SECTIONS),
                     "items":{"type":"string","enum":list(_CTX_SECTIONS)}},
         "limit":{"type":"integer","minimum":1,"maximum":150,"default":40},
         "offset":{"type":"integer","minimum":0,"maximum":5000,"default":0},
-        "prefabSnapshot":{"type":"string","description":"可选：显式请求同工程当前编辑器对本模块内精确 Prefab Asset 路径的只读快照。不接受模糊搜索。"}}}}
+        "loaderArguments":{"type":"array","maxItems":32,
+            "description":"按方法指定资源键所在实参，从 1 开始。LoadVideo 默认取第 3 个，其余 Load* 默认取第 1 个。方法名可写 LoadAudio、Loader.LoadAudio、Util.Loader.LoadAudio，具体规则优先。",
+            "items":{"type":"object","additionalProperties":False,"required":["method","argument"],
+                     "properties":{"method":{"type":"string"},"argument":{"type":"integer","minimum":1,"maximum":16}}}},
+        "prefabSnapshot":{"type":"string","description":"同工程编辑器中模块内的精确 Assets/...prefab 资产路径。大型 Prefab 自动分页，其余可用 prefabPageSize 开启分页。"},
+        "prefabOnly":{"type":"boolean","description":"仅请求快照，跳过工程静态扫描。需提供精确 Assets/... 模块目录和 prefabSnapshot，推荐翻页时使用。"},
+        "prefabRoot":{"type":"string","description":"快照子树根，使用返回的 nodePath（含根名）或 indexPath（如 @0/2）。同名路径须用 indexPath。"},
+        "prefabComponent":{"type":"string","description":"只返回有该组件的节点，使用精确类型短名或全名。"},
+        "prefabIncludeInactive":{"type":"boolean","description":"默认包含未激活节点。false 排除未激活节点及其后代。"},
+        "prefabPageSize":{"type":"integer","minimum":1,"maximum":256,"description":"每页最多节点数，默认 128。"},
+        "prefabCursor":{"type":"string","description":"上页 nextCursor。保持原筛选和 prefabSince，资产变化或快照过期后须重新读取。"},
+        "prefabSince":{"type":"string","description":"同资产同筛选的 snapshotId，按兄弟序号路径返回新增、移除和结构变化。未比较组件属性。编辑器最多缓存 4 份快照，空闲 10 分钟后失效。"}}}}
 
 
 def _ctx_under(path, parent):
@@ -2478,6 +3064,7 @@ class _CtxScan:
         self.target, self.evidence = "", {s:[] for s in _CTX_SECTIONS}
         self.counts = {s:0 for s in _CTX_SECTIONS}
         self.unreadable_configs = False
+        self.loader_arguments = {}
 
     def read(self, rel, cap=1024*1024, head=False):
         try:
@@ -2533,14 +3120,140 @@ class _CtxScan:
         else: self.notes.add("evidenceCap: additional evidence not retained; narrow scope")
 
 
+# Review prompts, not a proof of data flow. Inspect method bodies after masking strings/comments.
+_CTX_METHOD_BODY = re.compile(
+    r"\b(?:void|IEnumerator|Task|UniTask|Awaitable|ValueTask)(?:\s*<[^;{}()]{1,256}>)?\s+"
+    r"(\w+)\s*\([^;{}]{0,1024}?\)\s*\{")
+_CTX_ASYNC_STEP = re.compile(
+    r"(?P<awaited>\bawait\b)|(?P<sky>\bRenderSettings\s*\.\s*skybox\s*=(?!=|>))"
+    r"|(?P<mount>\bAddComponent\s*(?=[<(]))|(?P<access>\b(?:gameObject|transform)\s*\.)"
+    r"|(?P<call>\b\w+)\s*\(")
+_CTX_EXIT_METHOD = re.compile(r"(?:On)?(?:Exit|Leave|Unload|Destroy|Disable|Dispose|Release|Cleanup|Clear)(?:Async)?$", re.I)
+_CTX_CHECK_HINTS = (
+    ("session", r"\b(?:IsCurrent|CanContinue|IsCancellationRequested|ThrowIfCancellationRequested|IsDisposed|IsExited|_?exited|_?disposed|_?generation|_?sessionId|_?epoch)\b"),
+    ("component", r"!\s*this\b|\bthis\s*(?:==|!=)\s*null\b|\b(?:IsAlive|isActiveAndEnabled)\b"),
+    ("nullCheck", r"(?:==|!=|\bis)\s*null\b|!\s*\w+\s*\)"),
+    ("ownership", r"\b(?:Owns|IsOwner|ReferenceEquals|_?owner)\b|RenderSettings\s*\.\s*skybox\s*(?:==|!=)"),
+)
+
+
+def _ctx_async_review(scan, rel, code, closing, line):
+    methods, mounts = [], {}
+    for m in _CTX_METHOD_BODY.finditer(code):
+        end = closing.get(m.end()-1)
+        if end is None: continue
+        methods.append((m[1], m.end(), end))
+        mount = _CTX_MOUNT.search(code, m.end(), end)
+        if mount: mounts.setdefault(m[1], []).append(line(mount.start()))
+    for method, start, end in methods:
+        leaving = bool(_CTX_EXIT_METHOD.fullmatch(method))
+        wait = None
+        for item in _CTX_ASYNC_STEP.finditer(code, start, end):
+            pos = item.start()
+            if item["awaited"]:
+                wait = pos
+                continue
+            via, key = [], None
+            resume = wait
+            if item["sky"]:
+                direct = re.match(r"\s*await\b", code[item.end():item.end()+128])
+                if direct: resume = item.end()+direct.end()-5
+                if leaving: key = "restoreOwnership"
+                elif resume is not None: key = "globalWriteAfterAwait"
+            elif wait is not None:
+                if item["mount"]: key = "mountAfterAwait"
+                elif item["access"]:
+                    # Avoid counting gameObject.AddComponent twice.
+                    if not re.match(r"\s*AddComponent\b", code[item.end():item.end()+128]):
+                        key = "componentAccessAfterAwait"
+                elif item["call"] in mounts:
+                    key, via = "mountCallAfterAwait", mounts[item["call"]][:8]
+            if not key: continue
+            segment = code[max(start if resume is None else resume, pos-1500):pos]
+            hints = [name for name, pattern in _CTX_CHECK_HINTS if re.search(pattern, segment, re.I)]
+            checks = {"globalWriteAfterAwait": ["session","nullCheck","ownership"],
+                      "restoreOwnership": ["ownership"]}.get(key, ["session","component"])
+            scan.add("asyncRisks", key, rel, line(pos), item["call"] or item[0].strip(),
+                     method=method, awaitLine=line(resume) if resume is not None else None,
+                     mountCandidateLines=via, guardHints=hints,
+                     review=[name for name in checks if name not in hints],
+                     runtimeObserved=False, assessment="manualReview")
+            scan.notes.add("asyncRisks: lexical sites and nearby guard hints only; confirm branch order, object lifetime and ownership across calls")
+
+
 def _ctx_mask_cs(text):
     # Remove comments and literal contents without shifting offsets or line numbers.
     return _CTX_CSTOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
 
 
+def _ctx_loader_argument(text, code, start, position):
+    # Walk the masked source so commas inside strings, comments, calls, generic
+    # arguments and initializer blocks do not count as parameter separators.
+    stack, number, left = [], 1, start
+    pairs = {"(":")", "[":"]", "{":"}", "<":">"}
+    for i in range(start, min(start+4096,len(code))):
+        c = code[i]
+        if not stack and c in ",)":
+            if number == position:
+                return _CTX_CSTOKEN.sub(lambda m:" " if m[0].startswith("/") else m[0], text[left:i])
+            if c == ")": break
+            number, left = number+1, i+1
+        elif c in pairs:
+            stack.append(pairs[c])
+        elif stack and c == stack[-1]:
+            stack.pop()
+        elif c in ")]}" or (not stack and c in ":;"):
+            # Unbalanced expressions and reordered named arguments are not evidence.
+            break
+    return ""
+
+
+def _ctx_loader_evidence(scan, calls, constants, resources, file_set):
+    # Resolve after all local scripts were inspected. No execution, reflection or
+    # fallback from a dynamic expression to an arbitrary string elsewhere in a file.
+    by_name, by_filename = {}, {}
+    for path in scan.files:
+        stem, ext = os.path.splitext(path.rsplit("/", 1)[-1])
+        if ext.lower() not in ("", ".meta", ".cs", ".asmdef", ".asmref"):
+            by_name.setdefault(stem.casefold(), []).append(path)
+            by_filename.setdefault((stem+ext).casefold(), []).append(path)
+    for rel, n, caller, name, key, ref, position, rule in calls:
+        extra = {}
+        if ref:
+            rows = constants.get(ref, [])
+            if len(rows) == 1:
+                key, declaration = rows[0]
+                extra["constant"] = declaration
+        scan.add("loaders", "callSiteCandidate", rel, n, name, resourceKey=key,
+                 sourceLifecycle=caller, argument=position, **extra)
+        if not key:
+            scan.notes.add("dynamicKeys: computed, shadowed or ambiguous loader arguments are unresolved")
+            continue
+        exact, basis = [], "unknown"
+        api = ".".join(name.split(".")[-2:])
+        if api in ("Resources.Load", "Resources.LoadAsync", "Resources.LoadAll"):
+            exact, basis = resources.get(key, []), "resourcesPath"
+        elif api == "AssetDatabase.LoadAssetAtPath":
+            exact, basis = ([key] if key in file_set else []), "assetPath"
+        elif api.startswith("Loader.Load") or rule:
+            filename = key.rsplit("/",1)[-1].casefold()
+            if filename in by_filename or filename.endswith(".mp4"):
+                exact, basis = by_filename.get(filename, []), "assetFileName"
+            else:
+                exact, basis = by_name.get(filename, []), "assetName"
+            scan.notes.add("loader: matching file names are candidates only; bundle contents and actual loads are unknown")
+        scan.add("resources", "constantLoaderArgument" if extra else "literalLoaderArgument",
+                 rel, n, key, loader=name, argument=position, assetCandidates=exact[:20], candidateCount=len(exact),
+                 basis=basis, resolution="assetCandidate" if len(exact)==1 else "ambiguous" if exact else "unknown", **extra)
+        for p in exact[:20]:
+            scan.add("dependencies","resourcesKeyCandidate",rel,n,p,via=key)
+            if _ctx_cross(scan, p): scan.add("crossPointRisks","resourceKeyCandidate",rel,n,p)
+
+
 def _ctx_scripts(scan, sources, identity, resources, file_set):
     import bisect
     classes, hook_candidates, declared_hooks, site_calls = [], [], {}, []
+    constants, loader_calls = {}, []
     for rel in sources:
         text = scan.read(rel)
         if text is None: continue
@@ -2548,16 +3261,48 @@ def _ctx_scripts(scan, sources, identity, resources, file_set):
         ends = [m.start() for m in re.finditer("\n", code)]
         line = lambda i: 1 + bisect.bisect_left(ends, i)
         namespaces = sorted(set(re.findall(r"\bnamespace\s+([\w.]+)", code)))
+        class_braces = {}
         for m in _CTX_CLASS.finditer(code):
             name, base = m.group(1), (m.group(2) or "").strip()[:150]
             obvious = bool(re.search(r"\b(?:ModuleBase|MonoBehaviour)\b", base))
             classes.append((name, namespaces, base, rel, line(m.start()), obvious))
+            brace = re.match(r"[^{};]*\{", code[m.end():m.end()+500])
+            if brace: class_braces[m.end()+brace.end()-1] = name
         # Associate call sites with the enclosing lifecycle body, not merely the preceding line.
         # Brace pairs are computed after masking comments/strings; a missing brace is unknown.
-        opened, closing = [], {}
+        opened, closing, type_stack, blocks, scopes = [], {}, [], [], []
         for token in re.finditer(r"[{}]",code):
-            if token[0]=="{": opened.append(token.start())
-            elif opened: closing[opened.pop()]=token.start()
+            if token[0]=="{":
+                opened.append(token.start())
+                if token.start() in class_braces: type_stack.append(token.start())
+            elif opened:
+                left = opened.pop()
+                closing[left] = token.start()
+                if type_stack and type_stack[-1] == left: type_stack.pop()
+            blocks.append(token.start())
+            scopes.append((type_stack[-1] if type_stack else None, opened[-1] if opened else None))
+        _ctx_async_review(scan, rel, code, closing, line)
+        def scope(pos):
+            i = bisect.bisect_left(blocks, pos)-1
+            return scopes[i] if i >= 0 else (None, None)
+        # A competing parameter/local declaration makes unqualified lookup unsafe.
+        shadowed = set(re.findall(r"\b(?!return\b|await\b)\w+[?<>\[\]]*\s+(\w+)\s*(?=[,);])", code))
+        for dec in _CTX_CONST.finditer(code):
+            cls, block = scope(dec.start())
+            if cls is None or cls != block:
+                shadowed.add(dec[1])
+                continue
+            lit = _CTX_LITERAL.match(text, dec.end(), dec.end()+400)
+            # Retain unresolved declarations as well. A second declaration under
+            # another #if branch must never make the literal branch look unique.
+            key = lit[1] if lit and text[lit.end():lit.end()+1] == ";" else None
+            row = (key, dict(name=dec[1], path=rel, line=line(dec.start()), declaringType=class_braces[cls]))
+            constants.setdefault((rel, cls, dec[1]), []).append(row)
+            constants.setdefault((class_braces[cls], dec[1]), []).append(row)
+        for local_name in re.finditer(r"\b(?:var|string|String|object)\s+(\w+)\s*=", code):
+            cls, block = scope(local_name.start())
+            if cls != block or re.search(r"[(,]\s*$", code[max(0,local_name.start()-64):local_name.start()]):
+                shadowed.add(local_name[1])
         spans=[]
         for m in _CTX_LIFE.finditer(code):
             ev = (m[1], rel, line(m.start()))
@@ -2584,22 +3329,22 @@ def _ctx_scripts(scan, sources, identity, resources, file_set):
             # Exclude declarations; this is lexical evidence, not dynamic call resolution.
             suffix = code[m.end():m.end()+250]
             if re.match(r"[^();{}]*\)\s*(?:where\b[^{};]*)?(?:\{|=>)", suffix): continue
-            name = (m[1]+"." if m[1] else "") + m[2]
-            tail = text[m.end():m.end()+400]
-            lit = re.match(r'\s*"([^"\\\r\n]{1,240})"\s*(?=[,)])', tail)
+            name = (re.sub(r"\s+", "", m[1])+"." if m[1] else "") + m[2]
+            rule = next((candidate for candidate in (name, ".".join(name.split(".")[-2:]), m[2])
+                         if candidate in scan.loader_arguments), None)
+            position = scan.loader_arguments.get(rule, 1)
+            raw = _ctx_loader_argument(text, code, m.end(), position)
+            lit = _CTX_LITERAL.fullmatch(raw)
             key = lit[1] if lit else None
-            n = line(m.start())
-            scan.add("loaders", "callSiteCandidate", rel, n, name, resourceKey=key,sourceLifecycle=owner(m.start()))
-            if not key:
-                scan.notes.add("dynamicKeys: non-literal loader arguments are unresolved")
-                continue
-            exact = resources.get(key, []) if name in ("Resources.Load","Resources.LoadAsync","Resources.LoadAll") else []
-            if name=="AssetDatabase.LoadAssetAtPath" and key in file_set: exact=[key]
-            scan.add("resources","literalLoaderArgument",rel,n,key,loader=name,assetCandidates=exact[:20],
-                     resolution="assetCandidate" if len(exact)==1 else "ambiguous" if exact else "unknown")
-            for p in exact[:20]:
-                scan.add("dependencies","resourcesKeyCandidate",rel,n,p,via=key)
-                if _ctx_cross(scan, p): scan.add("crossPointRisks","resourceKeyCandidate",rel,n,p)
+            arg, ref = _CTX_ARG.fullmatch(raw), None
+            if arg:
+                ident = re.sub(r"\s+", "", arg[1])
+                if "." in ident: ref = tuple(ident.split("."))
+                elif ident not in shadowed: ref = (rel, scope(m.start())[0], ident)
+            if len(loader_calls) < 5150:
+                loader_calls.append((rel, line(m.start()), owner(m.start()), name, key, ref, position, rule))
+            else: scan.notes.add("loaderLimit: remaining loader call sites not expanded")
+    _ctx_loader_evidence(scan, loader_calls, constants, resources, file_set)
     for caller,callee,receiver,rel,n in site_calls:
         targets=declared_hooks.get(callee,[])
         scan.add("lifecycle","sourceCallCandidate",rel,n,callee,caller=caller,receiver=receiver,
@@ -2666,8 +3411,10 @@ def _ctx_nodes(scan, path, body):
     if not objects: scan.notes.add("prefabNodes: serialized hierarchy not established; use Editor snapshot")
 
 
-def _ctx_assets(scan, local, identity, need_reverse=True):
+def _ctx_assets(scan, local, identity, sections):
     from collections import deque
+    need_reverse = "reverseImpacts" in sections or "crossPointRisks" in sections
+    need_graph = need_reverse or "dependencies" in sections
     ids, resources = {}, {}
     scan.files.sort()
     file_set=set(scan.files)
@@ -2675,13 +3422,19 @@ def _ctx_assets(scan, local, identity, need_reverse=True):
         if "/Resources/" in f and not f.endswith(".meta"):
             key=os.path.splitext(f.rsplit("/Resources/",1)[1])[0]
             resources.setdefault(key,[]).append(f)
-        if f.endswith(".meta"):
+        if need_graph and f.endswith(".meta"):
             pre=scan.read(f, 220, head=True)
             m=re.search(r"^guid:\s*([a-fA-F0-9]{32})\s*$", pre or "", re.M)
             if m and (f[:-5] in file_set or f[:-5] in scan.folder_set): ids.setdefault(m[1].lower(),[]).append(f[:-5])
             elif m: scan.notes.add("orphanOrUnindexedMeta: orphaned or out-of-scope assets are not resolved")
     # Local source evidence takes priority over broad optional external scans.
     _ctx_scripts(scan,sorted(f for f in local if f.endswith(".cs") and "/Editor/" not in f),identity,resources,file_set)
+    if not need_graph:
+        if "nodes" in sections:
+            for path in sorted(p for p in local if p.endswith(".prefab")):
+                body = scan.read(path)
+                if body is not None: _ctx_nodes(scan, path, body)
+        return
     local_ids = {g for g,paths in ids.items() if any(_ctx_under(p,scan.target) for p in paths)}
     serial = lambda f: f.lower().endswith(_CTX_SERIAL)
     done=set()
@@ -2727,21 +3480,90 @@ def _ctx_assets(scan, local, identity, need_reverse=True):
     return resources
 
 
-def _ctx_snapshot(root, module, rel):
+_PREFAB_OPTIONS = ("prefabRoot","prefabComponent","prefabIncludeInactive","prefabPageSize","prefabCursor","prefabSince")
+
+
+def _ctx_prefab_failure(reason, code="prefabUnavailable"):
+    # Legacy editors may return Exception.ToString(), including local source paths.
+    message = re.split(r"[\r\n]|\s+at\s+[\w.]+\(", str(reason), maxsplit=1)[0][:300].strip()
+    action = "Check the bound editor and exact asset path, then request the first page again."
+    if code == "ambiguousPrefabPath" or "Ambiguous Prefab path" in message:
+        code, message = "ambiguousPrefabPath", "Ambiguous Prefab path. Multiple siblings have the same name."
+        action = "Choose a candidate indexPath as prefabRoot. If none are listed, page the parent first."
+    elif "Stale" in message or "Expired" in message:
+        code, action = "stalePrefabSnapshot", "Restart without prefabCursor or prefabSince."
+    return dict(ok=False, status="unknown", errorCode=code, reason=message or "Prefab unavailable",
+                nextAction=action)
+
+
+def _ctx_attach_prefab(result, root, module, args):
+    try:
+        snapshot = _ctx_snapshot(root, module, args.get("prefabSnapshot",""), args)
+    except (ValueError, OSError) as exc:
+        snapshot = _ctx_prefab_failure(exc, "invalidPrefabRequest")
+    result["editorPrefab"] = snapshot
+    if snapshot["status"] != "observed":
+        # Module discovery can succeed while the requested snapshot is unavailable.
+        result.update(ok=False, moduleStatus=result["status"], status="unknown",
+                      error=snapshot["reason"], errorCode=snapshot["errorCode"], nextAction=snapshot["nextAction"])
+    return result
+
+
+def _ctx_snapshot(root, module, rel, args):
     if not _ctx_under(rel,module) or not rel.endswith(".prefab") or not os.path.isfile(_ctx_local(root, rel)):
         raise ValueError("Prefab snapshot requires an exact existing prefab path inside the resolved module")
-    if not UP.project_path or os.path.normcase(os.path.realpath(UP.project_path)) != os.path.normcase(root):
-        return {"status":"unknown","reason":"no matching bound Unity Editor; offline evidence retained"}
+    options={k:args[k] for k in _PREFAB_OPTIONS if k in args}
+    for key,limit in (("prefabRoot",4096),("prefabComponent",512),("prefabCursor",64),("prefabSince",64)):
+        if key in options and (not options[key].strip() or "\x00" in options[key] or len(options[key])>limit):
+            raise ValueError("Invalid " + key)
+    if options:
+        options.setdefault("prefabPageSize",128)
     # The receiving editor independently verifies project identity in this SAME request.
     try:
-        r=_unity_call("module_context_prefab",json.dumps({"projectPath":root,"assetPath":rel}), timeout_s=8)
+        with UP._lock:
+            if not UP.project_path or os.path.normcase(os.path.realpath(UP.project_path)) != os.path.normcase(root):
+                return _ctx_prefab_failure("No matching bound Unity Editor", "editorNotBound")
+            r=_unity_call("module_context_prefab",json.dumps({"projectPath":root,"assetPath":rel,**options}), timeout_s=8)
         v=json.loads(r["message"])
-        if v.get("assetPath")!=rel or os.path.normcase(v.get("projectPath",""))!=os.path.normcase(root):
+        if not isinstance(v,dict) or v.get("assetPath")!=rel or os.path.normcase(v.get("projectPath",""))!=os.path.normcase(root):
             raise ValueError("Editor evidence identity mismatch")
+        if v.get("errorCode") == "ambiguousPrefabPath":
+            candidates, count = v.get("candidates"), v.get("candidateCount")
+            if (not isinstance(candidates,list) or not 2 <= len(candidates) <= 16 or
+                    type(count) is not int or count < len(candidates)):
+                raise ValueError("Invalid Prefab path candidates")
+            choices = []
+            for row in candidates:
+                if (not isinstance(row,dict) or not isinstance(row.get("nodePath"),str)
+                        or not re.fullmatch(r"@0(?:/[0-9]+)+",row.get("indexPath",""))
+                        or type(row.get("activeSelf")) is not bool or type(row.get("childCount")) is not int
+                        or row["childCount"] < 0):
+                    raise ValueError("Invalid Prefab path candidate")
+                choices.append({k:row[k] for k in ("nodePath","indexPath","activeSelf","childCount")})
+            return dict(_ctx_prefab_failure("", "ambiguousPrefabPath"), assetPath=rel,
+                        candidates=choices, candidateCount=count, truncated=count>len(choices))
+        if v.get("ok") is False or v.get("errorCode"):
+            return _ctx_prefab_failure(v.get("reason","Editor did not return a Prefab snapshot"))
+        if "nodes" in v:
+            rows,offset,count,total=v["nodes"],v["offset"],v["returned"],v["total"]
+            if (not isinstance(rows,list) or not all(isinstance(row,dict) for row in rows)
+                    or any(type(n) is not int or n<0 for n in (offset,count,total))
+                    or not isinstance(v["snapshotId"],str) or not v["snapshotId"]
+                    or count!=len(rows) or count>options.get("prefabPageSize",128) or offset+count>total
+                    or v["truncated"] is not (offset+count<total) or (not count and total)
+                    or v["nextCursor"]!=(v["snapshotId"]+":"+str(offset+count) if v["truncated"] else "")
+                    or v.get("since","")!=options.get("prefabSince","")
+                    or options.get("prefabCursor","")!=(v["snapshotId"]+":"+str(offset) if offset else "")):
+                raise ValueError("Invalid or mismatched Prefab page")
+            return dict(status="observed",kind="EditorPrefabAsset",assetPath=rel,
+                        **{k:v[k] for k in ("nodes","offset","returned","total","snapshotId","nextCursor",
+                                           "truncated","since","coverage") if k in v})
+        if options:
+            raise ValueError("Editor did not apply Prefab page options. Upgrade the Editor Bridge.")
         return dict(status="observed",kind="EditorPrefabAsset", assetPath=rel,
                     structure=json.loads(v["structureJson"]), poiContext=v["poiContext"])
     except (RuntimeError, OSError, TypeError, KeyError, ValueError) as exc:
-        return {"status":"unknown","reason":str(exc)[:300]}
+        return _ctx_prefab_failure(exc)
 
 
 def module_context_data(args):
@@ -2761,7 +3583,21 @@ def module_context_data(args):
     mode=args.get("mode","summary")
     sections=args.get("sections",list(_CTX_SECTIONS))
     scan=_CtxScan(root)
+    for item in args.get("loaderArguments", []):
+        method = item["method"]
+        if (len(method)>160 or not re.fullmatch(r"(?:[^\W\d]\w*\.){0,2}Load\w*",method)
+                or method in scan.loader_arguments):
+            raise ValueError("loaderArguments requires unique Load* method names with up to two qualifiers")
+        scan.loader_arguments[method] = item["argument"]
+    scan.loader_arguments.setdefault("LoadVideo", 3)
     version=_xy_inventory_version(scan.read("ProjectSettings/ProjectVersion.txt") or "")
+    if args.get("prefabOnly"):
+        if not exact or not args.get("prefabSnapshot") or not os.path.isdir(_ctx_local(root, module)):
+            raise ValueError("prefabOnly requires an exact Assets/... directory and prefabSnapshot")
+        result = dict(ok=True, status="resolved", projectPath=root, unityVersion=version, module=module,
+                      modulePath=module, readOnly=True, runtimeObserved=False, sourceKind="prefabOnly",
+                      unknowns=["static module evidence not requested"])
+        return _ctx_attach_prefab(result, root, module, args)
     scan.walk()
     if not scan.dir_complete: scan.notes.add("discoveryLimit: asset inventory incomplete")
     allowed=set(scan.folders); scan.folder_set=allowed
@@ -2786,10 +3622,23 @@ def module_context_data(args):
         for p in sorted(allowed):
             if p!="Assets" and p.rsplit("/",1)[-1]==module:
                 candidates.setdefault(p,[]).append({"kind":"directoryName","path":p})
+    suffix_only = not candidates and bool(re.fullmatch(r"[0-9]{4}", module))
+    if suffix_only:
+        suffix = re.compile(r"(?<![0-9])" + module + r"$")
+        for p in sorted(modules):
+            path, fields = configs.get(p, (None, {}))
+            if suffix.search(p.rsplit("/",1)[-1]):
+                candidates.setdefault(p, []).append({"kind":"directorySuffix", "path":p})
+            for value, n in fields.get("Ident", []):
+                if suffix.search(value):
+                    candidates.setdefault(p, []).append({"kind":"identSuffix","path":path,"line":n,"value":value})
     res={"ok":True,"projectPath":root,"unityVersion":version,"module":module,"modulePath":None,
          "readOnly":True,"mode":mode,"sourceKind":"staticProjectFiles","runtimeObserved":False,
          "candidateCount":len(candidates),"candidates":[{"modulePath":p,"basis":candidates[p][:8]} for p in sorted(candidates)[:50]]}
-    if len(candidates)!=1 or (not exact and (not scan.dir_complete or scan.unreadable_configs)):
+    if suffix_only and candidates:
+        res["requiresExactSelection"] = True
+        scan.notes.add("numericSuffix: suggested module paths only; confirm the full identity")
+    if suffix_only or len(candidates)!=1 or (not exact and (not scan.dir_complete or scan.unreadable_configs)):
         res["status"]="ambiguous" if len(candidates)>1 else "unknown"
         res["unknowns"]=sorted(scan.notes)+["No unique module was selected. Supply an exact Assets/... directory."]
         return res
@@ -2816,7 +3665,7 @@ def module_context_data(args):
                     n=(body.count("\n",0,pos)+1) if pos>=0 else None
                     scan.add("config" if field=="name" else "dependencies","assembly"+field.title(),path,n,v)
         except (ValueError, AttributeError): scan.notes.add("assemblyConfig: invalid or unreadable")
-    _ctx_assets(scan,local,identity,"reverseImpacts" in sections or "crossPointRisks" in sections)
+    _ctx_assets(scan,local,identity,sections)
     scan.notes.update(("runtime: execution, callbacks and activation not observed; use session trace",
                        "coverage: static lexical C# candidates and serialized Assets GUIDs only; reflection, active compilation branches, packages and dynamic addresses are unknown"))
     if scan.counts["mounts"]: res["mountPolicy"]="AddComponent is a runtime call site, not a missing serialized component"
@@ -2827,7 +3676,8 @@ def module_context_data(args):
     res["page"]={"offset":offset,"perSection":limit}
     for s in sections: res["evidence"][s]=scan.evidence[s][offset:offset+limit]
     res["unknowns"]=sorted(scan.notes)
-    if args.get("prefabSnapshot"): res["editorPrefab"]=_ctx_snapshot(root,target,args["prefabSnapshot"])
+    if "prefabSnapshot" in args or any(k in args for k in _PREFAB_OPTIONS):
+        return _ctx_attach_prefab(res, root, target, args)
     return res
 
 
@@ -3186,7 +4036,9 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
                 return f"❌ Unity 未连接: {r.get('error', r.get('message', r))}"
             proj = os.path.basename((r.get("projectPath") or "").rstrip("\\/"))
             where = f" | 工程: {proj}" if proj else ""
-            return f"✅ pong | PID: {r.get('processId', '?')}{where}"
+            checks = _version_health(r.get("projectPath") or UP.project_path, r)
+            warnings = "".join(("\nℹ " if item.get("severity") == "info" else "\n⚠ ") + item["message"] for item in checks["warnings"])
+            return f"✅ pong | PID: {r.get('processId', '?')}{where} | MCP {SERVER_VERSION}{warnings}"
         elif name == "unity_status":
             r = UP.call("status")
             return json.dumps({"ok": bool(r.get("ok")), "state": r.get("message"), "error": r.get("error"),

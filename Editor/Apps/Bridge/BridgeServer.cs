@@ -32,7 +32,7 @@ namespace Framework.XYEditor.Bridge
     {
         // ───────────────── 常量 ─────────────────
         /// <summary>Editor TCP 协议实现版本；与 Python MCP 服务版本分开报告。</summary>
-        internal const string BridgeVersion = "2.1.0";
+        internal const string BridgeVersion = "2.2.0";
 
         /// <summary>instance 文件协议版本。MCP 侧只认这个值，旧版本文件直接跳过。</summary>
         private const int SchemaVersion = 2;
@@ -70,20 +70,21 @@ namespace Framework.XYEditor.Bridge
         private static string _unityVersion;
         private static string _assemblyPath;
         private static string _moduleId;
+        private static string _mcpSource;
 
         // PackageManager and Application metadata must be sampled on the Unity main thread.
         private static void CapturePackageIdentity()
         {
             _xyPackageRoot = _pipelinePackageRoot = _assemblyPath = _moduleId = null;
             _unityVersion = Application.unityVersion;
+            try { _mcpSource = BridgeSetup.SourceDescription(); }
+            catch (Exception) { _mcpSource = "（配套脚本不可读，请检查插件安装）"; }
             try
             {
                 var assembly = typeof(BridgeServer).Assembly;
                 _assemblyPath = assembly.Location;
                 _moduleId = assembly.ManifestModule.ModuleVersionId.ToString("D");
-                var info = UnityEditor.PackageManager.PackageInfo.FindForAssembly(assembly);
-                _xyPackageRoot = info != null && info.name == "com.yzj.xyhubtools"
-                    ? info.resolvedPath : Path.Combine(Application.dataPath, "XYHubTools");
+                _xyPackageRoot = BridgeSetup.PackageRoot;
                 foreach (var package in UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages())
                     if (package.name == "com.unity.pipeline") { _pipelinePackageRoot = package.resolvedPath; break; }
             }
@@ -426,6 +427,7 @@ namespace Framework.XYEditor.Bridge
                     char[] readBuffer = new char[4096];
                     var lineBuilder = new StringBuilder(512);
                     bool overLimit = false;
+                    bool firstFrame = true;
                     while (!ct.IsCancellationRequested && !overLimit)
                     {
                         int read = await reader.ReadAsync(readBuffer, 0, readBuffer.Length);
@@ -436,7 +438,7 @@ namespace Framework.XYEditor.Bridge
                             {
                                 string tail = lineBuilder.ToString().TrimEnd('\r');
                                 if (!string.IsNullOrWhiteSpace(tail))
-                                    _ = ProcessIncomingLineAsync(tail, writer, ct);
+                                    _ = ProcessIncomingLineAsync(tail, writer, ct, firstFrame);
                             }
                             break;
                         }
@@ -458,7 +460,8 @@ namespace Framework.XYEditor.Bridge
                                     overLimit = true;
                                     break;
                                 }
-                                _ = ProcessIncomingLineAsync(line, writer, ct);
+                                _ = ProcessIncomingLineAsync(line, writer, ct, firstFrame);
+                                firstFrame = false;
                                 continue;
                             }
 
@@ -504,7 +507,7 @@ namespace Framework.XYEditor.Bridge
             }
         }
 
-        private static async Task ProcessIncomingLineAsync(string json, StreamWriter writer, CancellationToken serverStop)
+        private static async Task ProcessIncomingLineAsync(string json, StreamWriter writer, CancellationToken serverStop, bool firstFrame)
         {
             BridgeEnvelope request = null;
             try
@@ -560,11 +563,19 @@ namespace Framework.XYEditor.Bridge
 
             string acceptedSession = EditorSessionId;
             if (serverStop.IsCancellationRequested || string.IsNullOrEmpty(acceptedSession)) return;
-            // ping is the sole read-only bootstrap; every business envelope must address this exact session.
-            if (request.type != "ping" && (!MatchesProject(request.expectedProjectPath) ||
-                    request.expectedEditorSessionId != acceptedSession))
+            // Legacy and current clients both bootstrap with a bare ping. Subsequent explicit pings
+            // must prove the same project and session as business calls, even on a shared MCP host.
+            bool missingTarget = string.IsNullOrEmpty(request.expectedProjectPath) || string.IsNullOrEmpty(request.expectedEditorSessionId);
+            bool bootstrap = firstFrame && request.type == "ping" && string.IsNullOrEmpty(request.expectedProjectPath)
+                && string.IsNullOrEmpty(request.expectedEditorSessionId);
+            if (!bootstrap && (!MatchesProject(request.expectedProjectPath) || request.expectedEditorSessionId != acceptedSession))
             {
-                await SendEnvelopeAsync(YZJBridge.Err(request.id, "工程或 Editor 会话不匹配，未执行业务请求。"), writer);
+                string reason = missingTarget
+                    ? "缺少目标工程或 Editor 会话，已拒绝请求。请核对用户级 Python MCP 与当前工程配套版本 "
+                        + _mcpSource + "。旧服务请先备份并通过「" + BridgeSetup.McpUpdateEntry
+                        + "」更新，再重连客户端。仅重启无法更新旧脚本。"
+                    : "工程或 Editor 会话不匹配，未执行业务请求。请重新绑定目标工程。";
+                await SendEnvelopeAsync(YZJBridge.Err(request.id, reason), writer);
                 return;
             }
             BridgeEnvelope response;

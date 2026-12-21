@@ -39,6 +39,10 @@ namespace Framework.XYEditor.Bridge
         [Serializable] public sealed class Page
         {
             public bool ok, gap, hasMore;
+            public bool poiObserverEnabled;
+            public int mediaRoots;
+            public bool avProAvailable;
+            public int avProListeners;
             public string epoch, nextCursor, gapReason, error, coverage;
             public long dropped, firstAvailable, latest;
             public TraceEvent[] events;
@@ -127,6 +131,17 @@ namespace Framework.XYEditor.Bridge
         public static void Step(Entry e, string name, string value = "", [CallerFilePath] string file = "",
             [CallerMemberName] string member = "", [CallerLineNumber] int line = 0)
             { Record(e, "step", name, value, file, member, line); }
+
+        // A sampled manager is not evidence of a particular OnEnter/OnExit invocation.
+        // Keep sampled handles out of Active so they cannot invalidate application requests.
+        internal static Entry ObservedManager(string module)
+        {
+            lock (Gate) return new Entry(module, NextId("obs"), Epoch);
+        }
+
+        internal static void Observed(Entry e, string name, string value, [CallerFilePath] string file = "",
+            [CallerMemberName] string member = "", [CallerLineNumber] int line = 0)
+            { Record(e, "observed", name, value, file, member, line); }
 
         public static void Exit(Entry e, string value = "", [CallerFilePath] string file = "",
             [CallerMemberName] string member = "", [CallerLineNumber] int line = 0)

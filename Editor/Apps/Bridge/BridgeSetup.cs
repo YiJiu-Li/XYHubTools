@@ -24,6 +24,7 @@ using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Security.Cryptography;
+using Framework.XYEditor.Agent;
 using UnityEditor;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
@@ -36,10 +37,9 @@ namespace Framework.XYEditor.Bridge
         public const string StableServerName = "xybridge";
 
         /// <summary>
-        /// MCP~ 目录路径。
-        /// 优先从 UPM 包路径解析（发布后），失败则回退到 Assets/XYHubTools/MCP~/（本地开发）。
+        /// 只检查当前 Editor 实际加载的包。UPM 安装源缺文件时不混用 Assets 下的副本。
         /// </summary>
-        private static string McpSourceDir
+        internal static string PackageRoot
         {
             get
             {
@@ -49,35 +49,20 @@ namespace Framework.XYEditor.Bridge
                 var info = UnityEditor.PackageManager.PackageInfo.FindForAssembly(
                     typeof(BridgeSetup).Assembly
                 );
-                if (info != null && !string.IsNullOrEmpty(info.resolvedPath))
-                {
-                    var upmPath = Path.Combine(info.resolvedPath, "MCP~");
-                    if (Directory.Exists(upmPath))
-                        return upmPath;
-                }
-                return Path.Combine(Application.dataPath, "XYHubTools", "MCP~");
+                return info != null && info.name == "com.yzj.xyhubtools" && !string.IsNullOrEmpty(info.resolvedPath)
+                    ? info.resolvedPath : Path.Combine(Application.dataPath, "XYHubTools");
             }
         }
 
         private static string ProjectRoot => Path.GetDirectoryName(Application.dataPath);
 
-        /// <summary>规则包目录，解析方式与 McpSourceDir 一致。</summary>
-        private static string RulesSourceDir
-        {
-            get
-            {
-                var info = UnityEditor.PackageManager.PackageInfo.FindForAssembly(
-                    typeof(BridgeSetup).Assembly
-                );
-                if (info != null && !string.IsNullOrEmpty(info.resolvedPath))
-                {
-                    var upmPath = Path.Combine(info.resolvedPath, "Agent~", "rules");
-                    if (Directory.Exists(upmPath))
-                        return upmPath;
-                }
-                return Path.Combine(Application.dataPath, "XYHubTools", "Agent~", "rules");
-            }
-        }
+        private static string McpSourceDir => Path.Combine(PackageRoot, "MCP~");
+        private static string RulesSourceDir => Path.Combine(PackageRoot, "Agent~", "rules");
+        private static string SourceScript => Path.Combine(McpSourceDir, "xy_mcp_server.py");
+        internal const string McpUpdateEntry = "XY Tools/编辑器工具集 → MCP Bridge → 安装 / 更新 MCP";
+
+        private static string DescribeScript(string text) => ScriptVersion(text) + "（" + ToolCount(text) + " 个工具）";
+        internal static string SourceDescription() => DescribeScript(File.ReadAllText(SourceScript));
 
         private static string UserProfile =>
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -90,6 +75,8 @@ namespace Framework.XYEditor.Bridge
 
         private static double _nextScriptCheck;
         private static string _scriptStatus;
+        internal static string AgentStatus { get; private set; }
+        internal static string ScriptWarning { get; private set; }
 
         internal static string ScriptStatus
         {
@@ -98,20 +85,61 @@ namespace Framework.XYEditor.Bridge
                 if (_scriptStatus != null && EditorApplication.timeSinceStartup < _nextScriptCheck)
                     return _scriptStatus;
                 _nextScriptCheck = EditorApplication.timeSinceStartup + 2;
+                ScriptWarning = null;
+                AgentStatus = AgentVersionStatus();
                 try
                 {
-                    string source = Path.Combine(McpSourceDir, "xy_mcp_server.py");
-                    if (!File.Exists(StableScript)) return _scriptStatus = "尚未安装 Hub 脚本";
+                    string path = SourceScript;
+                    string sourceText = File.ReadAllText(path);
+                    string source = "包内 " + DescribeScript(sourceText);
+                    if (!File.Exists(StableScript))
+                    {
+                        ScriptWarning = "用户级 MCP 尚未安装。请使用下方「安装 / 更新 MCP」，再重连客户端。";
+                        return _scriptStatus = source + " / 用户级未安装";
+                    }
                     string installedText = File.ReadAllText(StableScript);
-                    _scriptStatus = "已安装 " + ScriptVersion(installedText) + " / " + ToolCount(installedText) + " 个工具";
-                    _scriptStatus += File.Exists(source)
-                        ? (ScriptHash(source) == ScriptHash(StableScript) ? " / 与安装源一致" : " / 与安装源不同，请检查后更新")
-                        : " / 安装源不存在";
-                    return _scriptStatus;
+                    string installed = DescribeScript(installedText);
+                    if (ScriptHash(path) != ScriptHash(StableScript))
+                        ScriptWarning = WouldDowngrade(sourceText, installedText)
+                            ? "用户级 MCP 版本或工具数量更高。请先核对本工程插件，避免降级。"
+                            : "用户级 MCP 与包内脚本不同，单独重启无法同步。请先暂停共享写入、核对并备份差异，再使用下方「安装 / 更新 MCP」并重连客户端。";
+                    return _scriptStatus = source + " / 用户级 " + installed + (ScriptWarning == null ? " / 哈希一致" : "");
                 }
-                catch (Exception ex) { return _scriptStatus = "脚本检查失败: " + ex.Message; }
+                catch (Exception ex)
+                {
+                    ScriptWarning = ex.Message;
+                    return _scriptStatus = "无法核对安装源或用户脚本";
+                }
             }
         }
+
+        private static string AgentVersionStatus()
+        {
+            const string entry = "请在「XY Unity 智能体」核对并更新当前工程技能包";
+            try
+            {
+                var source = JsonUtility.FromJson<AgentManifest>(File.ReadAllText(Path.Combine(PackageRoot, "Agent~", "agent.json")));
+                if (source == null || source.id != XYUnityAgentService.SkillId || !Version.TryParse(source.version, out var target))
+                    return "包内技能版本无法识别";
+                string label = "包内 " + source.version + " / ";
+                var root = XYUnityAgentService.InstallPath;
+                if (!Directory.Exists(root)) return label + "本工程未安装。" + entry;
+                var receiptPath = Path.Combine(root, ".xy-agent-install.json");
+                if (!File.Exists(receiptPath)) return label + "缺少安装记录，请核对本地技能，避免覆盖";
+                var receipt = JsonUtility.FromJson<AgentInstallReceipt>(File.ReadAllText(receiptPath));
+                if (receipt == null || receipt.owner != "com.yzj.xyhubtools/" + source.id ||
+                    !Version.TryParse(receipt.version, out var installed) || !File.Exists(Path.Combine(root, "SKILL.md")))
+                    return label + "安装记录或技能文件异常，请核对本地技能，避免覆盖";
+                return label + "本工程记录 " + receipt.version +
+                    (installed < target ? "。" + entry : installed > target ? "。请核对工程插件，避免降级" : "");
+            }
+            catch (Exception ex) { return "无法核对技能版本：" + ex.Message; }
+        }
+
+        private static bool WouldDowngrade(string source, string installed) =>
+            (Version.TryParse(ScriptVersion(source), out var fromPackage)
+                && Version.TryParse(ScriptVersion(installed), out var fromUser)
+                && fromPackage < fromUser) || ToolCount(source) < ToolCount(installed);
 
         private static string ScriptVersion(string text)
         {
@@ -356,7 +384,7 @@ namespace Framework.XYEditor.Bridge
         {
             try
             {
-                string src = Path.Combine(McpSourceDir, "xy_mcp_server.py");
+                string src = SourceScript;
                 if (!File.Exists(src))
                 {
                     Debug.LogError("[XY Bridge] 源文件不存在: " + src);
@@ -368,10 +396,7 @@ namespace Framework.XYEditor.Bridge
                 if (File.Exists(StableScript))
                 {
                     string installedText = File.ReadAllText(StableScript);
-                    Version sourceVersion, installedVersion;
-                    if ((Version.TryParse(ScriptVersion(sourceText), out sourceVersion)
-                        && Version.TryParse(ScriptVersion(installedText), out installedVersion)
-                        && sourceVersion < installedVersion) || ToolCount(sourceText) < ToolCount(installedText))
+                    if (WouldDowngrade(sourceText, installedText))
                         throw new InvalidDataException("安装源版本或工具数量低于已安装脚本，已阻止覆盖。请更新当前工程的 MCP~ 安装源。");
                 }
 

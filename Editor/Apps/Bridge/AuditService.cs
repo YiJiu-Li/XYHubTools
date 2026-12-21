@@ -139,6 +139,7 @@ namespace Framework.XYEditor.Bridge
         internal class AssemblyIdentity
         {
             public string name, path, guid;
+            public string[] references;
         }
 
         [Serializable]
@@ -154,6 +155,19 @@ namespace Framework.XYEditor.Bridge
         }
 
         [Serializable]
+        internal class MaterialQuery
+        {
+            public string file, property;
+        }
+
+        [Serializable]
+        internal class MaterialPropertyFact
+        {
+            public string file, property, shader;
+            public bool hasProperty, textureProperty;
+        }
+
+        [Serializable]
         internal class ProjectIndexFacts
         {
             public string scope, projectPath;
@@ -161,6 +175,7 @@ namespace Framework.XYEditor.Bridge
             public AssemblyIdentity[] assemblies;
             public PackageIdentity[] packages;
             public GuidIdentity[] guidPaths;
+            public MaterialPropertyFact[] materialProperties;
         }
 
         private static string CollectProjectIndex(AuditArgs args)
@@ -188,6 +203,7 @@ namespace Framework.XYEditor.Bridge
                     paths.Add(new GuidIdentity { guid = guid, path = AssetDatabase.GUIDToAssetPath(guid) ?? "" });
                 }
                 facts.guidPaths = paths.ToArray();
+                facts.materialProperties = CollectMaterialProperties(args.materialProperties);
             }
             else
             {
@@ -195,17 +211,63 @@ namespace Framework.XYEditor.Bridge
                 foreach (var assembly in UnityEditor.Compilation.CompilationPipeline.GetAssemblies())
                 {
                     string path = UnityEditor.Compilation.CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName(assembly.name) ?? "";
-                    assemblies.Add(new AssemblyIdentity { name = assembly.name, path = path,
+                    var references = new List<string>();
+                    if (assembly.assemblyReferences != null)
+                        foreach (var dependency in assembly.assemblyReferences)
+                            if (dependency != null) references.Add(dependency.name);
+                    references.Sort(StringComparer.Ordinal);
+                    assemblies.Add(new AssemblyIdentity { name = assembly.name, path = path, references = references.ToArray(),
                         guid = string.IsNullOrEmpty(path) ? "" : AssetDatabase.AssetPathToGUID(path) });
                 }
                 var packages = new List<PackageIdentity>();
                 foreach (var package in PackageInfo.GetAllRegisteredPackages())
                     packages.Add(new PackageIdentity { name = package.name, version = package.version, resolvedPath = package.resolvedPath });
+                assemblies.Sort((a, b) => string.CompareOrdinal(a.name, b.name));
+                packages.Sort((a, b) => string.CompareOrdinal(a.name, b.name));
                 facts.assemblies = assemblies.ToArray();
                 facts.packages = packages.ToArray();
             }
             facts.stable = !EditorApplication.isCompiling && !EditorApplication.isUpdating;
             return JsonUtility.ToJson(facts);
+        }
+
+        // Only report declarations from a clean imported material and shader.
+        // Missing evidence must remain distinguishable from HasProperty == false.
+        private static MaterialPropertyFact[] CollectMaterialProperties(MaterialQuery[] queries)
+        {
+            if (queries == null) return Array.Empty<MaterialPropertyFact>();
+            if (queries.Length > 60) throw new ArgumentException("Maximum 60 material property lookups per request");
+            var result = new List<MaterialPropertyFact>();
+            foreach (var q in queries)
+            {
+                if (q == null || string.IsNullOrEmpty(q.file) || string.IsNullOrEmpty(q.property)
+                    || q.property.Length > 256 || !q.file.StartsWith("Assets/", StringComparison.Ordinal)
+                    || !q.file.EndsWith(".mat", StringComparison.OrdinalIgnoreCase)
+                    || q.file.Contains("/../") || q.file.Contains("/./") || q.file.Contains("//")
+                    || q.file.Contains("\\") || q.file.Contains(":")) continue;
+                try
+                {
+                    var material = AssetDatabase.LoadMainAssetAtPath(q.file) as Material;
+                    if (material == null || EditorUtility.IsDirty(material) || AssetDatabase.GetAssetPath(material) != q.file)
+                        continue;
+                    var shader = material.shader;
+                    if (shader == null || shader.name == "Hidden/InternalErrorShader" || ShaderUtil.ShaderHasError(shader)) continue;
+                    // Unity 2022.3 can mark its built-in Standard shader dirty on first use.
+                    // Only immutable engine resources are exempt from the project asset dirty check.
+                    var shaderPath = AssetDatabase.GetAssetPath(shader);
+                    if (EditorUtility.IsDirty(shader) && shaderPath != "Resources/unity_builtin_extra"
+                        && shaderPath != "Library/unity default resources") continue;
+                    int index = shader.FindPropertyIndex(q.property);
+                    bool declared = material.HasProperty(q.property);
+                    if (declared != (index >= 0)) continue;
+                    result.Add(new MaterialPropertyFact {
+                        file = q.file, property = q.property, shader = shader.name, hasProperty = declared,
+                        textureProperty = declared && shader.GetPropertyType(index) == UnityEngine.Rendering.ShaderPropertyType.Texture
+                    });
+                }
+                catch (Exception) { /* An unavailable property must not discard GUID evidence. */ }
+            }
+            return result.ToArray();
         }
 
         // Navigation bookmarks expire on hierarchy/scene changes or a domain reload.
@@ -258,6 +320,7 @@ namespace Framework.XYEditor.Bridge
         {
             public string scope, projectPath, sceneContinuation;
             public string[] guids;
+            public MaterialQuery[] materialProperties;
             public int maxObjects;
         }
 

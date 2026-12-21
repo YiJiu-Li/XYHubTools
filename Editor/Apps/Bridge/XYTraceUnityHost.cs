@@ -53,13 +53,23 @@ namespace Framework.XYEditor.Bridge
             switch (op)
             {
                 case "enter": return XYTraceProbe.Enter(subject, val, file, member, line);
+                case "watch":
+                    var pair = (Tuple<object, GameObject>)token;
+                    XYTraceMedia.Watch((XYTraceProbe.Entry)pair.Item1, pair.Item2);
+                    break;
                 case "start": return XYTraceProbe.Start((XYTraceProbe.Entry)token, subject, val, file, member, line);
                 case "load": XYTraceProbe.Load((XYTraceProbe.Entry)token, val, file, member, line); break;
                 case "step": XYTraceProbe.Step((XYTraceProbe.Entry)token, subject, val, file, member, line); break;
                 case "complete": XYTraceProbe.Complete((XYTraceProbe.Request)token, val, file, member, line); break;
                 case "write": XYTraceProbe.Written((XYTraceProbe.Request)token, subject, key, val, file, member, line); break;
-                case "exit": XYTraceProbe.Exit((XYTraceProbe.Entry)token, val, file, member, line); break;
-                case "cleanup": XYTraceProbe.Cleanup((XYTraceProbe.Entry)token, val, file, member, line); break;
+                case "exit":
+                case "cleanup":
+                    var entry = (XYTraceProbe.Entry)token;
+                    if (op == "exit") XYTraceProbe.Exit(entry, val, file, member, line);
+                    else XYTraceProbe.Cleanup(entry, val, file, member, line);
+                    // Tick removes closed entries on the Editor thread. Callbacks
+                    // already reject inactive sessions even for a worker-thread exit.
+                    break;
                 default: throw new ArgumentException("Unknown trace observation", "op");
             }
             return null;
@@ -83,7 +93,9 @@ namespace Framework.XYEditor.Bridge
                     return XyJ.Fail("limit must be an integer in 1..256");
                 limit = (int)d;
             }
-            return JsonUtility.ToJson(XYTraceProbe.Read(cursor, limit));
+            var page = XYTraceProbe.Read(cursor, limit);
+            XYTraceMedia.Describe(page);
+            return JsonUtility.ToJson(page);
         }
     }
 }

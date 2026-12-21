@@ -26,7 +26,21 @@
 
 Pipeline 另有 `batch` 命令，可能支持事务 Undo 与结果引用；先查实时 schema 和允许命令，不混淆两种 batch 的保证。
 
+## 现场复测
+
+- 已绑定工程的独立脚本与包内哈希一致时，查看 `projectIndependent` 和 `activeScriptMatchesSource`。此时 `shared_install_differs` 是共享副本提示，`installUpdateRequired` 仅对应共享安装。不要为消除提示改动其他工程的服务。
+- `indexPersistence` 默认为 `memory`。要复用跨进程索引，先在获准落盘的测试副本用 `readWrite` 创建或增量更新 `Library/XYBridge/audit-index-v1.json`，重启服务后用 `readOnly` 只读复用。检查 `indexCache.diskRead`、`diskHits`、`metadataReads`。重启或内容改变后从首个资产页开始。
+- `reviewReferences=true` 时先收集本页 `scanProgress.referenceSampleThisPage`。保持相同工程和筛选参数，单独传 `referenceContinuation=nextReferenceContinuation` 取 `referenceReview.details`，直至该游标为空。再用原 `nextContinuation` 作为 `continuation` 取下一资产页。两种游标不能同时传递。`referenceReview` 计数是当前资产页累计值。跨页按 guid 去重，按 file、line、column 核对位置。检查 `skippedThroughPage` 与 `allOccurrencesVerified`，查无 GUID 路径只表示当前 Editor 无法定位。
+- `LoadVideo` 默认看第三个参数。自定义签名可传 `loaderArguments=[{"method":"Util.Loader.LoadAudio","argument":2}]`，序号从 1 起。同名 Prefab 先核对顶层 `ok`、`errorCode` 与 `editorPrefab.candidates`，再用具体 `indexPath` 查询。
+
+- 先绑定目标工程。核对 `unity_status.bridge` 内的 `projectSource`、`installed`、`server`、`agent` 和 `warnings`。临时启动包内脚本时，`restartRequired=false` 仍可能同时出现 `installUpdateRequired=true`。升级前先核对本地改动和共享工程，安装或覆盖需要相应授权。
+- 以四位编号查询时，若 `requiresExactSelection=true`，核对候选标识，改用完整 `modulePath`。静态资源键检查 `constant` 的声明位置和调用点。同名文件只是候选，实际包内内容、加载和写入各需证据。
+- 大 Prefab 首次用精确目录和 `prefabSnapshot`，后续可用 `prefabOnly:true` 跳过工程扫描。原样保留 `prefabRoot`、`prefabComponent`、`prefabIncludeInactive`、`prefabSince`，把 `editorPrefab.nextCursor` 传给 `prefabCursor`。仅在 `editorPrefab.status=observed` 时使用结果。用 `snapshotId` 作下次 `prefabSince` 检查结构差异，组件属性值需另查。
+- 体检记录 `indexCache`、`scanProgress`、跳过项和续扫进度。查看 `referenceSampleThisPage` 中的 `impact` 与 `impactEvidence`。疑似历史残留仍须检查 Shader 切换和动态访问，禁止仅凭分级清理引用。可选依赖只按已确认的 `optionalDependencyGuids` 指定。
+
 ## 隔离工程接入追踪
+
+在获准的 Play Mode 测试副本中，可勾选 `XY Tools/Bridge/观察 PoiMgr 与音视频`，仅当前编辑器会话有效。检查 `unity_trace` 的 `poiObserverEnabled` 和 `mediaRoots`。组件发现约每 0.5 秒一次，音频状态约每 0.1 秒一次，短暂变化可能漏掉。视频事件来自已挂接的 VideoPlayer。`kind=observed` 表示组件观察，不能证明模块回调已执行、视频自然结束或资源已释放。真实入口、加载和写入可用工具包 `MCP~/Adapters/XYModuleTrace.cs`，按同目录 README 接入公共代码。设备构建排除适配器。
 
 在测试副本中，Editor 程序集可参考 `Editor/Apps/Bridge/VerifyTests/XYLifecycleCase.cs`。普通运行时程序集不能引用 Editor 程序集。需要在 Editor Play Mode 观测实际回调时，可把以下方法放进测试适配器。方法与所有调用都放在 `#if UNITY_EDITOR` 内，设备构建不包含探针。
 

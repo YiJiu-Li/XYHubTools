@@ -12,19 +12,19 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 > 不再需要 pywin32。** 升级说明见 [CHANGELOG](CHANGELOG.md)。
 
 
-## Bridge 2.9.0 使用说明
+## Bridge 2.10.0 使用说明
 
-升级时请配套更新 XY Hub Tools 2.9.0 和 Python MCP 服务 2.3.0，重启服务并核对 Editor TCP 2.1.0。旧端缺少会话字段会被拒绝。单步或批量属性写入限于编辑态场景对象，旧批次不能再用 `dry_run=false` 直接写属性。Git 或 TGZ 安装如需运行专用测试，在测试工程 `Packages/manifest.json` 顶层 `testables` 数组中加入 `com.yzj.xyhubtools`，保留其他项。
+配套使用 XY Hub Tools 2.10.0、Python MCP 2.4.0、Editor TCP 2.2.0 和 XY Unity Agent 1.6.0。重连后用 `unity_status` 查看工程、脚本来源和运行进程。工程独立脚本已匹配时，无需为消除信息提示覆盖共享安装。旧端缺少会话字段时会被拒绝。单步或批量属性写入限于编辑态场景对象。Git 或 TGZ 安装如需运行专用测试，在测试工程 `Packages/manifest.json` 顶层 `testables` 数组中加入 `com.yzj.xyhubtools`，保留其他项。
 
 同一工程身份贯穿 TCP 与 Pipeline；连接或域变化后旧计划失效，断线后结果未知不会自动重放。三个新增入口仍由同一个 `MCP~/xy_mcp_server.py` 提供，无新增 Python 模块依赖。
 
 | 入口 / 分组 | 何时使用 |
 |---|---|
-| `unity_module_context` / scene | 给出工程与模块，先查源码、配置和资源线索；仅按需展开或请求同工程 Prefab 快照。 |
-| `unity_trace` / events | 分页读取显式进入、退出、加载、回调、实际写入与清理事件。没有接探针的代码不会被自动观察。 |
+| `unity_module_context` / scene | 按需查看 `asyncRisks`、资源键与依赖。大型 Prefab 可分页读取、按子树筛选或查看结构变化。 |
+| `unity_trace` / events | 读取显式业务探针和可选的组件观察。参考[媒体与会话接入](MCP~/Adapters/README.md)。 |
 | `unity_verify` / scene | 按已绑定工程与源码指纹请求编译检查；仅获准的专用 Editor 可显式运行四个隔离用例。 |
 
-`unity_batch` 默认仅检查结构；先用 `mode:semantic` 获取只读计划，核对目标/旧值/新值后才用 `mode:execute` 和一次性 `planId`。体检不把扫描截断或包引用证据不足解释为“通过”或“缺失”。[参数、证据与案例](Agent~/skills/xy-unity-agent/references/tools-verification.md)。
+`unity_batch` 默认仅检查结构。先用 `mode:semantic` 获取只读计划，核对目标与新旧值后才用 `mode:execute` 和一次性 `planId`。工程体检可用 `reviewReferences=true` 分批复核引用，默认索引只存内存。详见[工具与验证](Agent~/skills/xy-unity-agent/references/tools-verification.md)和[独立回归入口](MCP~/Regression/README.md)。
 
 ## ✨ 功能特性
 
@@ -143,7 +143,7 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 ### 方法 3: 指定版本安装
 
 ```json
-"com.yzj.xyhubtools": "https://github.com/YiJiu-Li/XYHubTools.git#v1.6.0"
+"com.yzj.xyhubtools": "https://github.com/YiJiu-Li/XYHubTools.git#v2.10.0"
 ```
 
 ## 🚀 快速开始

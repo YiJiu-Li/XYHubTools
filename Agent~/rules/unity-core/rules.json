@@ -1,6 +1,6 @@
 {
   "pack": "unity-core",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "title": "通用 Unity 工程体检",
   "description": "与具体业务无关的规则。判定条件是数据，新增规则不需要重编译 Unity 程序集。",
   "rules": [
@@ -10,9 +10,17 @@
       "title": "对象引用了已丢失的脚本",
       "scope": "object",
       "when": [
-        { "fact": "missingScripts", "gt": 0 }
+        {
+          "fact": "missingScripts",
+          "gt": 0
+        }
       ],
-      "evidence": ["path", "missingScripts", "componentCount", "active"],
+      "evidence": [
+        "path",
+        "missingScripts",
+        "componentCount",
+        "active"
+      ],
       "expected": "missingScripts == 0",
       "fixHint": "找到对应脚本文件并恢复（GUID 未变时引用会自动接上），或删除该组件。若脚本已弃用，用 Unity 的「Remove Missing Scripts」清理。"
     },
@@ -22,35 +30,59 @@
       "title": "两个资源共用了同一个 GUID",
       "scope": "project",
       "when": [
-        { "fact": "duplicateGuidCount", "gt": 0 }
+        {
+          "fact": "duplicateGuidCount",
+          "gt": 0
+        }
       ],
-      "evidence": ["duplicateGuidCount", "duplicateGuids.0.guid", "duplicateGuids.0.paths"],
+      "evidence": [
+        "duplicateGuidCount",
+        "duplicateGuids.0.guid",
+        "duplicateGuids.0.paths"
+      ],
       "expected": "duplicateGuidCount == 0",
       "fixHint": "重复 GUID 通常来自拷贝 .meta 或从别处整目录拖入资源。Unity 只会认其中一个，另一个的引用会在重新导入后错乱，而且不报错。修法：删掉其中一个 .meta 让 Unity 重新生成 GUID，再把引用它的地方重新指过去。"
     },
     {
       "id": "unity.asmdef-broken-ref",
       "severity": "error",
-      "title": "asmdef 引用了不存在的程序集",
+      "title": "asmdef 引用格式无效或 GUID 已证实指向非程序集资源",
       "scope": "project",
       "when": [
-        { "fact": "brokenAsmdefRefCount", "gt": 0 }
+        {
+          "fact": "brokenAsmdefRefCount",
+          "gt": 0
+        }
       ],
-      "evidence": ["brokenAsmdefRefCount", "asmdefs.0.name", "asmdefs.0.brokenReferences"],
+      "evidence": [
+        "brokenAsmdefRefCount",
+        "brokenAsmdefRefs.0.file",
+        "brokenAsmdefRefs.0.referenceIndex",
+        "brokenAsmdefRefs.0.reference",
+        "brokenAsmdefRefs.0.reason",
+        "brokenAsmdefRefs.0.candidates"
+      ],
       "expected": "brokenAsmdefRefCount == 0",
-      "fixHint": "引用里的 GUID:xxx 指向的程序集已不存在（常见于删掉或改名了被引用的 asmdef），或写错了程序集名。改成正确的程序集名，或删掉这条引用。"
+      "fixHint": "按文件和 references 下标核实后再修改。未知或歧义项单列 assemblyEvidence，缺少包缓存/当前平台未编译不等于缺失。"
     },
     {
       "id": "unity.dangling-reference",
       "severity": "error",
-      "title": "资产引用了工程里已不存在的资源",
+      "title": "序列化 GUID 在本工程稳定 Editor 资产数据库中未解析",
       "scope": "project",
       "when": [
-        { "fact": "danglingRefCount", "gt": 0 }
+        {
+          "fact": "danglingRefCount",
+          "gt": 0
+        }
       ],
-      "evidence": ["danglingRefCount", "danglingRefs.0.guid", "danglingRefs.0.refs"],
+      "evidence": [
+        "danglingRefCount",
+        "danglingRefs.0.guid",
+        "danglingRefs.0.refs"
+      ],
       "expected": "danglingRefCount == 0",
-      "fixHint": "被引用的资产已删除，但引用还写在文件里。Unity 不会报错，只在检视面板显示 None，于是设置静默回退默认值。典型：场景的 m_LightingSettings 指向已删的 Lighting Settings，之前调的光照参数全丢。修法：要么把资产找回来（从版本库恢复同名 .meta 即可接上），要么在对应面板重新指定或清空该引用。"
+      "fixHint": "先核对文件、行和 YAML 字段，再核实目标是否为包或样例的可选依赖。离线未找到的 GUID 只列为 unknown，不建议自动删除。"
     }
   ]
 }

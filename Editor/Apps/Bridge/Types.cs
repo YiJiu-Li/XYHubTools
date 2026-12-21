@@ -37,6 +37,16 @@ namespace Framework.XYEditor.Bridge
         /// 服务端逐条校验：只有能读到本机 instance 文件的进程才知道它。
         /// </summary>
         public string token = "";
+        // Explicit target supplied by clients. Identity fields below are returned only from ping/status.
+        public string expectedProjectPath;
+        public string expectedEditorSessionId;
+        public string editorSessionId;
+        public string bridgeVersion;
+        public string unityVersion;
+        public string packageRoot;
+        public string pipelineRoot;
+        public string editorAssemblyPath;
+        public string editorModuleId;
     }
 
     /// <summary>代码执行进度快照</summary>

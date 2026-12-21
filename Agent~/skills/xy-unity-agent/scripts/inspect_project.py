@@ -22,14 +22,26 @@ def digest(root, path):
     return hashlib.sha256(inside(root, path).read_bytes()).hexdigest()
 
 
+# Shared inventory grammar: mirrored in the bundled read-only inspect_project CLI.
+def _xy_inventory_config(text):
+    fields = {}
+    for match in re.finditer(r"^[ \t]*(Ident|Namespace|ClassName|PoiCode):[ \t]*([^\r\n]*)", text, re.M):
+        fields.setdefault(match.group(1), []).append((match.group(2).strip(), 1 + text.count("\n", 0, match.start())))
+    return fields
+
+
+def _xy_inventory_version(text):
+    match = re.search(r"^m_EditorVersion:\s*(.+)$", text, re.M)
+    return match.group(1).strip() if match else None
+
+
 def inspect(project, module=None):
     root = Path(project).resolve()
     if not (root / "Assets").is_dir() or not (root / "ProjectSettings/ProjectVersion.txt").is_file():
         raise ValueError("Expected a Unity project root")
     report = {"project": str(root), "readOnly": True}
     version = read_text(root, root / "ProjectSettings/ProjectVersion.txt")
-    match = re.search(r"^m_EditorVersion:\s*(.+)$", version, re.M)
-    report["unityVersion"] = match.group(1).strip() if match else None
+    report["unityVersion"] = _xy_inventory_version(version)
     package_path = root / "Packages/manifest.json"
     deps = json.loads(read_text(root, package_path)).get("dependencies", {}) if package_path.is_file() else {}
     report["relevantPackages"] = {k: (v if re.fullmatch(r"[\w.+-]+", str(v)) else "custom source (inspect locally)")
@@ -48,7 +60,7 @@ def inspect(project, module=None):
     config = target / "ModuleConfigAsset.asset"
     text = read_text(root, config) if config.is_file() else ""
     report["module"] = {"directory": module, "configFields": {
-        k: v.strip() for k, v in re.findall(r"^\s*(Ident|Namespace|ClassName|PoiCode):\s*(.*?)$", text, re.M)
+        k: rows[-1][0] for k, rows in _xy_inventory_config(text).items()
     }}
     report["module"]["asmdefs"] = []
     for path in sorted(target.rglob("*.asmdef")):

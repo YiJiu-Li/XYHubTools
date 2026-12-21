@@ -312,6 +312,22 @@ namespace Framework.XYEditor.Bridge
                         });
                         return YZJBridge.Ok(reqId, await tcs.Task);
                     }
+                    case "verify_scene_ready":
+                        return await RunOnMain(reqId, () =>
+                        {
+                            // The Test Runner may prompt to save modified scenes. Never answer on behalf of the user.
+                            if (EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling ||
+                                EditorApplication.isUpdating || UnityEditor.SceneManagement.PrefabStageUtility.GetCurrentPrefabStage() != null)
+                                return XyJ.Fail("Use an idle Editor outside Prefab Stage");
+                            for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+                                if (UnityEngine.SceneManagement.SceneManager.GetSceneAt(i).isDirty)
+                                    return XyJ.Fail("Unsaved scene changes. Save or discard them yourself before running tests.");
+                            return "{\"ok\":true,\"ready\":true}";
+                        });
+                    case "batch_plan":
+                    case "batch_apply":
+                        return await RunOnMain(reqId, () => msg.expectedEditorSessionId != BridgeServer.EditorSessionId ? XyJ.Fail("Editor session changed before dispatch") : SemanticBatchService.Handle(msg.type, msg.message,
+                            BridgeServer.ProjectRoot, BridgeServer.EditorSessionId));
                     case "audit_module":
                     {
                         // 只采事实，判断在 MCP 侧按规则包做（见 AuditService 头部说明）
@@ -469,6 +485,23 @@ namespace Framework.XYEditor.Bridge
                     }
                     // ═══════════════════════════════════════════════════
                     //  Prefab
+                    case "module_context_prefab":
+                    {
+                        var tcs = new TaskCompletionSource<string>();
+                        string assetPath = msg.message ?? "";
+                        YZJBridge.PostToMainThread(() =>
+                        {
+                            try
+                            {
+                                tcs.SetResult(ComponentService.ModuleContextPrefab(assetPath));
+                            }
+                            catch (Exception ex)
+                            {
+                                tcs.SetException(ex);
+                            }
+                        });
+                        return YZJBridge.Ok(reqId, await tcs.Task);
+                    }
                     case "get_prefab_structure":
                     {
                         var tcs = new TaskCompletionSource<string>();
@@ -526,6 +559,8 @@ namespace Framework.XYEditor.Bridge
                         return await RunOnMain(reqId, () => ProfilerService.Execute(msg.message));
                     case "asset_preview":
                         return await RunOnMain(reqId, () => AssetPreviewService.Execute(msg.message));
+                    case "trace_read":
+                        return await RunOnMain(reqId, () => XYTraceUnityHost.Execute(msg.message));
                     case "frame_debugger":
                         return await RunOnMain(reqId, () => FrameDebuggerService.Execute(msg.message));
                     default:

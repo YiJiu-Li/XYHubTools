@@ -31,11 +31,17 @@ spec.loader.exec_module(m)
 
 
 # ═══════════════════ 假 Unity 服务端 ═══════════════════
+FAKE_PROJECT = str(Path(tempfile.gettempdir()).resolve() / "FakeProject")
+
+
 class FakeUnity:
     """最小可用的 Bridge 服务端：NDJSON、token 校验、可编排的异常行为。"""
 
-    def __init__(self, token="tok", behavior=None):
+    def __init__(self, token="tok", behavior=None, project=None, session="test-editor-session", pid=4242):
         self.token = token
+        self.project = project or FAKE_PROJECT
+        self.session = session
+        self.pid = pid
         self.behavior = behavior or "normal"  # normal | close | silent | error
         self.requests = []
         self.connections = 0
@@ -102,7 +108,7 @@ class FakeUnity:
                     "message": '{"ok":false,"error":"missing asset"}'}
         return {"type": "response", "reply_to": msg.get("id"), "ok": True,
                 "message": "pong" if msg.get("type") == "ping" else "ok",
-                "processId": 4242, "projectPath": "C:/FakeProject"}
+                "processId": self.pid, "projectPath": self.project, "editorSessionId": self.session}
 
     def types(self):
         return [r.get("type") for r in self.requests]
@@ -125,13 +131,13 @@ class InstanceDirMixin:
         self.addCleanup(self.patch.stop)
         self.addCleanup(shutil.rmtree, self.dir, True)
 
-    def write_instance(self, port, token="tok", project="C:/FakeProject", schema=2, name=None):
+    def write_instance(self, port, token="tok", project=FAKE_PROJECT, schema=2, name=None, session="test-editor-session", pid=4242):
         data = {
             "schema": schema,
             "transport": "tcp",
             "host": "127.0.0.1",
             "port": port,
-            "pid": 4242,
+            "pid": pid, "editorSessionId": session,
             "token": token,
             "projectPath": project,
             "unityVersion": "2022.3.53f1",
@@ -160,7 +166,7 @@ class TransportTests(InstanceDirMixin, unittest.TestCase):
 
         sock = self.connect(m._load_instance(path))
         self.assertTrue(sock.connect())
-        self.assertEqual(sock.project_path, "C:/FakeProject")
+        self.assertEqual(sock.project_path, FAKE_PROJECT)
         self.assertIn("ping", unity.types())
 
     def test_dead_port_is_not_treated_as_alive(self):
@@ -316,7 +322,9 @@ class BatchTests(unittest.TestCase):
         self.call.assert_not_called()
 
     def execute(self, steps):
-        with patch.object(m, "bound_project_path", return_value="project"), patch.object(m, "cmd_use_project", return_value="bound"):
+        # These are batch result/stop tests. Dedicated fixture coverage exercises real binding/handshake.
+        from contextlib import nullcontext
+        with patch.object(m, "binding_snapshot", return_value={"projectPath":"project"}), patch.object(m, "binding_scope", return_value=nullcontext()):
             return m.handle("unity_batch", {"steps": steps, "dry_run": False})
 
     def test_assertion_success(self):
@@ -324,27 +332,18 @@ class BatchTests(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertTrue(json.loads(result)["results"][0]["verified"])
 
-    def test_property_edit_then_readback(self):
-        self.call.side_effect = [
-            {"ok": True, "message": '{"ok":true}'},
-            {"ok": True, "message": '{"components":[{"properties":{"m_Enabled":false}}]}'},
-        ]
-        result = self.execute([
-            {"tool": "unity_set_property", "arguments": {"spec": "Light|Light.m_Enabled|false"}},
-            {"tool": "unity_get_component", "arguments": {"target": "Light|UnityEngine.Light"},
-             "expect": {"path": "components.0.properties.m_Enabled", "equals": False}},
-        ])
-        self.assertFalse(result.is_error)
-        self.assertTrue(json.loads(result)["results"][1]["verified"])
-        self.assertEqual(self.call.call_args_list[0].args[0], "set_property")
-        self.assertEqual(self.call.call_args_list[1].args[0], "get_component")
+    def test_legacy_mixed_write_needs_semantic_plan_and_sends_nothing(self):
+        r = self.execute([{"tool":"unity_set_property","arguments":{"spec":"Light|Light.m_Enabled|false"}}, self.steps[0]])
+        self.assertTrue(r.is_error)
+        self.assertEqual([x["status"] for x in json.loads(r)["results"]], ["notExecuted"]*2)
+        self.call.assert_not_called()
 
-    def test_assertion_failure_stops_later_edits(self):
+    def test_read_assertion_followed_by_legacy_write_never_runs(self):
         self.steps[0]["expect"]["equals"] = True
-        result = self.execute(self.steps + [{"tool": "unity_set_property", "arguments": {"spec": "Cube|m_Name|Oops"}}])
-        self.assertTrue(result.is_error)
-        self.assertEqual(json.loads(result)["executedSteps"], 1)
-        self.call.assert_called_once()
+        r = self.execute(self.steps + [{"tool":"unity_set_property","arguments":{"spec":"Cube|m_Name|Oops"}}])
+        self.assertTrue(r.is_error)
+        self.assertEqual(json.loads(r)["writeAttempts"], 0)
+        self.call.assert_not_called()
 
     def test_service_failure_stops_later_edits(self):
         self.call.return_value = {"ok": False, "error": "disconnected"}
@@ -520,7 +519,8 @@ class ProjectAuditTests(unittest.TestCase):
         self.assertEqual(out["metaCount"], 1)
         self.assertEqual(out["warnings"], [])
         # 1 条 object 规则 + 3 条 project 规则
-        self.assertEqual(out["rulesEvaluated"], 4)
+        self.assertEqual(out["rulesEvaluated"], 3)
+        self.assertEqual(next(r for r in out["ruleCoverage"] if r["scope"] == "object")["status"], "skipped")
 
     def test_duplicate_guid_is_detected(self):
         self.meta("Assets/A.mat", "a" * 32)
@@ -531,17 +531,17 @@ class ProjectAuditTests(unittest.TestCase):
         self.assertEqual(sorted(out["findings"][0]["evidence"]["duplicateGuids.0.paths"]),
                          ["Assets/A.mat.meta", "Assets/B.mat.meta"])
 
-    def test_dangling_reference_reports_file_line_and_key(self):
+    def test_unverified_reference_reports_file_line_and_key(self):
         self.meta("Assets/Scenes/S.unity", "2" * 32)
         self.write("Assets/Scenes/S.unity",
                    "--- !u!29 &1\nLightingSettings:\n"
                    "  m_LightingSettings: {fileID: 4890085278179872738, guid: %s,\n    type: 2}\n"
                    % ("9" * 32))
         out, _ = self.audit()
-        self.assertEqual(out["danglingRefCount"], 1)
-        finding = [f for f in out["findings"] if f["ruleId"] == "unity.dangling-reference"][0]
-        self.assertEqual(finding["evidence"]["danglingRefs.0.guid"], "9" * 32)
-        ref = finding["evidence"]["danglingRefs.0.refs"][0]
+        self.assertEqual(out["danglingRefCount"], 0)
+        ref = out["scanProgress"]["referenceSampleThisPage"][0]
+        self.assertEqual(ref["status"], "unknown")
+        self.assertEqual(ref["guid"], "9" * 32)
         self.assertEqual(ref["file"], "Assets/Scenes/S.unity")
         self.assertEqual(ref["line"], 3)
         self.assertEqual(ref["key"], "m_LightingSettings")
@@ -557,12 +557,13 @@ class ProjectAuditTests(unittest.TestCase):
 
     def test_broken_asmdef_reference_is_detected(self):
         self.write("Assets/Editor/A.asmdef", json.dumps(
-            {"name": "A", "references": ["Missing.Asm", "GUID:" + "f" * 32]}))
+            {"name": "A", "references": ["Missing.Asm", "GUID:invalid"]}))
         self.write("Assets/Editor/B.asmdef", json.dumps(
             {"name": "B", "references": ["A"]}))
         out, _ = self.audit()
         self.assertEqual(out["asmdefCount"], 2)
-        self.assertEqual(out["brokenAsmdefRefCount"], 2)
+        self.assertEqual(out["brokenAsmdefRefCount"], 1)
+        self.assertEqual(out["unknownAsmdefRefCount"], 1)
         self.assertEqual([f["ruleId"] for f in out["findings"]], ["unity.asmdef-broken-ref"])
 
     def test_missing_project_path_reports_clear_error(self):

@@ -79,6 +79,7 @@ namespace Framework.XYEditor.Bridge
             public int objectCount;
             public int maxObjects;
             public bool truncated;
+            public string nextSceneContinuation;
             public ObjectFact[] objects;
             public RulePackFact[] rulePacks;
             public string[] warnings;
@@ -97,18 +98,20 @@ namespace Framework.XYEditor.Bridge
         {
             string scope = "scene";
             int maxObjects = DefaultMaxObjects;
+            AuditArgs request = null;
             if (!string.IsNullOrEmpty(argsJson))
             {
-                var args = JsonUtility.FromJson<AuditArgs>(argsJson);
+                var args = request = JsonUtility.FromJson<AuditArgs>(argsJson);
                 if (args != null)
                 {
                     if (!string.IsNullOrEmpty(args.scope))
                         scope = args.scope;
                     if (args.maxObjects > 0)
-                        maxObjects = args.maxObjects;
+                        maxObjects = Math.Min(args.maxObjects, 20000);
                 }
             }
 
+            if (scope == "assemblyIndex" || scope == "assetGuids") return CollectProjectIndex(request);
             var warnings = new List<string>();
             var facts = new AuditFacts
             {
@@ -125,80 +128,139 @@ namespace Framework.XYEditor.Bridge
                     "AuditService 只采集 scene 事实，收到: " + scope
                 );
             }
-            CollectSceneFacts(facts, maxObjects, warnings);
+            CollectSceneFacts(facts, maxObjects, warnings, request?.sceneContinuation);
 
             facts.rulePacks = LoadRulePacks(warnings).ToArray();
             facts.warnings = warnings.ToArray();
             return JsonUtility.ToJson(facts);
         }
 
-        private static void CollectSceneFacts(AuditFacts facts, int maxObjects, List<string> warnings)
+        [Serializable]
+        internal class AssemblyIdentity
+        {
+            public string name, path, guid;
+        }
+
+        [Serializable]
+        internal class PackageIdentity
+        {
+            public string name, version, resolvedPath;
+        }
+
+        [Serializable]
+        internal class GuidIdentity
+        {
+            public string guid, path;
+        }
+
+        [Serializable]
+        internal class ProjectIndexFacts
+        {
+            public string scope, projectPath;
+            public bool stable;
+            public AssemblyIdentity[] assemblies;
+            public PackageIdentity[] packages;
+            public GuidIdentity[] guidPaths;
+        }
+
+        private static string CollectProjectIndex(AuditArgs args)
+        {
+            var root = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            var comparer = Application.platform == RuntimePlatform.WindowsEditor
+                ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (string.IsNullOrEmpty(args.projectPath) || !Path.IsPathRooted(args.projectPath)
+                || !string.Equals(root.TrimEnd('/', '\\'), Path.GetFullPath(args.projectPath).TrimEnd('/', '\\'), comparer))
+                throw new ArgumentException("Audit target project mismatch");
+            var facts = new ProjectIndexFacts {
+                scope = args.scope, projectPath = root.Replace('\\', '/'),
+                stable = !EditorApplication.isCompiling && !EditorApplication.isUpdating
+            };
+            if (!facts.stable) return JsonUtility.ToJson(facts);
+            if (args.scope == "assetGuids")
+            {
+                var guids = args.guids ?? Array.Empty<string>();
+                if (guids.Length > 60) throw new ArgumentException("Maximum 60 GUID lookups per request");
+                var paths = new List<GuidIdentity>();
+                foreach (string guid in guids)
+                {
+                    Guid value;
+                    if (!Guid.TryParseExact(guid, "N", out value)) throw new ArgumentException("Invalid asset GUID");
+                    paths.Add(new GuidIdentity { guid = guid, path = AssetDatabase.GUIDToAssetPath(guid) ?? "" });
+                }
+                facts.guidPaths = paths.ToArray();
+            }
+            else
+            {
+                var assemblies = new List<AssemblyIdentity>();
+                foreach (var assembly in UnityEditor.Compilation.CompilationPipeline.GetAssemblies())
+                {
+                    string path = UnityEditor.Compilation.CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName(assembly.name) ?? "";
+                    assemblies.Add(new AssemblyIdentity { name = assembly.name, path = path,
+                        guid = string.IsNullOrEmpty(path) ? "" : AssetDatabase.AssetPathToGUID(path) });
+                }
+                var packages = new List<PackageIdentity>();
+                foreach (var package in PackageInfo.GetAllRegisteredPackages())
+                    packages.Add(new PackageIdentity { name = package.name, version = package.version, resolvedPath = package.resolvedPath });
+                facts.assemblies = assemblies.ToArray();
+                facts.packages = packages.ToArray();
+            }
+            facts.stable = !EditorApplication.isCompiling && !EditorApplication.isUpdating;
+            return JsonUtility.ToJson(facts);
+        }
+
+        // Navigation bookmarks expire on hierarchy/scene changes or a domain reload.
+        // These are current-page observations, not a frozen snapshot of component values.
+        private static string hierarchyEpoch = Guid.NewGuid().ToString("N");
+        static AuditService()
+        {
+            EditorApplication.hierarchyChanged += () => hierarchyEpoch = Guid.NewGuid().ToString("N");
+        }
+
+        private static void CollectSceneFacts(AuditFacts facts, int maxObjects, List<string> warnings, string cursor)
         {
             var scene = EditorSceneManager.GetActiveScene();
             var roots = scene.GetRootGameObjects();
-
-            var objects = new List<ObjectFact>(Math.Min(roots.Length * 4, maxObjects));
-            bool truncated = false;
-            foreach (var root in roots)
+            string prefix = hierarchyEpoch + ":" + scene.handle + ":";
+            int skip = 0;
+            if (!string.IsNullOrEmpty(cursor) && (!cursor.StartsWith(prefix, StringComparison.Ordinal)
+                || !int.TryParse(cursor.Substring(prefix.Length), out skip) || skip < 0))
+                throw new ArgumentException("Scene continuation expired; restart without sceneContinuation");
+            var stack = new Stack<Transform>();
+            for (int i = roots.Length - 1; i >= 0; i--)
+                if (roots[i] != null) stack.Push(roots[i].transform);
+            var objects = new List<ObjectFact>(Math.Min(roots.Length, maxObjects));
+            int visited = 0;
+            while (stack.Count != 0)
             {
-                if (root == null)
-                    continue;
-                CollectRecursive(root.transform, "", objects, maxObjects, ref truncated);
-                if (truncated)
-                    break;
+                var current = stack.Pop();
+                if (current == null) continue;
+                if (visited++ >= skip)
+                {
+                    var parts = new Stack<string>();
+                    for (var t = current; t != null; t = t.parent) parts.Push(t.name);
+                    objects.Add(BuildObjectFact(current.gameObject, string.Join("/", parts)));
+                }
+                for (int i = current.childCount - 1; i >= 0; i--) stack.Push(current.GetChild(i));
+                if (objects.Count >= maxObjects) break;
             }
-
             facts.scene = scene.name;
             facts.scenePath = scene.path ?? "";
             facts.dirty = scene.isDirty;
             facts.objectCount = objects.Count;
-            facts.truncated = truncated;
+            facts.truncated = stack.Count > 0;
+            facts.nextSceneContinuation = facts.truncated ? prefix + visited : "";
             facts.objects = objects.ToArray();
-
-            if (truncated)
-                warnings.Add(
-                    "对象数超过 maxObjects=" + maxObjects + "，结果不完整；缩小场景或调大上限"
-                );
+            if (facts.truncated) warnings.Add("Scene object budget reached; use nextSceneContinuation.");
         }
 
         [Serializable]
         internal class AuditArgs
         {
-            public string scope;
+            public string scope, projectPath, sceneContinuation;
+            public string[] guids;
             public int maxObjects;
         }
 
-        private static void CollectRecursive(
-            Transform transform,
-            string parentPath,
-            List<ObjectFact> output,
-            int maxObjects,
-            ref bool truncated
-        )
-        {
-            if (transform == null || truncated)
-                return;
-            if (output.Count >= maxObjects)
-            {
-                truncated = true;
-                return;
-            }
-
-            var go = transform.gameObject;
-            string path = string.IsNullOrEmpty(parentPath)
-                ? go.name
-                : parentPath + "/" + go.name;
-
-            output.Add(BuildObjectFact(go, path));
-
-            int childCount = transform.childCount;
-            for (int i = 0; i < childCount; i++)
-            {
-                if (truncated)
-                    return;
-                CollectRecursive(transform.GetChild(i), path, output, maxObjects, ref truncated);
-            }
-        }
 
         private static ObjectFact BuildObjectFact(GameObject go, string path)
         {

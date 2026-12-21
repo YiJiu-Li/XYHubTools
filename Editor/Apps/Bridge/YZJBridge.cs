@@ -145,7 +145,7 @@ namespace Framework.XYEditor.Bridge
                 return;
             lock (_mainThreadQueueLock)
             {
-                _mainThreadQueue.Enqueue(action);
+                _mainThreadQueue.Enqueue(BridgeSessionFence.Guard(action));
             }
         }
 

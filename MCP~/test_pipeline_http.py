@@ -31,6 +31,11 @@ class PipelineTests(unittest.TestCase):
         self.http = patch.object(m._PIPELINE_HTTP, "open")
         self.open = self.http.start()
         self.addCleanup(self.http.stop)
+        # Transport serialization/error tests below isolate the business request.
+        # test_binding_identity.py exercises the actual authenticated GET + POST path on real loopback servers.
+        verify = patch.object(m, "_verify_pipeline")
+        verify.start()
+        self.addCleanup(verify.stop)
         self.reply({"success": True, "result": 2})
 
     def write_descriptor(self, **changes):

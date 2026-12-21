@@ -2,7 +2,7 @@
 name: xy-unity-agent
 description: 使用 XY MCP 辅助 Unity 工程中的点位模块开发、故障诊断、音视频流程、Rokid 手势交互、资源引用检查、功能模板查阅（双手射击等）和批量编辑验证。适用于 ModuleBase、PoiMgr、Prefab、Framework/Template 与点位本地模板相关任务；不用于无关的网页、账户或网络管理。
 metadata:
-  version: "1.4.0"
+  version: "1.5.0"
 ---
 
 # XY Unity Agent
@@ -40,6 +40,8 @@ metadata:
 任务涉及 `UPalm`、`UGrip`、`UScale`、`UGesWrist/UWatch`、`UButton`、`UAccept` 或 `UThrow` 这一组 UXR 手势能力时，再读取 [UXR 手势参考](references/uxr-gestures.md)。它是行为与接入模式参考，不代表目标工程可直接复制相同 namespace、资源标识或生命周期实现。
 
 功能模板统一放在 `references/features/`：需要接入某类点位能力时，先按上表进入对应文档，读取「如何接入 → AI 接入步骤」并核对同名目录中的源码。其他能力可列出该目录按一级标题查找。接入前从目标点位查明进入、退出、资源加载完成和业务事件的实际方法，再把文档示例映射到这些位置。示例中的方法名只属于示例。Markdown 同名的子目录用于存放可直接复制的完整源码，例如双手射击的 5 个 C# 文件；源码和正文都登记在 `agent.json` 的 `files` 中。XY Hub「Rokid → 功能模板」按同一安装目录读取并复制原文，默认展示玩法效果，再切换到接入步骤和按文件预览/复制源码，不另存副本。模板中的行为说明以目标点位实际资源接入为前提；不要把来源私有类型、资源名、路径或资源标识带进目标工程。新增模板只需加入同格式 Markdown、可选同名源码目录，并登记到 `agent.json` 的 `files`，本入口与 Hub 列表均无需改动。
+
+排查跨工程误写、语义计划、点位动态挂载或旧会话回调时，先按关键词查询 [回归案例索引](references/bridge-regressions.json)：`python scripts/search_bridge_cases.py 天空盒`（在本技能目录执行）。每条包含适用版本、证据类型、回归路径和未验证项；索引不是对当前工程的诊断。
 
 ## 路由与 Shader 专项交接
 

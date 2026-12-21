@@ -10,6 +10,12 @@
 
 ---
 
+## 当前源码的验收边界（补充）
+
+旧表保留原决策。本轮已接入工程身份约束、体检覆盖声明、只读语义计划及 context → trace → verify。离线回环、静态夹具、可控回调和使用真实 Unity 引用的 Roslyn 编译分别记录，不能改称“现场验证”。Windows 样本为 Unity 2022.3.53f1。测试包对应 XY Hub Tools 2.9.0 和 Python 服务 2.3.0。
+
+下一道闸门：在授权的独立 Editor 中验证预览场景 EditMode 夹具、真实对象读回和跨 Editor 行为；需要设备的工作另核对 SDK、实际加载 DLL/资源包的指纹与真机日志。当前未对实际点位、打包产物或设备下结论。 [回归与待证项](Agent~/skills/xy-unity-agent/references/bridge-regressions.json)。
+
 ## 0. 一页看完
 
 | 阶段 | 目标 | 主要产出 | 预估 | 状态 |

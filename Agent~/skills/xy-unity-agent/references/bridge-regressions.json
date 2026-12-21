@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "binding.identity",
+      "title": "两个工程的 TCP / Pipeline 不能拼接",
+      "keywords": [
+        "多工程",
+        "误写",
+        "7秒",
+        "超时",
+        "unknown",
+        "replay"
+      ],
+      "rule": "绑定失败即拒绝后续调用；已发送后断线只记录结果未知，不能自动切另一路重放。",
+      "reproduction": "A 仅有 Pipeline、B 仅有 TCP；再模拟已发送后断开，以及保持七秒无回复后在原预算内完成。",
+      "appliesTo": {
+        "unity": "2022.3.53f1",
+        "package": "2.9.0",
+        "server": "2.3.0",
+        "sdk": "No Rokid SDK required by fixture"
+      },
+      "regressions": [
+        "MCP~/test_binding_identity.py::test_only_pipeline_a_tcp_b_zero_b_writes",
+        "MCP~/test_binding_identity.py::test_silent_seven_seconds_then_reply_within_budget",
+        "MCP~/test_binding_identity.py::test_pipeline_disconnect_after_post_no_replay_or_fallback"
+      ],
+      "observed": "本地离线回环与模拟：未对 B 发出业务写入；7 秒沉默不等于超时。",
+      "notProven": "未操作真实多 Editor 或真机。"
+    },
+    {
+      "id": "audit.unverified",
+      "title": "依赖不能解析 ≠ 引用已损坏",
+      "keywords": [
+        "asmdef",
+        "PackageCache",
+        "未知",
+        "覆盖率",
+        "第七行"
+      ],
+      "rule": "优先当前编译/已锁定包证据；二进制、Sample 可选依赖或缺证据要保留覆盖缺口。",
+      "reproduction": "锁定包的四条引用可解析；独立可选示例的第七行无法证明。",
+      "appliesTo": {
+        "unity": "2022.3.53f1",
+        "package": "2.9.0",
+        "server": "2.3.0",
+        "sdk": "No Rokid SDK required by fixture"
+      },
+      "regressions": [
+        "MCP~/test_audit_coverage.py::test_locked_package_four_resolved_one_unknown_sample_line_seven",
+        "MCP~/test_audit_coverage.py::test_unreadable_binary_and_malformed_metadata_never_clean"
+      ],
+      "observed": "合成依赖数据：四条解析、一条保留未知。",
+      "notProven": "不是当前用户工程的缺陷数，也不替代资源库及 Editor 检查。"
+    },
+    {
+      "id": "batch.ambiguity",
+      "title": "语义计划需在第一次写入前验证整批",
+      "keywords": [
+        "20步",
+        "第7步",
+        "同名",
+        "planId",
+        "旧值漂移"
+      ],
+      "rule": "结构检查不接触工程；语义计划只读，执行必须用同一会话的一次性计划。不能承诺事务或自动回滚。",
+      "reproduction": "二十步的第七步目标同名；另测预检后旧值或连接会话变化。",
+      "appliesTo": {
+        "unity": "2022.3.53f1",
+        "package": "2.9.0",
+        "server": "2.3.0",
+        "sdk": "No Rokid SDK required by fixture"
+      },
+      "regressions": [
+        "MCP~/test_semantic_batch.py::test_ambiguous_seventh_step_editor_declines_20",
+        "MCP~/test_semantic_batch.py::test_changed_project_generation_pipeline_or_editor_prevents_apply"
+      ],
+      "observed": "生产计划与解析器在模拟 Unity API 上未执行任何写入；Python 验证传输和票据约束。",
+      "notProven": "未对真实 Editor 场景或 Prefab 做批量写入验证。"
+    },
+    {
+      "id": "context.dynamic-mount",
+      "title": "Prefab 上没有运行时挂载的脚本不能直接报缺失",
+      "keywords": [
+        "点位",
+        "动态挂载",
+        "AddComponent",
+        "Prefab",
+        "配置",
+        "反查"
+      ],
+      "rule": "从配置→候选代码→挂载→目标与引用关系逐级定位，源码线索不是运行时事实。",
+      "reproduction": "显式 AddComponent、会误导的注释/字符串、重复 GUID 或同名类并存。",
+      "appliesTo": {
+        "unity": "2022.3.53f1",
+        "package": "2.9.0",
+        "server": "2.3.0",
+        "sdk": "No Rokid SDK required by fixture"
+      },
+      "regressions": [
+        "MCP~/test_module_context.py::test_summary_and_expand",
+        "MCP~/test_module_context.py::test_ambiguous_class_and_guid_are_not_proven",
+        "MCP~/test_module_context.py::test_comments_and_strings_not_execution"
+      ],
+      "observed": "合成项目静态文件只读；可区分源代码线索、歧义和缺证据。",
+      "notProven": "哪个 SDK 回调实际执行、真正加载的对象版本及设备时序未验证。"
+    },
+    {
+      "id": "trace.late-write",
+      "title": "旧请求返回与旧会话写入是两回事",
+      "keywords": [
+        "SkyBoxCtr",
+        "天空盒",
+        "延迟回调",
+        "同材质",
+        "stale_write",
+        "late_return",
+        "A/B",
+        "二次进入"
+      ],
+      "rule": "保存发起请求的会话 token；记录实际 setter 和调用源。仅返回、材质相等、无日志、分页缺口均不能排除旧写。",
+      "reproduction": "A 退出后 B 进入；B 先完成，再放行 A。受护分支只有迟到返回；负对照绕过守卫并记录真实写入。",
+      "appliesTo": {
+        "unity": "2022.3.53f1",
+        "package": "2.9.0",
+        "server": "2.3.0",
+        "sdk": "No Rokid SDK required by fixture"
+      },
+      "regressions": [
+        "Editor/Apps/Bridge/VerifyTests/XYLifecycleEditTests.cs::GuardedDelayedA",
+        "Editor/Apps/Bridge/VerifyTests/XYLifecycleEditTests.cs::StaleWriteNegativeControl",
+        "MCP~/test_trace_hook.py::test_remote_mutation_not_an_option"
+      ],
+      "observed": "离线 C# 可控 loader/槽位负对照：材质相等仍能定位旧会话实际写；同一核在受护分支没有旧写。",
+      "notProven": "SkyBoxCtr 是待查假设；没有当前点位、真实 RenderSettings.skybox setter、Play Mode 或真机证据。"
+    },
+    {
+      "id": "verify.evidence",
+      "title": "验收区分源码、编译、运行回调、发布物和设备",
+      "keywords": [
+        "编译",
+        "DLL",
+        "MVID",
+        "资源包",
+        "真机",
+        "Rokid",
+        "ARMaz",
+        "负对照",
+        "verify"
+      ],
+      "rule": "工程/域/源码指纹必须匹配；缺测试驱动、证据断档、过早退出或没有负对照，均不能报完整通过。",
+      "reproduction": "用四种受控场景核对首次、快退、旧请求受护和刻意污染。核对每个测试的专属结果和首次异常来源。",
+      "appliesTo": {
+        "unity": "2022.3.53f1",
+        "package": "2.9.0",
+        "server": "2.3.0",
+        "sdk": "No Rokid SDK required by fixture"
+      },
+      "regressions": [
+        "MCP~/test_xy_verify.py::test_negative_control_missing_has_no_false_pass",
+        "MCP~/test_xy_verify.py::test_no_submission_on_source_drift_after_discovery",
+        "MCP~/test_xy_verify.py::test_domain_change_after_tests_invalidates"
+      ],
+      "observed": "Python 模拟驱动、C# 隔离编译和脱离 Unity 的四场景分别记录；不能互相替代。",
+      "notProven": "Editor 预览测试夹具未在 Unity 进程执行。Android、打包 DLL、设备资源、SDK 与真实点位未验证。"
+    }
+  ]
+}

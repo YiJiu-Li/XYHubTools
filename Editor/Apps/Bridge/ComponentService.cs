@@ -233,71 +233,10 @@ namespace Framework.XYEditor.Bridge
         //  message 格式: "目标名称|属性路径|值"
         // ═══════════════════════════════════════════════════════════
 
-        internal static string SetProperty(string spec)
-        {
-            var parts = (spec ?? "").Split('|');
-            if (parts.Length < 3)
-                return "{\"error\":\"usage: targetName|propertyPath|value\"}";
+        internal static string SetProperty(string spec) =>
+            SemanticBatchService.Single(spec, BridgeServer.ProjectRoot, BridgeServer.EditorSessionId);
 
-            string targetName = parts[0].Trim();
-            string propPath = parts[1].Trim();
-            string valueStr = parts[2].Trim();
-
-            var go = FindGameObject(targetName);
-            if (go == null)
-                return "{\"error\":\"GameObject not found: "
-                    + EscapeJson(targetName)
-                    + "\"}";
-
-            // 解析 "ComponentType.field..." 前缀，缩小查找范围。
-            // 注意：字段名本身可能含 '.'（如 m_LocalScale.x），若首段不是已知组件类型，
-            // 则把整段 propPath 当字段路径处理，而不是直接报 component type not found。
-            Type wantedType = null;
-            string fieldPath = propPath;
-            int dot = propPath.IndexOf('.');
-            if (dot > 0)
-            {
-                string typeName = propPath.Substring(0, dot).Trim();
-                wantedType = ResolveComponentType(typeName);
-                if (wantedType != null)
-                    fieldPath = propPath.Substring(dot + 1).Trim();
-            }
-
-            var components = go.GetComponents<Component>();
-            foreach (var c in components)
-            {
-                if (c == null)
-                    continue;
-                if (wantedType != null && !wantedType.IsInstanceOfType(c))
-                    continue;
-
-                var so = new SerializedObject(c);
-                var prop = ResolveSerializedProperty(so, fieldPath);
-                if (prop == null)
-                    continue;
-
-                Undo.RecordObject(c, "XY Bridge set_property");
-                try
-                {
-                    SetSerializedValue(prop, valueStr);
-                    so.ApplyModifiedProperties();
-                    return "{\"ok\":true,\"target\":\""
-                        + EscapeJson(go.name)
-                        + "\",\"component\":\""
-                        + EscapeJson(c.GetType().Name)
-                        + "\",\"property\":\""
-                        + EscapeJson(propPath)
-                        + "\"}";
-                }
-                catch (Exception ex)
-                {
-                    return "{\"error\":\"" + EscapeJson(ex.Message) + "\"}";
-                }
-            }
-            return "{\"error\":\"property not found: " + EscapeJson(propPath) + "\"}";
-        }
-
-        // ── 辅助：把 "Transform" / "UnityEngine.Transform" 解析成 Type ──
+        // ═══════════════════════════════════════════════════════════
         private static Type ResolveComponentType(string name)
         {
             // 1) 直接在所有已加载程序集里找
@@ -330,134 +269,68 @@ namespace Framework.XYEditor.Bridge
             return null;
         }
 
-        // ── 辅助：把用户写的友好字段名 (localPosition) 映射到序列化字段 (m_LocalPosition) ──
-        private static SerializedProperty ResolveSerializedProperty(
-            SerializedObject so,
-            string userPath
-        )
-        {
-            if (string.IsNullOrEmpty(userPath))
-                return null;
-
-            // 1) 原样查找
-            var p = so.FindProperty(userPath);
-            if (p != null)
-                return p;
-
-            // 2) 友好名 → 序列化名（首段加 m_ 前缀）
-            //    localPosition.x          -> m_LocalPosition.x
-            //    localRotation.w          -> m_LocalRotation.w
-            //    localScale.x             -> m_LocalScale.x
-            int dot = userPath.IndexOf('.');
-            string first = dot > 0 ? userPath.Substring(0, dot) : userPath;
-            string rest = dot > 0 ? userPath.Substring(dot) : "";
-            if (char.IsLower(first[0]))
-            {
-                string mapped = "m_" + char.ToUpper(first[0]) + first.Substring(1);
-                string altPath = mapped + rest;
-                p = so.FindProperty(altPath);
-                if (p != null)
-                    return p;
-            }
-
-            // 3) 整个路径加 m_ 前缀
-            if (char.IsLower(userPath[0]))
-            {
-                string mappedAll = "m_" + char.ToUpper(userPath[0]) + userPath.Substring(1);
-                p = so.FindProperty(mappedAll);
-                if (p != null)
-                    return p;
-            }
-
-            return null;
-        }
-
-        private static void SetSerializedValue(SerializedProperty prop, string value)
-        {
-            switch (prop.propertyType)
-            {
-                case SerializedPropertyType.Boolean:
-                    prop.boolValue = bool.Parse(value);
-                    break;
-                case SerializedPropertyType.Integer:
-                    prop.intValue = int.Parse(value);
-                    break;
-                case SerializedPropertyType.Float:
-                    prop.floatValue = float.Parse(
-                        value,
-                        System.Globalization.CultureInfo.InvariantCulture
-                    );
-                    break;
-                case SerializedPropertyType.String:
-                    prop.stringValue = value;
-                    break;
-                case SerializedPropertyType.Enum:
-                    prop.intValue = int.Parse(value);
-                    break;
-                case SerializedPropertyType.ObjectReference:
-                    if (value == "null" || value == "")
-                    {
-                        prop.objectReferenceValue = null;
-                    }
-                    else
-                    {
-                        // Try by name first
-                        var obj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(value);
-                        if (obj == null)
-                        {
-                            // Try by asset name
-                            var guids = AssetDatabase.FindAssets(value);
-                            if (guids.Length > 0)
-                                obj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(
-                                    AssetDatabase.GUIDToAssetPath(guids[0])
-                                );
-                        }
-                        prop.objectReferenceValue = obj;
-                    }
-                    break;
-                case SerializedPropertyType.Vector2:
-                    var v2parts = value.Split(',');
-                    prop.vector2Value = new Vector2(
-                        float.Parse(
-                            v2parts[0].Trim(),
-                            System.Globalization.CultureInfo.InvariantCulture
-                        ),
-                        float.Parse(
-                            v2parts[1].Trim(),
-                            System.Globalization.CultureInfo.InvariantCulture
-                        )
-                    );
-                    break;
-                case SerializedPropertyType.Vector3:
-                    var v3parts = value.Split(',');
-                    prop.vector3Value = new Vector3(
-                        float.Parse(
-                            v3parts[0].Trim(),
-                            System.Globalization.CultureInfo.InvariantCulture
-                        ),
-                        float.Parse(
-                            v3parts[1].Trim(),
-                            System.Globalization.CultureInfo.InvariantCulture
-                        ),
-                        float.Parse(
-                            v3parts[2].Trim(),
-                            System.Globalization.CultureInfo.InvariantCulture
-                        )
-                    );
-                    break;
-                case SerializedPropertyType.Color:
-                    ColorUtility.TryParseHtmlString(value, out var color);
-                    prop.colorValue = color;
-                    break;
-                default:
-                    throw new NotSupportedException("Unsupported type: " + prop.propertyType);
-            }
-        }
-
-        // ═══════════════════════════════════════════════════════════
         //  get_prefab_structure — 读取 Prefab 内部结构
         //  message: Prefab 资源路径
         // ═══════════════════════════════════════════════════════════
+
+        // Exact-asset evidence only. Never select a scene object or fuzzy-match an asset.
+        [Serializable]
+        private sealed class ContextPrefabRequest
+        {
+            public string projectPath;
+            public string assetPath;
+        }
+
+        [Serializable]
+        private sealed class ContextPrefabSnapshot
+        {
+            public string projectPath;
+            public string assetPath;
+            public string structureJson;
+            public string poiContext;
+        }
+
+        internal static string ModuleContextPrefab(string spec)
+        {
+            var request = JsonUtility.FromJson<ContextPrefabRequest>(spec ?? "");
+            string current = System.IO.Path.GetFullPath(BridgeServer.ProjectRoot).TrimEnd('/', '\\');
+            if (request == null || string.IsNullOrEmpty(request.projectPath) ||
+                !string.Equals(current, System.IO.Path.GetFullPath(request.projectPath).TrimEnd('/', '\\'),
+                    Application.platform == RuntimePlatform.WindowsEditor
+                        ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new ArgumentException("Editor project identity mismatch");
+            string path = request.assetPath ?? "";
+            if (!path.StartsWith("Assets/", StringComparison.Ordinal) ||
+                !path.EndsWith(".prefab", StringComparison.Ordinal) ||
+                path.IndexOfAny(new[] { '\\', ':' }) >= 0)
+                throw new ArgumentException("Expected an exact Assets/... prefab path");
+            foreach (string segment in path.Split('/'))
+                if (segment == "" || segment == "." || segment == "..")
+                    throw new ArgumentException("Invalid prefab path");
+            var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            if (!prefab || !string.Equals(AssetDatabase.GetAssetPath(prefab), path, StringComparison.Ordinal))
+                throw new ArgumentException("Exact prefab not found");
+            // The existing two readers recursively traverse the hierarchy. Bound their input.
+            var todo = new System.Collections.Generic.Stack<System.Collections.Generic.KeyValuePair<Transform,int>>();
+            todo.Push(new System.Collections.Generic.KeyValuePair<Transform,int>(prefab.transform, 0));
+            int count = 0;
+            while (todo.Count > 0)
+            {
+                var item = todo.Pop();
+                if (++count > 512 || item.Value > 48 || count + todo.Count + item.Key.childCount > 512)
+                    throw new ArgumentException("Prefab snapshot exceeds node/depth limit");
+                for (int i = 0; i < item.Key.childCount; ++i)
+                    todo.Push(new System.Collections.Generic.KeyValuePair<Transform,int>(item.Key.GetChild(i), item.Value + 1));
+            }
+            string snapshot = YZJ.PoiContext.BuildContext(new[] { prefab });
+            string structure = GetPrefabStructure(path);
+            if (snapshot.Length + structure.Length > 262144)
+                throw new ArgumentException("Prefab snapshot exceeds evidence limit");
+            return JsonUtility.ToJson(new ContextPrefabSnapshot
+            {
+                projectPath = current, assetPath = path, structureJson = structure, poiContext = snapshot
+            });
+        }
 
         internal static string GetPrefabStructure(string assetPath)
         {

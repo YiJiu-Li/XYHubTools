@@ -31,8 +31,8 @@ namespace Framework.XYEditor.Bridge
     internal static class BridgeServer
     {
         // ───────────────── 常量 ─────────────────
-        /// <summary>与 MCP~ / xy_mcp_server.py 的 SERVER_VERSION 保持一致。</summary>
-        internal const string BridgeVersion = "2.0.0";
+        /// <summary>Editor TCP 协议实现版本；与 Python MCP 服务版本分开报告。</summary>
+        internal const string BridgeVersion = "2.1.0";
 
         /// <summary>instance 文件协议版本。MCP 侧只认这个值，旧版本文件直接跳过。</summary>
         private const int SchemaVersion = 2;
@@ -63,6 +63,45 @@ namespace Framework.XYEditor.Bridge
         /// </summary>
         private static readonly ConcurrentDictionary<TcpClient, StreamWriter> _connections =
             new ConcurrentDictionary<TcpClient, StreamWriter>();
+
+        internal static string EditorSessionId => BridgeSessionFence.Current;
+        private static string _xyPackageRoot;
+        private static string _pipelinePackageRoot;
+        private static string _unityVersion;
+        private static string _assemblyPath;
+        private static string _moduleId;
+
+        // PackageManager and Application metadata must be sampled on the Unity main thread.
+        private static void CapturePackageIdentity()
+        {
+            _xyPackageRoot = _pipelinePackageRoot = _assemblyPath = _moduleId = null;
+            _unityVersion = Application.unityVersion;
+            try
+            {
+                var assembly = typeof(BridgeServer).Assembly;
+                _assemblyPath = assembly.Location;
+                _moduleId = assembly.ManifestModule.ModuleVersionId.ToString("D");
+                var info = UnityEditor.PackageManager.PackageInfo.FindForAssembly(assembly);
+                _xyPackageRoot = info != null && info.name == "com.yzj.xyhubtools"
+                    ? info.resolvedPath : Path.Combine(Application.dataPath, "XYHubTools");
+                foreach (var package in UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages())
+                    if (package.name == "com.unity.pipeline") { _pipelinePackageRoot = package.resolvedPath; break; }
+            }
+            catch (Exception ex) { Debug.LogWarning("[XY Bridge] 部分版本或包路径不可用: " + ex.Message); }
+        }
+
+        private static bool MatchesProject(string expected)
+        {
+            if (string.IsNullOrEmpty(expected) || !Path.IsPathRooted(expected))
+                return false;
+            try
+            {
+                var comparer = Path.DirectorySeparatorChar == '\\' ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                return string.Equals(Path.GetFullPath(expected).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    Path.GetFullPath(ProjectRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), comparer);
+            }
+            catch (Exception) { return false; }
+        }
 
         internal static readonly int EditorProcessId = ResolveCurrentProcessId();
 
@@ -124,6 +163,8 @@ namespace Framework.XYEditor.Bridge
             {
                 _cts = new CancellationTokenSource();
                 _token = NewToken();
+                BridgeSessionFence.Start();
+                CapturePackageIdentity();
                 _listener = new TcpListener(IPAddress.Loopback, 0);
                 _listener.Start();
                 _port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -168,6 +209,7 @@ namespace Framework.XYEditor.Bridge
 
         internal static void Stop()
         {
+            BridgeSessionFence.Stop();
             var cts = _cts;
             var task = _serverTask;
             _cts = null;
@@ -394,7 +436,7 @@ namespace Framework.XYEditor.Bridge
                             {
                                 string tail = lineBuilder.ToString().TrimEnd('\r');
                                 if (!string.IsNullOrWhiteSpace(tail))
-                                    _ = ProcessIncomingLineAsync(tail, writer);
+                                    _ = ProcessIncomingLineAsync(tail, writer, ct);
                             }
                             break;
                         }
@@ -416,7 +458,7 @@ namespace Framework.XYEditor.Bridge
                                     overLimit = true;
                                     break;
                                 }
-                                _ = ProcessIncomingLineAsync(line, writer);
+                                _ = ProcessIncomingLineAsync(line, writer, ct);
                                 continue;
                             }
 
@@ -462,7 +504,7 @@ namespace Framework.XYEditor.Bridge
             }
         }
 
-        private static async Task ProcessIncomingLineAsync(string json, StreamWriter writer)
+        private static async Task ProcessIncomingLineAsync(string json, StreamWriter writer, CancellationToken serverStop)
         {
             BridgeEnvelope request = null;
             try
@@ -493,7 +535,7 @@ namespace Framework.XYEditor.Bridge
                 return;
             }
 
-            if (!string.IsNullOrEmpty(_token) && request.token != _token)
+            if (string.IsNullOrEmpty(_token) || request.token != _token)
             {
                 string rejected = request.type;
                 YZJBridge.PostToMainThread(
@@ -516,7 +558,39 @@ namespace Framework.XYEditor.Bridge
                 return;
             }
 
-            BridgeEnvelope response = await MessageDispatcher.HandleAsync(request);
+            string acceptedSession = EditorSessionId;
+            if (serverStop.IsCancellationRequested || string.IsNullOrEmpty(acceptedSession)) return;
+            // ping is the sole read-only bootstrap; every business envelope must address this exact session.
+            if (request.type != "ping" && (!MatchesProject(request.expectedProjectPath) ||
+                    request.expectedEditorSessionId != acceptedSession))
+            {
+                await SendEnvelopeAsync(YZJBridge.Err(request.id, "工程或 Editor 会话不匹配，未执行业务请求。"), writer);
+                return;
+            }
+            BridgeEnvelope response;
+            using (new BridgeSessionFence.Scope(acceptedSession))
+            {
+                // Stop() can clear queued callbacks. Do not keep a detached request awaiting them forever.
+                var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using (serverStop.Register(() => stopped.TrySetResult(true)))
+                {
+                    if (serverStop.IsCancellationRequested || acceptedSession != EditorSessionId) return;
+                    var pending = MessageDispatcher.HandleAsync(request);
+                    if (await Task.WhenAny(pending, stopped.Task) != pending) return;
+                    response = await pending;
+                }
+            }
+            if (acceptedSession != EditorSessionId) return;
+            if (response != null && (request.type == "ping" || request.type == "status"))
+            {
+                response.editorSessionId = acceptedSession;
+                response.bridgeVersion = BridgeVersion;
+                response.unityVersion = _unityVersion;
+                response.packageRoot = _xyPackageRoot;
+                response.pipelineRoot = _pipelinePackageRoot;
+                response.editorAssemblyPath = _assemblyPath;
+                response.editorModuleId = _moduleId;
+            }
             if (response != null && !string.IsNullOrEmpty(response.reply_to))
                 await SendEnvelopeAsync(response, writer);
         }
@@ -590,6 +664,7 @@ namespace Framework.XYEditor.Bridge
                 + ",\"transport\":\"tcp\""
                 + ",\"host\":\"" + LoopbackHost + "\""
                 + ",\"port\":" + _port
+                + ",\"editorSessionId\":\"" + EditorSessionId + "\""
                 + ",\"pid\":" + EditorProcessId
                 + ",\"token\":\"" + JsonEscape.String(_token) + "\""
                 + ",\"projectPath\":\"" + JsonEscape.String(ProjectRoot) + "\""

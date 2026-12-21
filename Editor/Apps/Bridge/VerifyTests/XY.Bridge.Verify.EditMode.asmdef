@@ -1,0 +1,13 @@
+{
+  "name": "XY.Bridge.Verify.EditMode",
+  "references": [
+    "Framework.XYEditor"
+  ],
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "autoReferenced": false
+}

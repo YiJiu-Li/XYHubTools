@@ -22,11 +22,12 @@ MCP 配置只需写一次，之后导入任何 Unity 工程都不用再改。
 所以「能否建立 TCP 连接」才是存活判据。
 """
 
-import json, os, re, sys, time, threading, math, hashlib, socket
+import json, os, re, sys, time, threading, math, hashlib, socket, uuid
+from contextlib import contextmanager
 import urllib.request, urllib.error, urllib.parse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SERVER_VERSION = "2.2.1"
+SERVER_VERSION = "2.3.0"
 with open(__file__, "rb") as _script_file:
     RUNNING_SCRIPT_SHA256 = hashlib.sha256(_script_file.read()).hexdigest()
 
@@ -41,6 +42,17 @@ _PROJECT_ARG = None
 
 def _norm(path: str) -> str:
     return os.path.normcase(os.path.normpath(path or ""))
+
+
+def _canonical(path):
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return None
+    return os.path.realpath(path)
+
+
+def _same_project(left, right):
+    a, b = _canonical(left), _canonical(right)
+    return a is not None and b is not None and os.path.normcase(a) == os.path.normcase(b)
 
 
 def _sanitize(path: str) -> str:
@@ -61,7 +73,9 @@ def _load_instance(path: str):
     if data.get("transport") != "tcp":
         return None
     port = data.get("port")
-    if not isinstance(port, int) or not 1 <= port <= 65535:
+    if (type(port) is not int or not 1 <= port <= 65535 or
+            data.get("host", LOOPBACK) != LOOPBACK or not _canonical(data.get("projectPath")) or
+            not isinstance(data.get("token"), str) or not data["token"]):
         return None
     data["host"] = data.get("host") or LOOPBACK
     data["path"] = path
@@ -129,7 +143,9 @@ def _requested_project():
 def _match_instance(keyword: str, candidates):
     """按工程路径片段匹配实例（大小写不敏感）。返回 (instance, err)。"""
     k = (keyword or "").strip().lower()
-    hits = [i for i in candidates if k and k in (i.get("projectPath") or "").lower()]
+    hits = ([i for i in candidates if _same_project(keyword, i.get("projectPath"))]
+            if os.path.isabs(keyword or "") else
+            [i for i in candidates if k and k in (i.get("projectPath") or "").lower()])
     if len(hits) == 1:
         return hits[0], None
     if not hits:
@@ -200,7 +216,14 @@ class UnitySocket:
         self._sock = None
         self._token = None
         self._n = 0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self.generation = 0
+        self.editor_session = None
+        self.editor_info = {}
+        self.pipeline_key = None
+        self.binding_blocked = False
+        self.pipeline_epoch = 0
+        self.pipeline_peer = None
         self._buf = b""
         self._peer_closed = False
         self._last_error = None
@@ -210,11 +233,15 @@ class UnitySocket:
     # ── 目标切换 ──
     def set_instance(self, instance, explicit=True):
         """切换目标实例（会断开当前连接）。"""
-        self.close()
-        self.instance = instance
-        self.explicit = explicit
-        self._last_error = None
-        self.project_path = (instance or {}).get("projectPath")
+        with self._lock:
+            self.close()
+            self.instance = instance
+            self.binding_blocked = False
+            self.explicit = explicit
+            self._last_error = None
+            self.project_path = _canonical((instance or {}).get("projectPath"))
+            self.generation += 1
+            self.pipeline_key = self.pipeline_peer = None
 
     @property
     def endpoint(self):
@@ -235,18 +262,23 @@ class UnitySocket:
         """读到一行（不含换行符）；超时返回 None，对端断开时置 _peer_closed。"""
         idx = self._buf.find(b"\n")
         while idx < 0:
-            remaining = deadline - time.time()
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
             try:
-                data = self._recv_some(min(remaining, 5.0))
+                data = self._recv_some(remaining)
             except TimeoutError:
-                return None
+                continue  # Only the caller deadline expires a silent request.
             except (ConnectionError, OSError):
                 self._peer_closed = True
                 self.close()
                 return None
             self._buf += data
+            if len(self._buf) > MAX_RESPONSE_LINE_BYTES:
+                # 对端异常/协议错位时避免缓冲区无限增长
+                self._peer_closed = True
+                self.close()
+                return None
             idx = self._buf.find(b"\n")
         line = self._buf[:idx]
         self._buf = self._buf[idx + 1 :]
@@ -262,36 +294,45 @@ class UnitySocket:
 
     # ── 连接 ──
     def connect(self, timeout_ms: int = 5000):
-        if self.instance is not None:
-            fresh = _load_instance(self.instance.get("path", ""))
-            if fresh:
-                self.instance = fresh
-            elif not self.explicit:
-                # 文件消失说明工程已关掉 / 实例已退出；
-                # 显式绑定时保留旧目标，让连接失败把问题暴露出来，而不是悄悄改绑
-                self.instance = None
-
+        if self.binding_blocked:
+            self._last_error = "上次工程绑定失败；请重新绑定"
+            return False
+        pinned = self.project_path
+        if not pinned and _requested_project() and os.path.isabs(_requested_project()):
+            pinned = self.project_path = _canonical(_requested_project())
+        if self.instance and self.instance.get("path"):
+            fresh = _load_instance(self.instance["path"])
+            if not fresh or (pinned and not _same_project(pinned, fresh.get("projectPath"))):
+                self._last_error = "实例已消失或工程不匹配，未切换到其他工程"
+                return False
+            self.instance = fresh
         if self.instance is None:
-            inst, err = None, None
-            for _ in range(4):
+            if self.explicit and not pinned:
+                self._last_error = "未固定工程，不解析其他单例"
+                return False
+            if pinned:
+                hits = [i for i in list_instances() if _same_project(pinned, i.get("projectPath"))]
+                inst, err = (hits[0], None) if len(hits) == 1 else (None, "绑定工程没有唯一可用的 TCP 实例")
+            else:
                 inst, err = resolve_target()
-                if inst is not None:
-                    break
-                time.sleep(0.06)
             if inst is None:
                 self._last_error = err
                 return False
             self.instance = inst
-
+        if (self.instance.get("host", LOOPBACK) != LOOPBACK or not _canonical(self.instance.get("projectPath"))
+                or (pinned and not _same_project(pinned, self.instance.get("projectPath")))):
+            self._last_error = "TCP 实例与固定目标工程不一致"
+            return False
+        self.project_path = pinned or _canonical(self.instance["projectPath"])
         self._token = self.instance.get("token") or ""
         # 记下这一版实例文件的 mtime：之后每次 call 靠它判断是否发生了域重载
         try:
             self._instance_mtime = os.path.getmtime(self.instance.get("path") or "")
         except OSError:
             self._instance_mtime = 0.0
-        deadline = time.time() + max(timeout_ms, 1) / 1000.0
-        while time.time() < deadline:
-            remaining = deadline - time.time()
+        deadline = time.monotonic() + max(timeout_ms, 1) / 1000.0
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             try:
@@ -309,15 +350,14 @@ class UnitySocket:
             except OSError:
                 pass
             self._buf = b""
+            self._peer_closed = False
             self._last_error = None
 
-            if self._handshake(max(0.5, min(5.0, deadline - time.time()))):
+            if self._handshake(max(0.001, min(5.0, deadline - time.monotonic()))):
                 return True
 
             self.close()
-            # 认证失败不是重试能解决的；但如果实例文件刚被替换（域重载），
-            # 下一轮 connect 会重读文件拿到新的端口和 token，所以继续循环而不是直接放弃
-            time.sleep(0.05)
+            return False  # Identity/auth failure is not a reason to try another peer.
 
         self._last_error = self._last_error or "无法连接 Unity 实例"
         return False
@@ -335,8 +375,8 @@ class UnitySocket:
             self._last_error = "写入连接失败"
             return False
 
-        deadline = time.time() + timeout_s
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
             line = self._read_line(deadline)
             if line is None:
                 break
@@ -349,7 +389,18 @@ class UnitySocket:
             if not reply.get("ok"):
                 self._last_error = reply.get("error") or "握手被拒绝"
                 return False
-            self.project_path = reply.get("projectPath") or self.project_path
+            session = reply.get("editorSessionId")
+            if (not _same_project(self.project_path, reply.get("projectPath")) or
+                    type(reply.get("processId")) is not int or reply["processId"] <= 0 or
+                    reply["processId"] != self.instance.get("pid") or
+                    not isinstance(session, str) or not session or session != self.instance.get("editorSessionId")):
+                self._last_error = "TCP 握手工程、进程或会话不一致；旧版缺少身份也不会下发命令"
+                return False
+            self.editor_session = session
+            self.editor_info = {k: reply.get(k) for k in
+                                ("processId", "projectPath", "editorSessionId", "bridgeVersion", "unityVersion",
+                                 "packageRoot", "pipelineRoot", "editorModuleId", "editorAssemblyPath")}
+            self.generation += 1
             return True
 
         self._last_error = self._last_error or "握手超时"
@@ -370,14 +421,9 @@ class UnitySocket:
         try:
             mtime = os.path.getmtime(path)
         except OSError:
+            self.close()
             return
-        if mtime == self._instance_mtime:
-            return
-        self._instance_mtime = mtime
-        fresh = _load_instance(path)
-        if fresh:
-            self.instance = fresh
-            self._token = fresh.get("token") or ""
+        if mtime != self._instance_mtime:
             self.close()
 
     def call(self, t: str, m: str = "", timeout_s: float = 30.0) -> dict:
@@ -386,13 +432,19 @@ class UnitySocket:
             if not self._sock and not self.connect():
                 return {"ok": False, "error": self._last_error or "Unity 未连接"}
 
+            if self is UP:
+                try:
+                    _check_scope()
+                except ValueError as e:
+                    return {"ok": False, "error": str(e), "code": "binding_changed", "outcomeUnknown": False}
             self._n += 1
             req_id = str(self._n)
-            if not self._send({"id": req_id, "type": t, "message": m, "token": self._token}):
-                return {"ok": False, "error": "写入连接失败；执行结果未知，未自动重放请求"}
+            if not self._send({"id": req_id, "type": t, "message": m, "token": self._token,
+                               "expectedProjectPath": self.project_path, "expectedEditorSessionId": self.editor_session}):
+                return {"ok": False, "error": "写入连接失败；执行结果未知，未自动重放请求", "outcomeUnknown": True, "retryable": False}
 
-            deadline = time.time() + timeout_s
-            while time.time() < deadline:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
                 line = self._read_line(deadline)
                 if line is None:
                     break
@@ -409,12 +461,16 @@ class UnitySocket:
             self.close()
             return {
                 "ok": False,
+                "outcomeUnknown": True, "retryable": False,
                 "error": ("连接已断开" if peer_closed else "响应超时")
                 + "；执行结果未知，未自动重放请求",
             }
 
     def close(self):
         if self._sock:
+            self.generation += 1
+            self.editor_session = None
+            self.editor_info = {}
             try:
                 self._sock.close()
             except OSError:
@@ -457,11 +513,47 @@ def script_info(path):
         return {"path": os.path.abspath(path), "error": str(e)}
 
 
+def _package_artifact(root, name):
+    if not _canonical(root):
+        return None
+    manifest = os.path.join(root, "package.json")
+    try:
+        with open(manifest, "rb") as stream:
+            raw = stream.read(1024 * 1024)
+        data = json.loads(raw.decode("utf-8-sig"))
+        if data.get("name") != name:
+            return None
+        return {"root": root, "name": name, "version": data.get("version"),
+                "manifestSha256": hashlib.sha256(raw).hexdigest()}
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def bridge_health(project):
     installed = script_info(os.path.join(os.path.expanduser("~"), ".xybridge", "xy_mcp_server.py"))
-    source = script_info(os.path.join(project, "Assets", "XYHubTools", "MCP~", "xy_mcp_server.py")) if project else None
+    editor = UP.editor_info if _same_project(project, UP.editor_info.get("projectPath")) else {}
+    # A confirmed UPM package may live in a cache or outside this project (file dependency).
+    root = editor.get("packageRoot") or (os.path.join(project, "Assets", "XYHubTools") if project else None)
+    pkg = _package_artifact(root, "com.yzj.xyhubtools")
+    source = script_info(os.path.join(pkg["root"], "MCP~", "xy_mcp_server.py")) if pkg else None
+    pipe_pkg = _package_artifact(editor.get("pipelineRoot"), "com.unity.pipeline")
+    peer, pipe_error = None, None
+    if _same_project(project, UP.project_path) and not UP.binding_blocked:
+        with UP._lock:
+            try:
+                if os.path.isfile(os.path.join(project, "Library", "Pipeline", ".unity-pipeline-port")):
+                    descriptor = _pipeline_descriptor(project)
+                    _verify_pipeline(project, descriptor, 3)
+                    peer = UP.pipeline_peer
+            except (ValueError, OSError) as e:
+                pipe_error = str(e)
     return {
         "version": SERVER_VERSION, "pid": os.getpid(), "scriptPath": os.path.abspath(__file__),
+        "package": pkg, "server": {"version": SERVER_VERSION, "pid": os.getpid(),
+                                  "path": os.path.abspath(__file__), "runningSha256": RUNNING_SCRIPT_SHA256},
+        "editor": ({**editor, "assemblyOnDisk": script_info(editor["editorAssemblyPath"])
+                     if editor.get("editorAssemblyPath") else None} if editor else None),
+        "pipeline": {"package": pipe_pkg, "verifiedPeer": peer, "identityError": pipe_error},
         "runningSha256": RUNNING_SCRIPT_SHA256, "disk": script_info(__file__),
         "installed": installed, "projectSource": source,
         "registeredTools": len(ALL_TOOLS), "exposedTools": len(TOOLS),
@@ -480,19 +572,16 @@ _PIPELINE_HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), _N
 
 def bound_project_path():
     # Pin the verified project across reloads; never silently switch to another editor.
+    if UP.binding_blocked:
+        raise ValueError("上次工程绑定失败；请重新绑定")
     if UP.project_path:
         return UP.project_path
     want = _requested_project()
-    if not UP.explicit and want and os.path.isabs(want) and os.path.isdir(want):
-        project = os.path.realpath(want)
-        _pipeline_descriptor(project)
-        # 绑定同一个工程的 Unity 实例（找不到实例时只保留 Pipeline 工程路径）
-        for inst in list_instances():
-            if _norm(inst.get("projectPath")) == _norm(project):
-                UP.set_instance(inst, explicit=True)
-                break
-        UP.project_path = project
-        return project
+    if want and os.path.isabs(want):
+        binding = cmd_use_project(want)
+        if binding.is_error:
+            raise ValueError(str(binding))
+        return UP.project_path
     r = UP.call("status", "", timeout_s=5.0)
     path = (r.get("projectPath") or "").strip() if isinstance(r, dict) else ""
     if path and os.path.isabs(path):
@@ -515,8 +604,7 @@ def _pipeline_descriptor(project):
             token = descriptor.get("evalToken")
             if type(port) is not int or not 1 <= port <= 65535 or not isinstance(token, str) or not token:
                 raise ValueError("Pipeline 服务信息不完整。")
-            actual = os.path.normcase(os.path.realpath(descriptor.get("projectPath") or ""))
-            if actual != os.path.normcase(os.path.realpath(project)):
+            if not _same_project(descriptor.get("projectPath"), project):
                 raise ValueError("Pipeline 服务信息与目标工程不一致。")
             return descriptor
         except (OSError, ValueError):
@@ -525,7 +613,98 @@ def _pipeline_descriptor(project):
             time.sleep(0.05)
 
 
+_BINDING_CONTEXT = threading.local()
+_BINDING_INCARNATION = uuid.uuid4().hex
+
+
+def _observe_pipeline(project, descriptor):
+    key = (_norm(project), descriptor["port"], descriptor.get("pid"), descriptor.get("startedAt"), descriptor["evalToken"]) if descriptor else None
+    if UP.pipeline_key != key:
+        UP.pipeline_key = key
+        UP.pipeline_epoch += 1
+        UP.pipeline_peer = None
+    return UP.pipeline_epoch if descriptor else None
+
+
+def _pipe_snapshot(project):
+    path = os.path.join(project, "Library", "Pipeline", ".unity-pipeline-port")
+    descriptor = _pipeline_descriptor(project) if os.path.isfile(path) else None
+    return _observe_pipeline(project, descriptor)
+
+
+def _snapshot_local(project):
+    return {"projectPath": _norm(project), "editorSessionId": UP.editor_session,
+            "generation": UP.generation, "pipelineSession": _pipe_snapshot(project)}
+
+
+def binding_snapshot(require_tcp=True):
+    with UP._lock:
+        project = bound_project_path()
+        UP._refresh_if_changed()
+        if require_tcp and not UP._sock and not UP.connect():
+            raise ValueError(UP._last_error or "缺少固定工程的 TCP 会话")
+        return _snapshot_local(project)
+
+
+def _check_scope():
+    expected = getattr(_BINDING_CONTEXT, "snapshot", None)
+    if expected is not None:
+        UP._refresh_if_changed()
+    if expected is not None and (UP.binding_blocked or not UP.project_path or _snapshot_local(UP.project_path) != expected):
+        raise ValueError("工程或传输会话已改变；旧计划无效，请重新预检")
+
+
+@contextmanager
+def binding_scope(snapshot):
+    with UP._lock:
+        previous = getattr(_BINDING_CONTEXT, "snapshot", None)
+        if not isinstance(snapshot, dict) or (previous is not None and previous != snapshot):
+            raise ValueError("无效的批处理会话")
+        _BINDING_CONTEXT.snapshot = dict(snapshot)
+        try:
+            UP._refresh_if_changed()
+            _check_scope()
+            yield
+        finally:
+            _BINDING_CONTEXT.snapshot = previous
+
+
+def _verify_pipeline(project, descriptor, timeout_s):
+    # /api/editor_status is an authenticated, read-only GET in Pipeline 1.0.
+    # Re-read the descriptor after the GET and send the POST only with the same instance token.
+    if not isinstance(descriptor.get("startedAt"), str) or not descriptor["startedAt"]:
+        raise ValueError("Pipeline 缺少会话标识，未发送业务请求")
+    if type(descriptor.get("pid")) is not int or descriptor["pid"] <= 0:
+        raise ValueError("Pipeline 缺少有效进程标识，未发送业务请求")
+    req = urllib.request.Request("http://127.0.0.1:%d/api/editor_status" % descriptor["port"],
+                                 headers={"Authorization": "Bearer " + descriptor["evalToken"]}, method="GET")
+    try:
+        with _PIPELINE_HTTP.open(req, timeout=min(timeout_s, 5.0)) as response:
+            raw = response.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("状态超限")
+        status = json.loads(raw.decode("utf-8"))
+        if not isinstance(status, dict) or not _same_project(project, status.get("projectPath")):
+            raise ValueError("状态未确认目标工程")
+        if UP.editor_session and descriptor["pid"] != UP.editor_info.get("processId"):
+            raise ValueError("TCP 与 Pipeline 不属于同一 Editor 进程")
+        fresh = _pipeline_descriptor(project)
+        if any(fresh.get(k) != descriptor.get(k) for k in ("port", "evalToken", "pid", "startedAt")):
+            _observe_pipeline(project, fresh)
+            raise ValueError("握手期间 Pipeline 会话改变")
+        _observe_pipeline(project, descriptor)
+        UP.pipeline_peer = {"projectPath": project, "pid": descriptor["pid"], "port": descriptor["port"],
+                            "startedAt": descriptor["startedAt"], "unityVersion": status.get("unityVersion")}
+    except (OSError, ValueError, TypeError) as e:
+        raise ValueError("Pipeline 身份核对失败，未发送业务请求：" + str(e)) from None
+
+
 def pipeline_request(endpoint, payload=None, timeout_s=60, job_handle=None):
+    with UP._lock:
+        return _pipeline_request_locked(endpoint, payload, timeout_s, job_handle)
+
+
+def _pipeline_request_locked(endpoint, payload=None, timeout_s=60, job_handle=None):
     timeout_s = float(timeout_s)
     if not math.isfinite(timeout_s) or not 1 <= timeout_s <= 600:
         raise ValueError("timeout 必须在 1 到 600 秒之间。")
@@ -533,13 +712,18 @@ def pipeline_request(endpoint, payload=None, timeout_s=60, job_handle=None):
     descriptor = _pipeline_descriptor(project)
     port, token = descriptor["port"], descriptor["evalToken"]
     started = descriptor.get("startedAt")
+    epoch = _observe_pipeline(project, descriptor)
     if job_handle is not None:
-        if os.path.normcase(os.path.realpath(job_handle["projectPath"])) != os.path.normcase(project):
+        if not _same_project(job_handle["projectPath"], project):
             return False, {"error": "任务属于另一工程，请先切换到任务工程。", "code": "job_project_mismatch", "retryable": False}
-        if not started or job_handle["serverStartedAt"] != started:
+        if (not started or job_handle["serverStartedAt"] != started or job_handle.get("pipelineEpoch") != epoch or
+                job_handle.get("bindingGeneration") != UP.generation or job_handle.get("bindingServer") != _BINDING_INCARNATION):
             return False, {"error": "Pipeline 已重启或发生域重载，原内存任务已失效。请核实操作结果，不要自动重放。", "code": "job_session_expired", "retryable": False, "outcomeUnknown": True}
     if payload and payload.get("job") and not started:
         return False, {"error": "此 Pipeline 未提供任务会话标识，无法安全跟踪后台任务。", "code": "job_session_unavailable", "retryable": False}
+    _check_scope()
+    _verify_pipeline(project, descriptor, timeout_s)
+    _check_scope()
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         "http://127.0.0.1:%d%s" % (port, endpoint), data=data,
@@ -549,7 +733,7 @@ def pipeline_request(endpoint, payload=None, timeout_s=60, job_handle=None):
     status = 200
     try:
         with _PIPELINE_HTTP.open(request, timeout=timeout_s) as response:
-            raw = response.read().decode("utf-8")
+            raw = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         status = e.code
         raw = e.read().decode("utf-8", errors="replace")
@@ -561,7 +745,7 @@ def pipeline_request(endpoint, payload=None, timeout_s=60, job_handle=None):
     except ValueError:
         return False, {"error": "Pipeline 返回了非 JSON 响应。", "code": "invalid_response", "httpStatus": status, "outcomeUnknown": payload is not None}
     if not isinstance(result, dict):
-        return False, {"error": "Pipeline 响应格式无效。", "httpStatus": status}
+        return False, {"error": "Pipeline 响应格式无效。", "httpStatus": status, "outcomeUnknown": payload is not None, "retryable": payload is None}
     if status >= 400:
         result.setdefault("httpStatus", status)
         if job_handle is not None and status == 404:
@@ -572,7 +756,8 @@ def pipeline_request(endpoint, payload=None, timeout_s=60, job_handle=None):
     if isinstance(submitted, dict) and submitted.get("success") is False:
         ok = False
     if ok and payload and payload.get("job") and isinstance(submitted, dict) and submitted.get("jobId"):
-        result["xyJob"] = {"id": submitted["jobId"], "projectPath": project, "serverStartedAt": started}
+        result["xyJob"] = {"id": submitted["jobId"], "projectPath": project, "serverStartedAt": started,
+                           "pipelineEpoch": epoch, "bindingGeneration": UP.generation, "bindingServer": _BINDING_INCARNATION}
     return ok, result
 
 
@@ -733,46 +918,42 @@ def cmd_list_projects() -> str:
 
 def cmd_use_project(keyword: str) -> str:
     keyword = (keyword or "").strip()
-    if not keyword:
-        return '请提供工程名或路径片段，例如 unity_use_project "XY_Editor"'
-    if os.path.isabs(keyword) and os.path.isdir(keyword):
-        project = os.path.realpath(keyword)
-        try:
-            _pipeline_descriptor(project)
-        except ValueError as e:
-            return PipelineToolResult(json.dumps({"error": str(e)}, ensure_ascii=False), True)
-        for inst in list_instances():
-            if _norm(inst.get("projectPath")) == _norm(project):
-                UP.set_instance(inst)
-                return "已绑定 Unity 实例：" + project
+    with UP._lock:
+        # Invalidate before resolving even a failed switch: never keep writing to the old project.
         UP.set_instance(None)
-        UP.project_path = project
-        return "已绑定 Pipeline 工程（未发现该工程的 Unity 实例）：" + project
-
-    live = list_instances()
-    if not live:
-        return "未发现任何存活的 Unity Bridge。"
-    inst, err = _match_instance(keyword, live)
-    if err:
-        return f"❌ {err}\n{_format_candidates(live)}"
-    UP.set_instance(inst)
-    info = probe_instance(inst)
-    if info:
-        if info.get("projectPath"):
-            UP.project_path = os.path.realpath(info["projectPath"])
-        return (
-            f"✅ 已绑定到 {info['projectName'] or _endpoint(inst)}\n"
-            f"   path : {info['projectPath'] or '?'}\n"
-            f"   pid  : {info['processId']}\n"
-            f"   addr : {_endpoint(inst)}"
-        )
-    return f"✅ 已绑定到 {_endpoint(inst)}"
+        UP.project_path = _canonical(keyword)
+        UP.explicit = True
+        UP.binding_blocked = True
+        if not keyword:
+            return PipelineToolResult("❌ 请提供工程名或绝对路径", True)
+        project = _canonical(keyword)
+        live = list_instances()
+        inst, err = _match_instance(keyword, live)
+        if inst is not None:
+            UP.set_instance(inst)
+            UP.binding_blocked = False
+            if UP.connect():
+                return PipelineToolResult("已绑定并核验 TCP 工程：" + UP.project_path)
+            failure = UP._last_error
+            UP.binding_blocked = True
+            return PipelineToolResult("❌ " + str(failure), True)
+        if not project or not os.path.isdir(project) or any(_same_project(project, i.get("projectPath")) for i in live):
+            return PipelineToolResult("❌ " + str(err), True)
+        try:
+            descriptor = _pipeline_descriptor(project)
+            _verify_pipeline(project, descriptor, 5.0)
+            _observe_pipeline(project, descriptor)
+        except (OSError, ValueError) as e:
+            return PipelineToolResult("❌ " + str(e), True)
+        UP.binding_blocked = False
+        return PipelineToolResult("已绑定并核验 Pipeline 工程（没有该工程的 TCP 实例）：" + project)
 
 
 ADVANCED_MESSAGES = {
     "unity_shadergraph": "shadergraph",
     "unity_physics": "physics",
     "unity_profiler": "profiler",
+    "unity_trace": "trace_read",
     "unity_asset_preview": "asset_preview",
     "unity_frame_debugger": "frame_debugger",
 }
@@ -853,6 +1034,14 @@ ALL_TOOLS = [
         "inputSchema": {"type": "object", "properties": {}, "required": []},
     },
     {
+        "name": "unity_trace",
+        "description": "只读分页读取当前 Unity Editor 的显式探针事件；每个客户端保留自己的 nextCursor。未接线不能据此判断回调或写入；gap 表明证据不连续，不重设已有读者游标。",
+        "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+            "cursor": {"type": "string", "description": "上页 nextCursor；首次可省略"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 256, "default": 128}
+        }}
+    },
+    {
         "name": "unity_get_console_logs",
         "description": "读取最近 N 条 Unity Console 日志（默认 50）",
         "inputSchema": {
@@ -921,7 +1110,7 @@ ALL_TOOLS = [
     },
     {
         "name": "unity_set_property",
-        "description": "修改 GameObject 组件属性（走 Undo，可 Ctrl+Z 撤销）。格式: 目标名称|属性路径|值。属性路径支持友好名和序列化名，如 'Main Camera|Transform.localPosition|1,2,3' 或 'Cube|m_LocalScale.x|2'。支持 bool/int/float/string/enum/Vector2/Vector3/Color/ObjectReference。",
+        "description": "修改 GameObject 组件属性（走 Undo，可 Ctrl+Z 撤销）。格式: 目标名称|属性路径|值。属性路径支持友好名和序列化名，如 'Main Camera|Transform.localPosition|1,2,3' 或 'Cube|m_LocalScale.x|2'。拒绝选择歧义和无法证明的字段；支持 bool、Int32、float/double、string、非 Flags Int32 CLR 枚举、Vector2/3/4、Color、可证明类型的资源引用。显式 null 才可清空。目标限定编辑态场景，名称含禁用对象；可用 gid:、iid: 或 scene:Assets/X.unity::Root/Child。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1128,8 +1317,10 @@ BATCH_TOOLS = {
 }
 ALL_TOOLS.append({
     "name": "unity_batch",
-    "description": "批量属性编辑与只读验证。先校验全部步骤再顺序执行，首个错误或断言失败即停止；不是事务，不自动回滚，已完成的属性编辑可在 Unity Undo。默认 dry_run=true 仅检查参数结构，不查询对象或验证属性存在。expect 对工具返回 JSON 的点分隔路径进行精确相等断言。",
+    "description": "默认 schemaOnly 离线校验 steps 结构；semantic 在 Editor 主线程只读预检整批 unity_set_property 并返回旧值、新值、稳定目标与短时 planId。execute 只传一次 planId，提交前重查整批并逐步读回；不是事务，不自动回滚或重放。dry_run=false 兼容纯只读断言批次。",
     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+        "mode": {"type":"string","enum":["schemaOnly","semantic","execute"]},
+        "planId": {"type":"string","description":"semantic 预检生成；同一工程与连接会话一次性使用"},
         "dry_run": {"type": "boolean", "default": True},
         "steps": {"type": "array", "minItems": 1, "maxItems": 50, "items": {
             "type": "object", "additionalProperties": False, "properties": {
@@ -1141,7 +1332,7 @@ ALL_TOOLS.append({
                 }, "required": ["path", "equals"]}
             }, "required": ["tool", "arguments"]
         }}
-    }, "required": ["steps"]}
+    }}
 })
 ALL_TOOLS.append({
     "name": "unity_audit_module",
@@ -1153,6 +1344,12 @@ ALL_TOOLS.append({
         "rulePackPath": {"type": "string", "description": "额外加载一个 rules.json（本地试验用）"},
         "ruleIds": {"type": "array", "items": {"type": "string"}, "maxItems": 50,
                     "description": "只跑指定规则 id"},
+        "offline": {"type": "boolean", "description": "project only: no Editor discovery, no global rule fallback; provide projectPath"},
+        "modulePath": {"type": "string", "description": "project-relative Assets folder; prioritize this module and discovered dependencies"},
+        "dependencyPaths": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+        "scanBudgetBytes": {"type": "integer", "minimum": 1, "maximum": 67108864, "default": 67108864},
+        "continuation": {"type": "string", "description": "resume the same project inventory; use nextContinuation once; results are per page"},
+        "sceneContinuation": {"type": "string", "description": "use nextSceneContinuation for the same unchanged hierarchy"},
         "maxObjects": {"type": "integer", "minimum": 1, "maximum": 20000, "default": 2000},
         "maxFindings": {"type": "integer", "minimum": 1, "maximum": 2000, "default": 200}
     }}
@@ -1202,18 +1399,119 @@ def json_equal(actual, expected):
     return actual == expected
 
 
+# Semantic plans are retained in this stdio session only; the Editor owns immutable baseline rows.
+_BATCH_TICKETS = {}
+_BATCH_TICKET_LOCK = threading.RLock()
+
+
+def _batch_status(count, status, message, unknown=False):
+    return json.dumps({"ok": False, "error": message, "outcomeUnknown": unknown, "retryable": False,
+                       "writeAttempts": None if unknown else 0,
+                       "results": [{"index": i, "status": status} for i in range(count)]}, ensure_ascii=False)
+
+
+def _semantic_batch(args, steps, mode):
+    if mode == "execute":
+        if "steps" in args or not args.get("planId") or args.get("dry_run") is True:
+            raise ValueError("execute 只接受已核对的 planId；不接受替换步骤或 dry_run=true")
+        with _BATCH_TICKET_LOCK:
+            rec = _BATCH_TICKETS.pop(args["planId"], None)
+        if rec is None:
+            raise ValueError("未知、已消费或其他 MCP 会话的 planId，请重新预检；不重放")
+        snapshot, count, expiry = rec
+        sent = False
+        try:
+            if time.monotonic() >= expiry or binding_snapshot() != snapshot:
+                return _batch_status(count, "notExecuted", "原计划过期或工程、连接会话已改变")
+            with binding_scope(snapshot):
+                sent = True
+                reply = UP.call("batch_apply", json.dumps({"planId": args["planId"]}), timeout_s=120)
+                if not reply.get("ok"):
+                    # Absence of a positive ACK is not evidence of a rollback.
+                    unknown = reply.get("outcomeUnknown") is not False
+                    return _batch_status(count, "unknown" if unknown else "notExecuted",
+                                         reply.get("error", "未取得提交回执"), unknown)
+                data = json.loads(reply["message"])
+                if (isinstance(data, dict) and data.get("ok") is False and data.get("writeAttempts") == 0
+                        and data.get("results") == [] and _norm(data.get("projectPath")) == _norm(snapshot["projectPath"])
+                        and data.get("editorSessionId") == snapshot["editorSessionId"]):
+                    return _batch_status(count, "notExecuted", data.get("error") or "Editor 未执行计划")
+                if (not isinstance(data, dict) or _norm(data.get("projectPath")) != _norm(snapshot["projectPath"])
+                        or data.get("editorSessionId") != snapshot["editorSessionId"]
+                        or not isinstance(data.get("results"), list) or len(data["results"]) != count):
+                    return _batch_status(count, "unknown", "提交回执不完整或身份不符；先读回，禁止自动重放", True)
+                for i, item in enumerate(data["results"]):
+                    if (not isinstance(item, dict) or item.get("index") != i or item.get("status")
+                            not in ("verified", "failed", "notExecuted", "unknown")):
+                        return _batch_status(count, "unknown", "回执状态不可核实", True)
+                if (type(data.get("ok")) is not bool or (data["ok"] and
+                        any(x["status"] != "verified" for x in data["results"]))):
+                    return _batch_status(count, "unknown", "回执结论与逐项状态不一致", True)
+                data["mode"] = "execute"
+                return json.dumps(data, ensure_ascii=False)
+        except Exception as e:
+            return _batch_status(count, "unknown" if sent else "notExecuted", str(e), sent)
+    if "planId" in args or args.get("dry_run") is False:
+        raise ValueError("semantic 仅读取，不接受 planId 或 dry_run=false")
+    unsupported = [i for i, step in enumerate(steps) if step["tool"] != "unity_set_property" or "expect" in step]
+    if unsupported:
+        return json.dumps({"ok": False, "mode": "semantic", "writeAttempts": 0,
+                           "error": "未支持的语义步骤或 expect（不降级执行）",
+                           "results": [{"index": i, "status": "failed" if i in unsupported else "notExecuted"}
+                                       for i in range(len(steps))]}, ensure_ascii=False)
+    snapshot = binding_snapshot()
+    with binding_scope(snapshot):
+        reply = _unity_call("batch_plan", json.dumps({"specs": [s["arguments"]["spec"] for s in steps]},
+                                                    ensure_ascii=False), timeout_s=120)
+        data = json.loads(reply["message"])
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            return json.dumps(data, ensure_ascii=False)
+        if (not isinstance(data.get("planId"), str) or not re.fullmatch(r"[a-fA-F0-9]{32}", data["planId"])
+                or _norm(data.get("projectPath")) != _norm(snapshot["projectPath"])
+                or data.get("editorSessionId") != snapshot["editorSessionId"]
+                or not isinstance(data.get("results"), list) or len(data["results"]) != len(steps)):
+            raise ValueError("无法确认计划、目标数量或 Editor 身份")
+        if data.get("writeAttempts") != 0 or not all(
+                isinstance(x, dict) and x.get("index") == i and x.get("status") == "notExecuted"
+                and x.get("objectId") and x.get("componentId") and x.get("property")
+                and "oldValue" in x and "newValue" in x for i, x in enumerate(data["results"])):
+            raise ValueError("预检回执缺少可核对的目标、旧值、新值或零写入证明")
+        with _BATCH_TICKET_LOCK:
+            now = time.monotonic()
+            for k in [k for k,v in _BATCH_TICKETS.items() if v[2] <= now]: del _BATCH_TICKETS[k]
+            if len(_BATCH_TICKETS) >= 32: raise ValueError("有效计划数已满；请等待过期")
+            _BATCH_TICKETS[data["planId"]] = (dict(snapshot), len(steps), now + 295)
+        data.update(mode="semantic", dryRun=True, executedSteps=0)
+        return json.dumps(data, ensure_ascii=False)
+
+
+
 def run_batch(args):
     definitions = {t["name"]: t for t in TOOLS}
     validate_arguments(args, definitions["unity_batch"]["inputSchema"])
+    mode = args.get("mode")
+    if mode == "execute":
+        return _semantic_batch(args, None, mode)
+    if "steps" not in args or "planId" in args:
+        raise ValueError("校验需要 steps；planId 仅用于 execute")
     for i, step in enumerate(args["steps"]):
         if step["tool"] not in definitions: raise ValueError("步骤工具未在当前分组启用: " + step["tool"])
         schema = dict(definitions[step["tool"]]["inputSchema"], additionalProperties=False)
         validate_arguments(step["arguments"], schema, "steps." + str(i) + ".arguments")
+    if mode == "semantic":
+        return _semantic_batch(args, args["steps"], mode)
+    if mode == "schemaOnly" and args.get("dry_run") is False:
+        raise ValueError("schemaOnly 与 dry_run=false 冲突")
     if args.get("dry_run", True):
-        return json.dumps({"ok": True, "dryRun": True, "validatedSteps": len(args["steps"]), "executedSteps": 0})
-    project = bound_project_path()
-    binding = cmd_use_project(project)
-    if str(binding).startswith("❌"): raise RuntimeError(binding)
+        return json.dumps({"ok": True, "dryRun": True, "mode": "schemaOnly", "validatedSteps": len(args["steps"]), "executedSteps": 0})
+    if any(step["tool"] == "unity_set_property" for step in args["steps"]):
+        return _batch_status(len(args["steps"]), "notExecuted", "写操作请先使用 mode=semantic 获取 planId，再 mode=execute；混合批次不会降级")
+    snapshot = binding_snapshot()
+    with binding_scope(snapshot):
+        return _run_bound_batch(args, snapshot["projectPath"])
+
+
+def _run_bound_batch(args, project):
     results = []
     deadline = time.monotonic() + 120
     for i, step in enumerate(args["steps"]):
@@ -1332,151 +1630,540 @@ def _is_builtin_guid(guid):
     return guid.startswith("0000000000000000")
 
 
-def _asmdef_ref_ok(reference, names, known):
-    if reference.startswith("GUID:"):
-        return reference[5:].strip() in known
-    return reference in names
+# All offline decisions are tied to this project's Assets and locked package roots.
+# A miss in either a package cache or a platform-specific compiler list is not
+# proof that a reference is broken. Keep candidates + provenance for triage.
+_AUDIT_CACHE = {}          # bounded, process-local parsed metadata, no disk writes
+_AUDIT_CURSORS = {}        # continuation -> exact inventory + streaming position
+_AUDIT_SAMPLE = 60
+_AUDIT_MAX_LINE = 256 * 1024
 
 
-def _collect_project_facts(project_root, warnings):
-    """扫描工程资产文件。只记录事实，不做判断。"""
-    assets = os.path.join(project_root, "Assets")
-    if not os.path.isdir(assets):
-        raise ValueError("不是 Unity 工程（找不到 Assets 目录）: " + project_root)
+def _audit_put(cache, key, value, limit):
+    cache.pop(key, None)
+    while len(cache) >= limit:
+        del cache[next(iter(cache))]
+    cache[key] = value
 
-    # ── 1) 已知 GUID：Assets 里的归自己，Packages / PackageCache 的只当"存在" ──
-    owners = {}
-    meta_count = 0
-    for path in _walk_files(assets, (".meta",)):
-        meta_count += 1
-        guid = _read_meta_guid(path)
-        if guid:
-            owners.setdefault(guid, []).append(_rel(project_root, path))
 
-    known = set(owners)
-    for base in (
-        os.path.join(project_root, "Packages"),
-        os.path.join(project_root, "Library", "PackageCache"),
-    ):
-        if os.path.isdir(base):
-            for path in _walk_files(base, (".meta",)):
-                guid = _read_meta_guid(path)
-                if guid:
-                    known.add(guid)
+def _audit_clean_path(path):
+    return os.path.normcase(os.path.realpath(path))
 
-    duplicates = [
-        {"guid": guid, "paths": paths}
-        for guid, paths in owners.items()
-        if len(paths) > 1
-    ]
-    duplicates.sort(key=lambda item: item["guid"])
 
-    # ── 2) asmdef 引用：先收齐程序集名，再逐条核对 ──
-    names = set()
-    parsed_asmdefs = []
-    for path in _walk_files(assets, (".asmdef",)):
-        try:
-            with open(path, encoding="utf-8", errors="ignore") as stream:
-                body = json.load(stream)
-        except (OSError, ValueError) as e:
-            warnings.append("解析 asmdef 失败 %s: %s" % (_rel(project_root, path), e))
-            continue
-        if not isinstance(body, dict) or not body.get("name"):
-            continue
-        names.add(body["name"])
-        parsed_asmdefs.append((path, body))
+def _audit_inside(path, root):
+    try:
+        return os.path.commonpath([_audit_clean_path(path), _audit_clean_path(root)]) == _audit_clean_path(root)
+    except ValueError:
+        return False
 
-    asmdefs = []
-    broken_total = 0
-    for path, body in parsed_asmdefs:
-        references = body.get("references") or []
-        broken = [
-            ref for ref in references
-            if ref and not _asmdef_ref_ok(ref, names, known)
-        ]
-        broken_total += len(broken)
-        asmdefs.append({
-            "name": body["name"],
-            "path": _rel(project_root, path),
-            "referenceCount": len(references),
-            "brokenReferences": broken,
-        })
-    asmdefs.sort(key=lambda item: item["path"])
 
-    # ── 3) 悬空引用：资产里写了 GUID，但整个工程 + 包缓存都找不到它 ──
-    dangling = {}
-    scanned = 0
-    total_bytes = 0
-    truncated = False
-    for path in _walk_files(assets, _SCAN_EXTS):
-        try:
-            total_bytes += os.path.getsize(path)
-        except OSError:
-            continue
-        if total_bytes > _SCAN_BYTE_LIMIT:
-            truncated = True
+def _audit_files(root, on_error):
+    for base, dirs, files in os.walk(root, onerror=on_error):
+        # Unity doesn't import .git, Agent~, Documentation~, etc.
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not d.endswith("~")
+                         and _audit_inside(os.path.join(base, d), root)
+                         and not os.path.islink(os.path.join(base, d)))
+        for name in sorted(files):
+            path = os.path.join(base, name)
+            if not name.startswith(".") and not os.path.islink(path):
+                yield path
+
+
+def _audit_stat(path):
+    st = os.stat(path)
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _audit_reference_lines(text):
+    # Parse top-level JSON member boundaries with the standard decoder. String
+    # searching alone confuses duplicate values or "references" in comments/data.
+    decoder = json.JSONDecoder()
+    white = re.compile(r"[ \t\r\n]*").match
+    i = white(text, 0).end() + 1
+    lines = []
+    while i < len(text):
+        i = white(text, i).end()
+        if i >= len(text) or text[i] == "}":
             break
-        scanned += 1
-        rel = _rel(project_root, path)
-        key = ""
+        key, end = decoder.raw_decode(text, i)
+        pos = white(text, white(text, end).end() + 1).end()
+        if key == "references" and text[pos:pos+1] == "[":
+            lines = []
+            j = white(text, pos + 1).end()
+            # Count newlines incrementally, rather than rescanning the full file per reference.
+            line = text.count("\n", 0, j) + 1
+            while text[j:j+1] not in ("]", ""):
+                lines.append(line)
+                _, end = decoder.raw_decode(text, j)
+                k = white(text, end).end()
+                if text[k:k+1] != ",":
+                    break
+                k = white(text, k+1).end()
+                line += text.count("\n", j, k)
+                j = k
+        _, end = decoder.raw_decode(text, pos)
+        i = white(text, end).end()
+        if text[i:i+1] != ",":
+            break
+        i += 1
+    return lines
+
+
+def _audit_cached(path, kind, stats):
+    key = (_audit_clean_path(path), kind)
+    state = _audit_stat(path)
+    cached = _AUDIT_CACHE.get(key)
+    if cached and cached[0] == state:
+        stats["cacheHits"] += 1
+        return cached[1]
+    stats["cacheMisses"] += 1
+    if state[0] > 4 * 1024 * 1024 and kind != "meta":
+        raise ValueError("metadata >4 MiB")
+    with open(path, "rb") as stream:
+        if kind == "meta":
+            text = stream.read(4096).decode("utf-8-sig", errors="strict")
+            match = re.search(r"(?m)^guid:[ \t]*([0-9a-fA-F]{32})[ \t\r]*$", text)
+            if not match:
+                raise ValueError("missing/invalid guid")
+            value = match.group(1).lower()
+        else:
+            text = stream.read().decode("utf-8-sig")
+            value = json.loads(text)
+            if not isinstance(value, dict):
+                raise ValueError("expected an object")
+            if kind == "asmdef":
+                value = dict(value, _auditLines=_audit_reference_lines(text))
+    _audit_put(_AUDIT_CACHE, key, (state, value), 8192)
+    return value
+
+
+def _audit_editor(root, args):
+    # An offline request never discovers/cleans instance descriptors. Even auto
+    # mode uses only an already bound same-project TCP instance; no implicit B.
+    inst = getattr(UP, "instance", None)
+    if args.get("offline") or not inst or _audit_clean_path(inst.get("projectPath") or ".") != _audit_clean_path(root):
+        return None
+    try:
+        result = UP.call("audit_module", json.dumps({"scope": "assemblyIndex", "projectPath": root}), timeout_s=12)
+        data = json.loads(result.get("message", "")) if result.get("ok") else {}
+        if (data.get("scope") == "assemblyIndex" and data.get("stable") is True and
+                data.get("projectPath") and _audit_clean_path(data["projectPath"]) == _audit_clean_path(root)):
+            return data
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _audit_package_roots(root, editor, stats, errors):
+    # Never enumerate unrelated versions in Library/PackageCache. Only exact
+    # package.json identity + lock version is evidence. External paths are not
+    # opened; the Editor may still attest their compiled assembly identities.
+    packages = os.path.join(root, "Packages")
+    cache = os.path.join(root, "Library", "PackageCache")
+    roots, missing = [], []
+    lock = os.path.join(packages, "packages-lock.json")
+    locked = {}
+    if os.path.isfile(lock):
         try:
-            with open(path, encoding="utf-8", errors="ignore") as stream:
-                for lineno, line in enumerate(stream, 1):
-                    match = _YAML_KEY.match(line.strip())
-                    if match:
-                        key = match.group(1)
-                    for ref in _GUID_REF.finditer(line):
-                        guid = ref.group(1)
-                        if guid in known or _is_builtin_guid(guid):
-                            continue
-                        dangling.setdefault(guid, []).append(
-                            {"file": rel, "line": lineno, "key": key}
-                        )
-        except OSError:
+            locked = _audit_cached(lock, "json", stats)["dependencies"]
+            if not isinstance(locked, dict):
+                raise ValueError("dependencies")
+        except (OSError, KeyError, ValueError) as ex:
+            errors.append(("packages-lock", _rel(root, lock), str(ex)))
+            locked = {}
+    allowed = {p.get("name"): p for p in (editor or {}).get("packages", []) if isinstance(p, dict)}
+    for name in sorted(set(locked) | set(allowed)):
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+            errors.append(("package-record", str(name), "invalid package name"))
             continue
-    if truncated:
-        warnings.append(
-            "资产文件总大小超过 %d MB，悬空引用扫描被截断"
-            % (_SCAN_BYTE_LIMIT // (1024 * 1024))
-        )
+        record = locked.get(name) or {}
+        version = record.get("version") if isinstance(record, dict) else ""
+        candidates = []
+        live = (allowed.get(name) or {}).get("resolvedPath")
+        if live and (_audit_inside(live, packages) or _audit_inside(live, cache)):
+            candidates.append((live, "Editor.UPM", None))
+        if isinstance(version, str):
+            if version.startswith("file:"):
+                # Only embedded/local package directories contained in Packages.
+                local = os.path.join(packages, version[5:])
+                if _audit_inside(local, packages):
+                    candidates.append((local, "packages-lock.local", None))
+            elif re.fullmatch(r"[a-zA-Z0-9.\-+]+", version):
+                candidates.append((os.path.join(cache, name + "@" + version), "packages-lock.cache", version))
+        found = False
+        for folder, source, expected in candidates:
+            manifest = os.path.join(folder, "package.json")
+            if (not _audit_inside(manifest, root) or not os.path.isfile(manifest)
+                    or not (_audit_inside(manifest, cache) or _audit_inside(manifest, packages))):
+                continue
+            try:
+                identity = _audit_cached(manifest, "json", stats)
+            except (ValueError, OSError) as ex:
+                errors.append(("package-record", _rel(root, manifest), str(ex)))
+                continue
+            if identity.get("name") == name and (not expected or identity.get("version") == expected):
+                roots.append((folder, source + ":" + name + "@" + str(identity.get("version", "?"))))
+                found = True
+                break
+        if not found:
+            missing.append(name)
+    return roots, missing
 
-    dangling_list = [
-        {"guid": guid, "refs": refs} for guid, refs in sorted(dangling.items())
-    ]
-    if len(dangling_list) > _MAX_DANGLING:
-        warnings.append(
-            "悬空引用超过 %d 个，只返回前 %d 个" % (_MAX_DANGLING, _MAX_DANGLING)
-        )
-        dangling_list = dangling_list[:_MAX_DANGLING]
 
-    return {
-        "present": True,
-        "projectPath": project_root.replace("\\", "/"),
-        "metaCount": meta_count,
-        "parsedGuidCount": len(owners),
-        "duplicateGuidCount": len(duplicates),
-        "duplicateGuids": duplicates,
-        "asmdefCount": len(asmdefs),
-        "brokenAsmdefRefCount": broken_total,
-        "asmdefs": asmdefs,
-        "scannedAssetCount": scanned,
-        "danglingRefCount": len(dangling_list),
-        "danglingRefs": dangling_list,
-    }
+def _audit_priority_paths(root, args):
+    def asset_path(value):
+        raw = value.replace("\\", "/").rstrip("/")
+        path = os.path.join(root, raw)
+        if (not raw or not (raw == "Assets" or raw.startswith("Assets/")) or ".." in raw.split("/") or
+                not _audit_inside(path, os.path.join(root, "Assets"))):
+            raise ValueError("modulePath/dependencyPaths must be project-relative Assets paths")
+        return raw
+    module = asset_path(args["modulePath"]) if args.get("modulePath") else ""
+    return module, tuple(asset_path(p) for p in args.get("dependencyPaths", []))
 
 
-def _project_rule_packs(project_root, warnings):
+def _audit_under(path, prefix):
+    return bool(prefix) and (path == prefix or path.startswith(prefix + "/"))
+
+
+def _audit_collect_index(root, editor, stats, errors):
+    assets = os.path.join(root, "Assets")
+    roots, unavailable = _audit_package_roots(root, editor, stats, errors)
+    owners, by_guid, by_name, sources, content = {}, {}, {}, [], []
+    meta_seen = asset_metas = 0
+    for base, provenance in [(assets, "Assets")] + roots:
+        def error(exc):
+            errors.append(("directory", _rel(root, exc.filename or base), str(exc)))
+        for path in _audit_files(base, error):
+            ext = os.path.splitext(path)[1].lower()
+            if ext not in (".meta", ".asmdef") and not (provenance == "Assets" and ext in _AUDIT_EXTS):
+                continue
+            rel = _rel(root, path)
+            try:
+                if ext == ".meta":
+                    if provenance == "Assets":
+                        meta_seen += 1
+                    guid = _audit_cached(path, "meta", stats)
+                    # Orphan .meta is valid duplicate-GUID evidence, not an asset/assembly.
+                    if os.path.exists(path[:-5]) and _audit_inside(path[:-5], base):
+                        by_guid.setdefault(guid, []).append({"path": rel[:-5], "source": provenance})
+                    if provenance == "Assets":
+                        owners.setdefault(guid, []).append(rel)
+                        asset_metas += 1
+                elif ext == ".asmdef":
+                    body = _audit_cached(path, "asmdef", stats)
+                    name = body.get("name")
+                    references = body.get("references", [])
+                    if not isinstance(name, str) or not name or not isinstance(references, list) or not all(isinstance(ref, str) for ref in references):
+                        raise ValueError("malformed asmdef name/references")
+                    by_name.setdefault(name, []).append({"path": rel, "source": provenance})
+                    if provenance == "Assets":
+                        sources.append((rel, name, references, body["_auditLines"]))
+                else:
+                    content.append((rel, _audit_stat(path)))
+            except (OSError, ValueError) as ex:
+                errors.append((ext, rel, str(ex)))
+    return owners, by_guid, by_name, sources, content, unavailable, meta_seen, asset_metas
+
+
+_AUDIT_EXTS = frozenset(ext.lower() for ext in _SCAN_EXTS)
+
+
+def _audit_asm_evidence(editor, by_guid, by_name, sources):
+    live_names, live_guid = {}, {}
+    for item in (editor or {}).get("assemblies", []):
+        if not isinstance(item, dict) or not item.get("name"):
+            continue
+        row = {"path": item.get("path") or "", "source": "Editor.CompilationPipeline"}
+        live_names.setdefault(item["name"], []).append(row)
+        if item.get("guid"):
+            live_guid.setdefault(item["guid"].lower(), []).append(row)
+    good_asmdefs = {row["path"] for rows in by_name.values() for row in rows}
+    evidence = []
+    for rel, name, references, lines in sorted(sources):
+        for index, reference in enumerate(references):
+            guid = reference[5:].lower() if reference.startswith("GUID:") else None
+            offline = (by_guid.get(guid, []) if guid is not None else by_name.get(reference, []))
+            online = (live_guid.get(guid, []) if guid is not None else live_names.get(reference, []))
+            exact = online or offline
+            wrong = guid is not None and offline and not any(x["path"].lower().endswith(".asmdef") for x in offline)
+            if len(online) > 1 or (not online and len(offline) > 1):
+                status, why, exact = "ambiguous", "multiple exact candidate identities", online or offline
+            elif guid is not None and not re.fullmatch(r"[0-9a-f]{32}", guid):
+                status, why = "broken", "malformed GUID reference"
+            elif wrong and not online:
+                status, why = "broken", "GUID resolves to an asset other than .asmdef"
+            elif guid is not None and offline and not online and offline[0]["path"] not in good_asmdefs:
+                status, why = "unknown", "asmdef target exists but its assembly definition was not verified"
+            elif exact:
+                status, why = "resolved", "exact assembly name/GUID"
+            else:
+                status, why = "unknown", "no verified assembly definition for this reference; platform/sample/package visibility may differ"
+            evidence.append({"file": rel, "assembly": name, "referenceIndex": index, "reference": reference,
+                             "line": lines[index] if index < len(lines) else None,
+                             "scope": "this source asmdef only", "samplePath": any(d.lower() == "samples" for d in rel.split("/")[:-1]),
+                             "status": status, "reason": why, "candidateCount": len(exact), "candidates": exact[:4]})
+    return evidence
+
+
+def _audit_asset_page(root, args, content, by_guid, signature, scope_paths):
+    import heapq
+    from collections import deque
+    module, deps = scope_paths
+    budget = int(args.get("scanBudgetBytes", _SCAN_BYTE_LIMIT))
+    if not 1 <= budget <= _SCAN_BYTE_LIMIT:
+        raise ValueError("scanBudgetBytes out of range")
+    table = dict(content)
+    cursor = args.get("continuation")
+    if cursor:
+        state = _AUDIT_CURSORS.get(cursor)
+        if not state or state["signature"] != signature:
+            raise ValueError("continuation expired or inventory/scope changed; restart without continuation")
+        # Single use: callers cannot silently reuse a checkpoint for another page.
+        del _AUDIT_CURSORS[cursor]
+    else:
+        pending = []
+        for rel, stat in content:
+            tier = 0 if _audit_under(rel, module) else 1 if any(_audit_under(rel, d) for d in deps) else 2
+            # Do not let one huge file prevent progress on smaller peers.
+            heapq.heappush(pending, (stat[0] > budget, tier, rel))
+        state = {"signature": signature, "queue": pending, "promoted": set(), "done": set(),
+                 "covered": set(), "deferred": deque(), "partials": {}, "active": None, "visitedBytes": 0}
+    queue, done, covered = state["queue"], state["done"], state["covered"]
+    seen = set()
+    start_done, start_covered = len(done), len(covered)
+    read_bytes = ref_hits = unknown_count = ambiguous_count = 0
+    findings, problems, touched = [], {}, []
+    def issue(code):
+        problems[code] = problems.get(code, 0) + 1
+    def parse_line(line, a):
+        nonlocal ref_hits, unknown_count, ambiguous_count
+        try:
+            text = line.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            a["gap"] = True
+            issue("invalidUtf8Lines")
+            return
+        if "\x00" in text:
+            a["gap"] = True
+            issue("binaryLines")
+            return
+        match = _YAML_KEY.match(text.strip())
+        if match:
+            a["key"] = match.group(1)
+        for match in _GUID_REF.finditer(text):
+            guid = match.group(1).lower()
+            ref_hits += 1
+            hits = by_guid.get(guid, [])
+            if len(hits) == 1:
+                target = hits[0]["path"]
+                if (a["rel"] in state["promoted"] or _audit_under(a["rel"], module) or
+                        any(_audit_under(a["rel"], d) for d in deps)):
+                    if target in table and target not in done and target not in state["promoted"]:
+                        heapq.heappush(queue, (table[target][0] > budget, 1, target))
+                        state["promoted"].add(target)
+                continue
+            if _is_builtin_guid(guid):
+                continue
+            if hits:
+                ambiguous_count += 1
+            else:
+                unknown_count += 1
+            if len(findings) < _AUDIT_SAMPLE:
+                findings.append({"file": a["rel"], "line": a["line"], "key": a["key"], "guid": guid,
+                                 "status": "ambiguous" if hits else "unknown",
+                                 "source": "asset+locked-package index",
+                                 "candidateCount": len(hits), "candidates": hits[:4]})
+    while True:
+        a = state["active"]
+        if a is None:
+            while queue and queue[0][2] in done:
+                heapq.heappop(queue)
+            while queue and queue[0][2] in state["partials"]:
+                heapq.heappop(queue)
+            if not queue and not state["deferred"]:
+                break
+            if read_bytes >= budget:
+                break
+            # Bound carry memory for concurrent long-line chunks (16 x 256 KiB max).
+            if queue and len(state["partials"]) < 16:
+                rel = heapq.heappop(queue)[2]
+                a = {"rel": rel, "offset": 0, "line": 1, "key": "", "carry": b"", "drop": False, "gap": False}
+            else:
+                rel = state["deferred"].popleft()
+                a = state["partials"].pop(rel)
+            state["active"] = a
+        if read_bytes >= budget:
+            break
+        rel = a["rel"]
+        path = os.path.join(root, rel)
+        if rel not in seen:
+            seen.add(rel)
+            if len(touched) < 12:
+                touched.append(rel)
+        try:
+            if _audit_stat(path) != table[rel] or not _audit_inside(path, os.path.join(root, "Assets")):
+                raise ValueError("asset changed during scan; restart without continuation")
+            with open(path, "rb") as stream:
+                stream.seek(a["offset"])
+                while a["offset"] < table[rel][0] and read_bytes < budget:
+                    chunk = stream.read(min(65536, budget - read_bytes, table[rel][0] - a["offset"]))
+                    if not chunk:
+                        raise ValueError("asset size changed during scan; restart without continuation")
+                    a["offset"] += len(chunk)
+                    read_bytes += len(chunk)
+                    parts = chunk.split(b"\n")
+                    for i, part in enumerate(parts):
+                        newline = i < len(parts) - 1
+                        if not a["drop"]:
+                            if len(a["carry"]) + len(part) > _AUDIT_MAX_LINE:
+                                a["drop"], a["carry"], a["gap"] = True, b"", True
+                                issue("overlongLines")
+                            else:
+                                a["carry"] += part
+                        if newline:
+                            if not a["drop"]:
+                                parse_line(a["carry"], a)
+                            a["line"] += 1
+                            a["carry"], a["drop"] = b"", False
+            if _audit_stat(path) != table[rel]:
+                raise ValueError("asset changed during scan; restart without continuation")
+        except OSError:
+            a["gap"] = True
+            a["offset"] = table[rel][0]
+            issue("unreadableFiles")
+        if a["offset"] >= table[rel][0]:
+            if a["carry"] and not a["drop"]:
+                parse_line(a["carry"], a)
+            done.add(rel)
+            if not a["gap"]:
+                covered.add(rel)
+            state["active"] = None
+    state["visitedBytes"] += read_bytes
+    # Rotate partial files behind untouched peers. Even when *every* file
+    # exceeds budget, later files receive a time slice rather than starving.
+    last = state["active"] or {}
+    if last:
+        state["partials"][last["rel"]] = last
+        state["deferred"].append(last["rel"])
+        state["active"] = None
+    more = bool(queue or state["deferred"])
+    token = None
+    if more:
+        token = os.urandom(16).hex()
+        _audit_put(_AUDIT_CURSORS, token, state, 24)
+    a = last
+    return {"totalFiles": len(content), "visitedThisPage": len(seen), "completedThisPage": len(done) - start_done,
+            "fullyScannedThisPage": len(covered) - start_covered, "completedThroughPage": len(done), "fullyScannedThroughPage": len(covered),
+            "skippedThroughPage": len(done) - len(covered), "bytesThisPage": read_bytes,
+            "bytesThroughPage": state["visitedBytes"], "budgetBytes": budget, "hasMore": more,
+            "nextContinuation": token, "activeFile": a.get("rel"), "activeOffset": a.get("offset"),
+            "modulePath": module or None, "dependencyPaths": list(deps), "touchedSample": touched,
+            "directOrTransitiveDependenciesPromoted": len(state["promoted"]),
+            "issuesThisPage": problems, "referenceOccurrencesThisPage": ref_hits,
+            "unknownOccurrencesThisPage": unknown_count, "ambiguousOccurrencesThisPage": ambiguous_count,
+            "referenceSampleThisPage": findings, "sampleTruncated": unknown_count + ambiguous_count > len(findings),
+            "byteBudgetScope": "serialized asset contents; metadata enumeration/index reads reported separately",
+            "resultsScope": "this page only; combine successive pages, never assume missing evidence is clean"}
+
+
+def _audit_verify_assets(root, editor, sample):
+    if not editor or not sample:
+        return {}
+    ids = sorted({r["guid"] for r in sample if r["status"] == "unknown"})
+    if not ids:
+        return {}
+    try:
+        response = UP.call("audit_module", json.dumps({"scope": "assetGuids", "projectPath": root, "guids": ids}), timeout_s=12)
+        data = json.loads(response.get("message", "")) if response.get("ok") else {}
+        if (data.get("scope") == "assetGuids" and data.get("stable") is True
+                and data.get("projectPath") and _audit_clean_path(data["projectPath"]) == _audit_clean_path(root)):
+            return {r["guid"]: r["path"] for r in data.get("guidPaths", []) if r.get("guid") in ids and isinstance(r.get("path"), str)}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        pass
+    return {}
+
+
+def _collect_project_facts(project_root, warnings, args=None, editor=None):
+    args = args or {}
+    if not os.path.isdir(os.path.join(project_root, "Assets")):
+        raise ValueError("不是 Unity 工程（找不到 Assets 目录）: " + project_root)
+    errors, stats = [], {"cacheHits": 0, "cacheMisses": 0}
+    priorities = _audit_priority_paths(project_root, args)
+    owners, gids, names, sources, content, missing_packages, meta_count, parsed_meta = _audit_collect_index(
+        project_root, editor, stats, errors)
+    duplicates = [{"guid": g, "paths": sorted(paths)[:12], "pathCount": len(paths)}
+                  for g, paths in sorted(owners.items()) if len(paths) > 1]
+    evidence = _audit_asm_evidence(editor, gids, names, sources)
+    grouped = {k: [row for row in evidence if row["status"] == k] for k in ("resolved", "ambiguous", "unknown", "broken")}
+    # Stable hash includes source identity and file revisions, not cache hit counts.
+    # A cursor never carries evidence into a different project/scope/revision.
+    snapshot = hashlib.sha256()
+    for item in (_audit_clean_path(project_root), priorities, sorted(content), sorted(gids.items()),
+                 sorted(names.items()), sources, missing_packages, errors, editor or {}):
+        snapshot.update(json.dumps(item, sort_keys=True, ensure_ascii=True).encode())
+    page = _audit_asset_page(project_root, args, content, gids, snapshot.hexdigest(), priorities)
+    sample = page["referenceSampleThisPage"]
+    confirmed = _audit_verify_assets(project_root, editor, sample)
+    dangling, verified = {}, 0
+    for row in sample:
+        guid = row["guid"]
+        if guid not in confirmed:
+            continue
+        row["source"] = "Editor.AssetDatabase.GUIDToAssetPath"
+        verified += 1
+        row["status"] = "resolved" if confirmed[guid] else "missing"
+        row["resolvedPath"] = confirmed[guid]
+        if not confirmed[guid]:
+            dangling.setdefault(guid, []).append({k: row[k] for k in ("file", "line", "key")})
+    page["unverifiedOccurrencesThisPage"] = page["unknownOccurrencesThisPage"] - verified
+    page["editorCheckedOccurrencesThisPage"] = verified
+    page["missingOccurrencesThisPage"] = sum(len(refs) for refs in dangling.values())
+    unknown = grouped["unknown"] + grouped["ambiguous"]
+    if errors:
+        warnings.append("部分索引不可读；详见 indexIssues。")
+    if page["hasMore"]:
+        warnings.append("本页预算用尽；传 nextContinuation 继续，当前页不是全工程结论。")
+    if page["skippedThroughPage"]:
+        warnings.append("部分资产未能逐行读取；详见 scanProgress。")
+    return {"present": True, "projectPath": project_root.replace("\\", "/"),
+            "authority": "Editor.CompilationPipeline+UPM/locked files" if editor else "offline:Assets+packages-lock+verified package.json",
+            "metaCount": meta_count, "parsedMetaCount": parsed_meta, "parsedGuidCount": len(owners),
+            "duplicateGuidCount": len(duplicates), "duplicateGuids": duplicates[:_AUDIT_SAMPLE],
+            "asmdefCount": len(sources), "asmdefReferenceCount": len(evidence),
+            "brokenAsmdefRefCount": len(grouped["broken"]), "brokenAsmdefRefs": grouped["broken"][:_AUDIT_SAMPLE],
+            "resolvedAsmdefRefCount": len(grouped["resolved"]), "ambiguousAsmdefRefCount": len(grouped["ambiguous"]),
+            "unknownAsmdefRefCount": len(grouped["unknown"]), "assemblyEvidence": {k: v[:_AUDIT_SAMPLE] for k, v in grouped.items()},
+            "scannedAssetCount": page["fullyScannedThisPage"], "danglingRefCount": len(dangling),
+            "danglingRefs": [{"guid": g, "refs": v[:12]} for g, v in sorted(dangling.items())],
+            "scanProgress": page, "indexCache": stats,
+            "unavailablePackageCount": len(missing_packages), "unavailablePackages": missing_packages[:_AUDIT_SAMPLE],
+            "indexIssueCount": len(errors), "indexIssues": errors[:_AUDIT_SAMPLE],
+            "duplicateIndexPartial": any(k in ("directory", ".meta") and f.startswith("Assets/") for k, f, _ in errors),
+            "assemblyIndexPartial": bool(unknown or any(k in ("directory", ".asmdef", ".meta") for k, _, _ in errors)),
+            "evidenceTruncated": (len(duplicates) > _AUDIT_SAMPLE or any(len(x["paths"]) < x["pathCount"] for x in duplicates)
+                                  or any(len(v) > _AUDIT_SAMPLE for v in grouped.values()) or page["sampleTruncated"]
+                                  or any(x["candidateCount"] > len(x["candidates"]) for x in evidence)
+                                  or any(x["candidateCount"] > len(x["candidates"]) for x in sample)
+                                  or len(errors) > _AUDIT_SAMPLE or len(missing_packages) > _AUDIT_SAMPLE)}
+
+
+def _project_rule_packs(project_root, warnings, args=None):
     """project 体检不连 Unity，规则包从安装目录或工程内的包里取。"""
-    roots = []
-    installed = os.path.join(os.path.expanduser("~"), ".xybridge", "rules")
-    if os.path.isdir(installed):
-        roots.append(installed)
-    roots.append(os.path.join(project_root, "Packages", "com.yzj.xyhubtools", "Agent~", "rules"))
-    cache = os.path.join(project_root, "Library", "PackageCache")
-    if os.path.isdir(cache):
-        for name in sorted(os.listdir(cache)):
-            if name.startswith("com.yzj.xyhubtools"):
-                roots.append(os.path.join(cache, name, "Agent~", "rules"))
+    args = args or {}
+    roots = [os.path.join(project_root, "Assets", "XYHubTools", "Agent~", "rules"),
+             os.path.join(project_root, "Packages", "com.yzj.xyhubtools", "Agent~", "rules")]
+    # Project lock wins over stale cache copies; bundled package wins over an old user install.
+    try:
+        lock = _audit_cached(os.path.join(project_root, "Packages", "packages-lock.json"), "json", {"cacheHits": 0, "cacheMisses": 0})
+        version = lock.get("dependencies", {}).get("com.yzj.xyhubtools", {}).get("version", "")
+        if isinstance(version, str) and re.fullmatch(r"[A-Za-z0-9.+-]+", version):
+            roots.append(os.path.join(project_root, "Library", "PackageCache", "com.yzj.xyhubtools@" + version, "Agent~", "rules"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    roots.append(os.path.join(ROOT, "..", "Agent~", "rules"))
+    if not args.get("offline") and not args.get("rulePackPath"):
+        roots.append(os.path.join(os.path.expanduser("~"), ".xybridge", "rules"))
 
     packs, seen = [], set()
     for root in roots:
@@ -1496,7 +2183,7 @@ def _project_rule_packs(project_root, warnings):
                     })
             except OSError as e:
                 warnings.append("读取规则包失败 %s: %s" % (file, e))
-    if not packs:
+    if not packs and not args.get("rulePackPath"):
         warnings.append(
             "未找到规则包：应在 ~/.xybridge/rules/<pack>/rules.json，"
             "或工程内 Packages/com.yzj.xyhubtools/Agent~/rules"
@@ -1511,6 +2198,8 @@ def _resolve_project_root(args):
         # 存在就往下走，是不是 Unity 工程交给 _collect_project_facts 判断，
         # 这样能给出「缺 Assets 目录」而不是含糊的「定位不到」
         return root if os.path.isdir(root) else None
+    if args.get("offline"):
+        return None
     # 没显式给就从当前绑定的 Unity 实例推断（Unity 没开就放弃）
     try:
         bound = bound_project_path()
@@ -1529,19 +2218,21 @@ def _project_facts(args, warnings):
             "或先让 Unity 打开该工程"
         )
     try:
-        project = _collect_project_facts(root, warnings)
+        project = _collect_project_facts(root, warnings, args, _audit_editor(root, args))
     except ValueError as e:
         return None, str(e)
     return {
         "scope": "project",
         "project": project,
-        "rulePacks": _project_rule_packs(root, warnings),
+        "rulePacks": _project_rule_packs(root, warnings, args),
         "warnings": warnings,
     }, None
 
 
 def _scene_facts(args):
     payload = {"scope": "scene"}
+    if args.get("sceneContinuation"):
+        payload["sceneContinuation"] = args["sceneContinuation"]
     if args.get("maxObjects"):
         payload["maxObjects"] = int(args["maxObjects"])
     response = UP.call("audit_module", json.dumps(payload, ensure_ascii=False), timeout_s=120.0)
@@ -1587,6 +2278,10 @@ def _load_rule_packs(facts, args, warnings):
 def run_audit(args):
     """只读体检：不改工程、不落盘，失败也不影响 Unity 状态。"""
     scope = args.get("scope") or "scene"
+    if scope == "scene" and any(k in args for k in ("modulePath", "dependencyPaths", "scanBudgetBytes", "continuation", "offline")):
+        raise ValueError("project scan options require scope=project")
+    if scope == "project" and "sceneContinuation" in args:
+        raise ValueError("sceneContinuation requires scope=scene")
     if scope == "scene":
         facts, error = _scene_facts(args)
     elif scope == "project":
@@ -1606,92 +2301,753 @@ def run_audit(args):
     only = set(args.get("ruleIds") or [])
     max_findings = int(args.get("maxFindings") or 200)
 
-    findings, evaluated, truncated = [], 0, False
+    findings, reports, hits, evaluated = [], [], 0, 0
+    project = facts.get("project") or {}
+    if not project.get("present"):
+        project = {}
+    page = project.get("scanProgress", {})
+    pack_failed = False
     for pack in packs:
         try:
             body = json.loads(pack["json"])
-        except (ValueError, KeyError) as e:
+            rules = body["rules"]
+            if not isinstance(rules, list):
+                raise ValueError("rules must be a list")
+        except (ValueError, KeyError, TypeError) as e:
             warnings.append("规则包 %s 解析失败: %s" % (pack.get("name"), e))
+            pack_failed = True
             continue
-        for rule in body.get("rules") or []:
-            if only and rule.get("id") not in only:
+        for rule in rules:
+            rid = rule.get("id")
+            if only and rid not in only:
                 continue
-            rule_scope = rule.get("scope", "object")
-            if rule_scope == "object":
-                targets = facts.get("objects") or []
-            elif rule_scope == "project":
-                project = facts.get("project")
-                # Unity 侧用 present 标记是否真的扫过工程；没扫过就别拿空对象求值。
-                # 作用域不匹配属于正常情况（跑 scene 体检时 project 规则本就不适用），
-                # 所以只有调用方显式点名要这条规则时才提示，否则静默跳过，避免噪音。
-                if not project or not project.get("present"):
-                    if rule.get("id") in only:
-                        warnings.append("规则 %s 需要 project 事实，但本次 scope=%s"
-                                        % (rule.get("id"), facts.get("scope")))
-                    continue
-                # project 级规则只求值一次，命中就一条 finding
+            kind = rule.get("scope", "object")
+            r = {"ruleId": rid, "pack": pack.get("name"), "scope": kind, "evaluated": False,
+                 "rangeUnit": "objects" if kind == "object" else "projectFacts", "candidateCount": 0,
+                 "checkedCount": 0, "checkedTargets": 0, "missingFacts": 0, "matchedTargets": 0,
+                 "status": "skipped", "reason": None}
+            reports.append(r)
+            if kind == "object" and scope == "scene" and isinstance(facts.get("objects"), list):
+                targets = facts["objects"]
+                r.update(candidateCount=facts.get("totalObjectCount"), checkedCount=len(targets))
+                if not facts.get("truncated") and not args.get("sceneContinuation"):
+                    r["candidateCount"] = len(targets)
+                incomplete = bool(facts.get("truncated") or args.get("sceneContinuation"))
+            elif kind == "project" and project:
                 targets = [project]
+                r.update(candidateCount=1, checkedCount=1)
+                incomplete = False
+                if rid == "unity.duplicate-guid":
+                    r.update(rangeUnit="Assets .meta files", candidateCount=project["metaCount"], checkedCount=project["parsedMetaCount"])
+                    incomplete = project["duplicateIndexPartial"]
+                elif rid == "unity.asmdef-broken-ref":
+                    n = project["asmdefReferenceCount"]
+                    u = project["unknownAsmdefRefCount"] + project["ambiguousAsmdefRefCount"]
+                    r.update(rangeUnit="references in parsed Assets .asmdef", candidateCount=n, checkedCount=n-u,
+                             examinedCount=n, unknownCount=project["unknownAsmdefRefCount"], ambiguousCount=project["ambiguousAsmdefRefCount"])
+                    incomplete = project["assemblyIndexPartial"]
+                elif rid == "unity.dangling-reference":
+                    r.update(rangeUnit="Assets serialized files", candidateCount=page["totalFiles"],
+                             checkedCount=page["fullyScannedThisPage"], checkedBytes=page["bytesThisPage"],
+                             fullyScannedThroughPage=page["fullyScannedThroughPage"],
+                             unknownCount=page["unverifiedOccurrencesThisPage"], ambiguousCount=page["ambiguousOccurrencesThisPage"])
+                    incomplete = bool(page["hasMore"] or args.get("continuation") or page["skippedThroughPage"] or
+                                      r["unknownCount"] or r["ambiguousCount"] or project["indexIssueCount"])
             else:
-                if rule.get("id") in only:
-                    warnings.append("规则 %s 的 scope=%s 暂不支持" % (rule.get("id"), rule_scope))
+                r["reason"] = "rule scope %s requires matching facts; requested scope=%s" % (kind, scope)
+                if rid in only:
+                    warnings.append("规则 %s: %s" % (rid, r["reason"]))
                 continue
+            r.update(evaluated=True, status="partial" if incomplete else "complete",
+                     reason="covered subset or unresolved evidence" if incomplete else None)
             evaluated += 1
             for obj in targets:
+                try:
+                    for condition in rule.get("when") or []:
+                        _fact_get(obj, condition.get("fact", ""))
+                except (KeyError, IndexError, TypeError, ValueError):
+                    r["missingFacts"] += 1
+                    r.update(status="partial", reason="condition fact absent from evidence")
+                    continue
+                r["checkedTargets"] += 1
                 hit, actual = _rule_match(rule, obj)
                 if not hit:
                     continue
+                hits += 1
+                r["matchedTargets"] += 1
                 if len(findings) >= max_findings:
-                    if not truncated:
-                        truncated = True
-                        warnings.append("命中数超过 maxFindings=%d，结果被截断" % max_findings)
-                    break
+                    continue
                 evidence = {}
                 for key in rule.get("evidence") or []:
                     try:
                         evidence[key] = _fact_get(obj, key)
-                    except (KeyError, IndexError, TypeError):
+                    except (KeyError, IndexError, TypeError, ValueError):
                         evidence[key] = None
-                findings.append({
-                    "ruleId": rule.get("id"),
-                    "severity": rule.get("severity", "warning"),
-                    "title": rule.get("title", ""),
-                    "pack": pack.get("name"),
-                    "target": {"path": obj.get("path") or obj.get("projectPath") or "project"},
-                    "evidence": evidence,
-                    "expected": rule.get("expected"),
-                    "actual": actual,
-                    "fixHint": rule.get("fixHint"),
-                })
-            if len(findings) >= max_findings:
+                findings.append({"ruleId": rid, "severity": rule.get("severity", "warning"),
+                                 "title": rule.get("title", ""), "pack": pack.get("name"),
+                                 "target": {"path": obj.get("path") or obj.get("projectPath") or "project"},
+                                 "evidence": evidence, "expected": rule.get("expected"), "actual": actual,
+                                 "fixHint": rule.get("fixHint")})
+            if kind == "object":
+                r["checkedCount"] = r["checkedTargets"]
+    unknown_ids = only - {r["ruleId"] for r in reports}
+    for rid in sorted(unknown_ids):
+        reports.append({"ruleId": rid, "evaluated": False, "status": "skipped", "reason": "ruleId not present in loaded packs"})
+    suggestions = []
+    if page.get("hasMore"): suggestions.append("Pass nextContinuation with the same project/module/dependencies to continue; this page alone is not the entire project.")
+    if facts.get("nextSceneContinuation"): suggestions.append("Pass nextSceneContinuation as sceneContinuation before the hierarchy changes.")
+    if project.get("unknownAsmdefRefCount") or page.get("unverifiedOccurrencesThisPage"):
+        suggestions.append("Inspect the exact source file/line/reference; bind this project’s stable Editor for compilation/UPM evidence. Do not delete unknown references.")
+    if hits > len(findings): suggestions.append("Filter ruleIds or raise maxFindings to inspect omitted hits.")
+    if page.get("skippedThroughPage") or project.get("indexIssueCount"):
+        suggestions.append("Inspect indexIssues and scanProgress.issuesThisPage for unsupported/unreadable input; do not equate it with a clean scan.")
+    cut = bool(hits > len(findings) or facts.get("truncated") or page.get("hasMore") or project.get("evidenceTruncated"))
+    if hits > len(findings):
+        warnings.append("命中数超过 maxFindings=%d；规则仍全部求值。" % max_findings)
+    partial = bool(cut or pack_failed or not evaluated or unknown_ids or
+                   any(r["status"] == "partial" or (r["ruleId"] in only and not r["evaluated"]) for r in reports))
+    output = {"ok": True, "scope": facts.get("scope"), "scene": facts.get("scene"), "scenePath": facts.get("scenePath"),
+              "isPlaying": facts.get("isPlaying"), "objectCount": facts.get("objectCount"), "partial": partial, "truncated": cut,
+              "nextContinuation": page.get("nextContinuation"), "nextSceneContinuation": facts.get("nextSceneContinuation") or None,
+              "rulePacks": [p.get("name") for p in packs], "rulesEvaluated": evaluated, "ruleCoverage": reports,
+              "findingCount": len(findings), "totalMatchingTargets": hits, "findings": findings, "warnings": warnings, "nextSteps": suggestions}
+    for key in ("projectPath", "authority", "metaCount", "scannedAssetCount", "duplicateGuidCount", "asmdefCount",
+                "brokenAsmdefRefCount", "resolvedAsmdefRefCount", "ambiguousAsmdefRefCount", "unknownAsmdefRefCount",
+                "assemblyEvidence", "indexCache", "indexIssues", "indexIssueCount", "unavailablePackages", "unavailablePackageCount",
+                "scanProgress", "danglingRefCount"):
+        output[key] = project.get(key)
+    return tool_result(json.dumps(output, ensure_ascii=False))
+
+
+# Shared inventory grammar: mirrored in the bundled read-only inspect_project CLI.
+def _xy_inventory_config(text):
+    fields = {}
+    for match in re.finditer(r"^[ \t]*(Ident|Namespace|ClassName|PoiCode):[ \t]*([^\r\n]*)", text, re.M):
+        fields.setdefault(match.group(1), []).append((match.group(2).strip(), 1 + text.count("\n", 0, match.start())))
+    return fields
+
+
+def _xy_inventory_version(text):
+    match = re.search(r"^m_EditorVersion:\s*(.+)$", text, re.M)
+    return match.group(1).strip() if match else None
+
+# Bounded, read-only module evidence. Do not import or execute a project-supplied inspector.
+_CTX_SECTIONS = ("config", "entry", "lifecycle", "mounts", "nodes", "resources", "loaders",
+                 "dependencies", "reverseImpacts", "crossPointRisks")
+_CTX_SERIAL = (".asset", ".prefab", ".unity", ".mat", ".controller", ".anim", ".overridecontroller",
+               ".playable", ".rendertexture", ".shadergraph", ".vfx", ".asmdef", ".asmref")
+_CTX_GUID = re.compile(r"(?<!\w)guid:\s*([0-9a-fA-F]{32})(?!\w)")
+_CTX_CLASS = re.compile(r"\bclass\s+(\w+)(?:\s*<[^>{}\n]+>)?\s*(?::\s*([^\n{]+))?")
+_CTX_CSTOKEN = re.compile(r'//[^\n]*|/\*[\s\S]*?(?:\*/|$)|"{3,}[\s\S]*?"{3,}|(?:[$]@|@[$]|@)"(?:""|[^"])*"|[$]?"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
+_CTX_LIFE = re.compile(r"\b(?:void|IEnumerator|Task|UniTask|Awaitable|ValueTask)(?:\s*<[^;{}()]+>)?\s+"
+                       r"((?:On)?(?:Enter|Exit|Leave|Release|Unload|Load|Init|Initialize)(?:Async)?|"
+                       r"Awake|Start|OnEnable|OnDisable|OnDestroy|Dispose|OnApplicationQuit)\s*\(")
+_CTX_LOAD = re.compile(r"\b(?:(\w+)\s*\.\s*)?(Load(?:[A-Za-z0-9_]*))\s*(?:<[^<>{};()\n]+>)?\s*\(")
+_CTX_MOUNT = re.compile(r"\bAddComponent\s*(?:<\s*([\w.]+)\s*>\s*\(|\(\s*typeof\s*\(\s*([\w.]+)|\()")
+_CTX_SCHEMA = {"name": "unity_module_context",
+    "description": "只读定位 Unity 模块/点位。默认摘要含源码定位；expand 按 sections 展开。离线证据不等于运行轨迹；不会因业务脚本运行时挂载而报 Prefab 缺失。",
+    "inputSchema": {"type":"object", "additionalProperties":False, "required":["projectPath","module"],
+      "properties":{"projectPath":{"type":"string","description":"本机 Unity 工程绝对路径"},
+        "module":{"type":"string","description":"精确 Assets/... 模块目录、目录名、Ident 或 PoiCode；歧义不自动选"},
+        "mode":{"type":"string","enum":["summary","expand"],"default":"summary"},
+        "sections":{"type":"array","minItems":1,"maxItems":len(_CTX_SECTIONS),
+                    "items":{"type":"string","enum":list(_CTX_SECTIONS)}},
+        "limit":{"type":"integer","minimum":1,"maximum":150,"default":40},
+        "offset":{"type":"integer","minimum":0,"maximum":5000,"default":0},
+        "prefabSnapshot":{"type":"string","description":"可选：显式请求同工程当前编辑器对本模块内精确 Prefab Asset 路径的只读快照。不接受模糊搜索。"}}}}
+
+
+def _ctx_under(path, parent):
+    return path == parent or path.startswith(parent + "/")
+
+
+def _ctx_local(root, rel):
+    if not rel or "\\" in rel or ":" in rel or any(p in ("", ".", "..") for p in rel.split("/")):
+        raise ValueError("Expected a project-relative path")
+    path = os.path.join(root, *rel.split("/"))
+    # Reject all link/junction hops, even ones that end back inside Assets.
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.abspath(path)):
+        raise ValueError("Linked paths are outside the scan scope")
+    return path
+
+
+class _CtxScan:
+    def __init__(self, root):
+        self.root, self.files, self.folders, self.notes = root, [], [], set()
+        self.remaining, self.dir_complete = 80 * 1024 * 1024, True
+        self.target, self.evidence = "", {s:[] for s in _CTX_SECTIONS}
+        self.counts = {s:0 for s in _CTX_SECTIONS}
+        self.unreadable_configs = False
+
+    def read(self, rel, cap=1024*1024, head=False):
+        try:
+            path = _ctx_local(self.root, rel)
+            size = os.path.getsize(path)
+            need = min(size, cap) if head else size
+            if need > cap or need > self.remaining:
+                self.notes.add("scanBudget: large files or total byte limit; unexamined evidence is unknown")
+                return None
+            self.remaining -= need
+            with open(path, "rb") as stream:
+                b = stream.read(need)
+            if b"\x00" in b:
+                self.notes.add("binaryAssets: serialized content unavailable without Editor")
+                return None
+            return b.decode("utf-8-sig").replace("\r\n","\n").replace("\r","\n")
+        except (ValueError, OSError, UnicodeError):
+            self.notes.add("unreadableOrLinked: source evidence unavailable")
+            return None
+
+    def walk(self):
+        # No traversal of Unity caches, VCS, samples ending in ~, symlinks or junctions.
+        # Bound both discovery and subsequent reads even for a hostile/very large project.
+        _ctx_local(self.root, "Assets")
+        pending, file_budget = ["Assets"], 60000
+        while pending and len(self.folders) < 12000:
+            rel = pending.pop()
+            self.folders.append(rel)
+            try:
+                with os.scandir(_ctx_local(self.root, rel)) as entries:
+                    children = []
+                    for e in entries:
+                        file_budget -= 1
+                        if file_budget < 0:
+                            self.dir_complete = False
+                            return
+                        if e.name.startswith(".") or e.name.endswith("~"): continue
+                        rp = rel + "/" + e.name
+                        if e.is_symlink() or (os.name == "nt" and e.stat(follow_symlinks=False).st_file_attributes & 1024):
+                            self.notes.add("linksExcluded: linked assets/directories are outside scope")
+                            continue
+                        if e.is_dir(follow_symlinks=False): children.append(rp)
+                        elif e.is_file(follow_symlinks=False): self.files.append(rp)
+                    pending.extend(sorted(children, reverse=True))
+            except (OSError, ValueError):
+                self.dir_complete = False
+        if pending: self.dir_complete = False
+
+    def add(self, section, kind, path, line, value, **extra):
+        self.counts[section] += 1
+        if len(self.evidence[section]) < 5150:
+            self.evidence[section].append(dict(kind=kind, path=path, line=line, value=value, **extra))
+        else: self.notes.add("evidenceCap: additional evidence not retained; narrow scope")
+
+
+def _ctx_mask_cs(text):
+    # Remove comments and literal contents without shifting offsets or line numbers.
+    return _CTX_CSTOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def _ctx_scripts(scan, sources, identity, resources, file_set):
+    import bisect
+    classes, hook_candidates, declared_hooks, site_calls = [], [], {}, []
+    for rel in sources:
+        text = scan.read(rel)
+        if text is None: continue
+        code = _ctx_mask_cs(text)
+        ends = [m.start() for m in re.finditer("\n", code)]
+        line = lambda i: 1 + bisect.bisect_left(ends, i)
+        namespaces = sorted(set(re.findall(r"\bnamespace\s+([\w.]+)", code)))
+        for m in _CTX_CLASS.finditer(code):
+            name, base = m.group(1), (m.group(2) or "").strip()[:150]
+            obvious = bool(re.search(r"\b(?:ModuleBase|MonoBehaviour)\b", base))
+            classes.append((name, namespaces, base, rel, line(m.start()), obvious))
+        # Associate call sites with the enclosing lifecycle body, not merely the preceding line.
+        # Brace pairs are computed after masking comments/strings; a missing brace is unknown.
+        opened, closing = [], {}
+        for token in re.finditer(r"[{}]",code):
+            if token[0]=="{": opened.append(token.start())
+            elif opened: closing[opened.pop()]=token.start()
+        spans=[]
+        for m in _CTX_LIFE.finditer(code):
+            ev = (m[1], rel, line(m.start()))
+            scan.add("lifecycle", "declarationCandidate", rel, ev[2], ev[0])
+            declared_hooks.setdefault(ev[0], []).append({"path":rel,"line":ev[2]})
+            brace = re.match(r"[^{};]*\)\s*\{", code[m.end():m.end()+512])
+            if brace:
+                left=m.end()+brace.end()-1
+                if left in closing: spans.append((left,closing[left],ev[0]))
+            if ev[0] in ("Awake","Start","OnEnable"): hook_candidates.append(ev)
+        begins=[sp[0] for sp in spans]
+        def owner(pos):
+            i=bisect.bisect_left(begins,pos)-1
+            return spans[i][2] if i>=0 and pos<spans[i][1] else None
+        for call in re.finditer(r"\b(?:(\w+)\s*\.\s*)?((?:On)?(?:Enter|Exit|Leave|Release|Unload|Load|Init|Initialize)(?:Async)?|Dispose)\s*\(", code):
+            caller=owner(call.start())
+            if caller and len(site_calls)<5000: site_calls.append((caller,call[2],call[1],rel,line(call.start())))
+            elif caller: scan.notes.add("callSiteLimit: remaining lexical call sites not expanded")
+        for m in _CTX_MOUNT.finditer(code):
+            typ = m[1] or m[2] or "unknown"
+            scan.add("mounts", "runtimeAddComponentCallSite", rel, line(m.start()), typ,
+                     execution="notObserved",sourceLifecycle=owner(m.start()))
+        for m in _CTX_LOAD.finditer(code):
+            # Exclude declarations; this is lexical evidence, not dynamic call resolution.
+            suffix = code[m.end():m.end()+250]
+            if re.match(r"[^();{}]*\)\s*(?:where\b[^{};]*)?(?:\{|=>)", suffix): continue
+            name = (m[1]+"." if m[1] else "") + m[2]
+            tail = text[m.end():m.end()+400]
+            lit = re.match(r'\s*"([^"\\\r\n]{1,240})"\s*(?=[,)])', tail)
+            key = lit[1] if lit else None
+            n = line(m.start())
+            scan.add("loaders", "callSiteCandidate", rel, n, name, resourceKey=key,sourceLifecycle=owner(m.start()))
+            if not key:
+                scan.notes.add("dynamicKeys: non-literal loader arguments are unresolved")
+                continue
+            exact = resources.get(key, []) if name in ("Resources.Load","Resources.LoadAsync","Resources.LoadAll") else []
+            if name=="AssetDatabase.LoadAssetAtPath" and key in file_set: exact=[key]
+            scan.add("resources","literalLoaderArgument",rel,n,key,loader=name,assetCandidates=exact[:20],
+                     resolution="assetCandidate" if len(exact)==1 else "ambiguous" if exact else "unknown")
+            for p in exact[:20]:
+                scan.add("dependencies","resourcesKeyCandidate",rel,n,p,via=key)
+                if _ctx_cross(scan, p): scan.add("crossPointRisks","resourceKeyCandidate",rel,n,p)
+    for caller,callee,receiver,rel,n in site_calls:
+        targets=declared_hooks.get(callee,[])
+        scan.add("lifecycle","sourceCallCandidate",rel,n,callee,caller=caller,receiver=receiver,
+                 declarationCandidates=targets[:8], candidateCount=len(targets),runtimeObserved=False)
+    configured = set(v for k,v in identity if k=="ClassName" and v)
+    ns = set(v for k,v in identity if k=="Namespace" and v)
+    matching = []
+    for name, spaces, base, rel, n, obvious in classes:
+        if not configured:
+            if obvious: matching.append((name,rel,n,"baseTypeCandidate"))
+            continue
+        for ident in configured:
+            short = ident.rsplit(".",1)[-1]
+            wanted = {ident.rsplit(".",1)[0]} if "." in ident else ns
+            if name == short and (not wanted or wanted.intersection(spaces)):
+                kind = "configuredDeclaration" if len(spaces)<=1 and len(configured)==1 and len(wanted)<=1 else "configuredCandidate"
+                matching.append((name,rel,n,kind))
                 break
+    for name, rel, n, k in matching:
+        scan.add("entry",k,rel,n,name,resolution="uniqueStaticMatch" if len(matching)==1 and k=="configuredDeclaration" else "candidate")
+    if not matching:
+        for name, rel, n in hook_candidates:
+            scan.add("entry","unityMessageCandidate",rel,n,name,resolution="candidate")
+    if not (len(matching)==1 and matching[0][3]=="configuredDeclaration"):
+        scan.notes.add("entry: no single configured declaration proved; candidates are not an observed runtime entry")
 
-    project = facts.get("project") or {}
-    if not project.get("present"):
-        project = {}  # 没扫过工程就别把 Unity 给的空壳当成"扫了、很干净"
-    return tool_result(json.dumps({
-        "ok": True,
-        "scope": facts.get("scope"),
-        "scene": facts.get("scene"),
-        "scenePath": facts.get("scenePath"),
-        "isPlaying": facts.get("isPlaying"),
-        "projectPath": project.get("projectPath"),
-        "metaCount": project.get("metaCount"),
-        "scannedAssetCount": project.get("scannedAssetCount"),
-        "duplicateGuidCount": project.get("duplicateGuidCount"),
-        "asmdefCount": project.get("asmdefCount"),
-        "brokenAsmdefRefCount": project.get("brokenAsmdefRefCount"),
-        "danglingRefCount": project.get("danglingRefCount"),
-        "objectCount": facts.get("objectCount"),
-        "truncated": facts.get("truncated"),
-        "rulePacks": [p.get("name") for p in packs],
-        "rulesEvaluated": evaluated,
-        "findingCount": len(findings),
-        "findings": findings,
-        "warnings": warnings,
-    }, ensure_ascii=False))
 
+def _ctx_cross(scan, path):
+    # Only known module boundaries imply cross-point risk; a shared framework is not another point.
+    return any(other != scan.target and not _ctx_under(scan.target,other) and _ctx_under(path,other)
+               for other in scan.modules)
+
+def _ctx_nodes(scan, path, body):
+    # Text Unity YAML, not names scraped out of arbitrary components/quoted fields.
+    # Variant/nested prefab expansion is intentionally reserved for Editor evidence.
+    objects, transforms = {}, {}
+    docs = re.compile(r"^--- !u!(\d+) &(-?\d+)(?:\s+stripped)?[ \t]*$",re.M)
+    rows = list(docs.finditer(body))
+    lines = body.splitlines()
+    import bisect
+    offsets = [m.start() for m in re.finditer("\n", body)]
+    for i,m in enumerate(rows):
+        if m[1]=="1001": scan.notes.add("nestedPrefab: inherited/overridden nodes require Editor snapshot")
+        if m[1] not in ("1","4","224"): continue
+        start = 1 + bisect.bisect_left(offsets, m.start())
+        end = bisect.bisect_left(offsets, rows[i+1].start()) if i+1<len(rows) else len(lines)
+        fields = {}
+        for j in range(start,min(end,len(lines))):
+            f = re.match(r"^  (m_Name|m_IsActive|m_GameObject|m_Father):\s*(.*?)\s*$",lines[j])
+            if f: fields[f[1]] = (f[2], j+1)
+        if m[1]=="1" and "m_Name" in fields:
+            objects[m[2]] = (fields["m_Name"],fields.get("m_IsActive",("unknown",))[0])
+        elif "m_GameObject" in fields:
+            read_id = lambda k: re.search(r"\bfileID:\s*(-?\d+)",fields.get(k,("",))[0])
+            go,father = read_id("m_GameObject"),read_id("m_Father")
+            if go: transforms[m[2]]=(go[1],father[1] if father else None)
+    parents={go: transforms.get(father, (None,None))[0] for go,father in transforms.values()}
+    for fid,((name,n),state) in objects.items():
+        chain,seen,p=[name],{fid},parents.get(fid)
+        while p in objects and p not in seen and len(chain)<64:
+            seen.add(p); chain.append(objects[p][0][0]); p=parents.get(p)
+        scan.add("nodes","serializedGameObject",path,n,name,fileID=fid,
+                 nodePath="/".join(reversed(chain)), activeSelf={"0":False,"1":True}.get(state))
+    if not objects: scan.notes.add("prefabNodes: serialized hierarchy not established; use Editor snapshot")
+
+
+def _ctx_assets(scan, local, identity, need_reverse=True):
+    from collections import deque
+    ids, resources = {}, {}
+    scan.files.sort()
+    file_set=set(scan.files)
+    for f in scan.files:
+        if "/Resources/" in f and not f.endswith(".meta"):
+            key=os.path.splitext(f.rsplit("/Resources/",1)[1])[0]
+            resources.setdefault(key,[]).append(f)
+        if f.endswith(".meta"):
+            pre=scan.read(f, 220, head=True)
+            m=re.search(r"^guid:\s*([a-fA-F0-9]{32})\s*$", pre or "", re.M)
+            if m and (f[:-5] in file_set or f[:-5] in scan.folder_set): ids.setdefault(m[1].lower(),[]).append(f[:-5])
+            elif m: scan.notes.add("orphanOrUnindexedMeta: orphaned or out-of-scope assets are not resolved")
+    # Local source evidence takes priority over broad optional external scans.
+    _ctx_scripts(scan,sorted(f for f in local if f.endswith(".cs") and "/Editor/" not in f),identity,resources,file_set)
+    local_ids = {g for g,paths in ids.items() if any(_ctx_under(p,scan.target) for p in paths)}
+    serial = lambda f: f.lower().endswith(_CTX_SERIAL)
+    done=set()
+    todo=deque((p,0) for p in sorted(local) if serial(p))
+    while todo:
+        path,depth=todo.popleft()
+        if path in done: continue
+        done.add(path)
+        if len(done)>3000:
+            scan.notes.add("dependencyWalk: document limit; remaining edges unknown"); break
+        body=scan.read(path)
+        if body is None: continue
+        if path.endswith(".prefab") and _ctx_under(path,scan.target): _ctx_nodes(scan,path,body)
+        for n,line in enumerate(body.splitlines(),1):
+            for m in _CTX_GUID.finditer(line):
+                g=m[1].lower()
+                if g.startswith("0000000000000000"): continue
+                if len(ids.get(g,[]))!=1:
+                    scan.add("dependencies","unresolvedGuid" if g not in ids else "ambiguousGuid",path,n,g,
+                             assetCandidates=ids.get(g,[])[:20],depth=depth)
+                    scan.notes.add("guidIdentity: unresolved/duplicate GUID; packages and binary assets are not proof of missing")
+                    continue
+                dest=ids[g][0]
+                scan.add("dependencies","serializedGuid",path,n,dest,guid=g,depth=depth)
+                if _ctx_cross(scan,dest):
+                    scan.add("crossPointRisks","referenceToOtherModule",path,n,dest,depth=depth)
+                if depth<3 and serial(dest) and dest not in done: todo.append((dest,depth+1))
+                elif depth>=3 and serial(dest) and dest not in done: scan.notes.add("dependencyDepth: deeper edges not expanded")
+    if need_reverse:
+        for path in scan.files:
+            if not serial(path) or _ctx_under(path,scan.target): continue
+            body=scan.read(path)
+            if body is None: continue
+            for n,line in enumerate(body.splitlines(),1):
+                for m in _CTX_GUID.finditer(line):
+                    g=m[1].lower()
+                    if g in local_ids:
+                        targets=ids[g]
+                        scan.add("reverseImpacts","incomingSerializedGuid" if len(targets)==1 else "ambiguousIncomingGuid",
+                                 path,n,targets[0] if len(targets)==1 else g,assetCandidates=targets[:20])
+                        if len(targets)==1 and _ctx_cross(scan,path):
+                            scan.add("crossPointRisks","incomingFromOtherModule",path,n,targets[0])
+    return resources
+
+
+def _ctx_snapshot(root, module, rel):
+    if not _ctx_under(rel,module) or not rel.endswith(".prefab") or not os.path.isfile(_ctx_local(root, rel)):
+        raise ValueError("Prefab snapshot requires an exact existing prefab path inside the resolved module")
+    if not UP.project_path or os.path.normcase(os.path.realpath(UP.project_path)) != os.path.normcase(root):
+        return {"status":"unknown","reason":"no matching bound Unity Editor; offline evidence retained"}
+    # The receiving editor independently verifies project identity in this SAME request.
+    try:
+        r=_unity_call("module_context_prefab",json.dumps({"projectPath":root,"assetPath":rel}), timeout_s=8)
+        v=json.loads(r["message"])
+        if v.get("assetPath")!=rel or os.path.normcase(v.get("projectPath",""))!=os.path.normcase(root):
+            raise ValueError("Editor evidence identity mismatch")
+        return dict(status="observed",kind="EditorPrefabAsset", assetPath=rel,
+                    structure=json.loads(v["structureJson"]), poiContext=v["poiContext"])
+    except (RuntimeError, OSError, TypeError, KeyError, ValueError) as exc:
+        return {"status":"unknown","reason":str(exc)[:300]}
+
+
+def module_context_data(args):
+    # Reject remote/UNC, device paths and traversal; never implicitly switch project.
+    project=args["projectPath"]
+    if not project or not os.path.isabs(project) or project.startswith(("//","\\\\")):
+        raise ValueError("projectPath must be an absolute local Unity project path")
+    root=os.path.realpath(project)
+    module=args["module"].strip()
+    if not module or len(module)>400 or any(c in module for c in ("\\",":","\x00")):
+        raise ValueError("module must be an exact directory name, Assets/... path, Ident or PoiCode")
+    exact="/" in module
+    if exact and (not module.startswith("Assets/") or any(p in ("",".","..") for p in module.split("/"))):
+        raise ValueError("module path must be an exact directory inside Assets")
+    if not os.path.isdir(_ctx_local(root,"Assets")) or not os.path.isfile(_ctx_local(root,"ProjectSettings/ProjectVersion.txt")):
+        raise ValueError("Expected Unity project Assets and ProjectSettings/ProjectVersion.txt")
+    mode=args.get("mode","summary")
+    sections=args.get("sections",list(_CTX_SECTIONS))
+    scan=_CtxScan(root)
+    version=_xy_inventory_version(scan.read("ProjectSettings/ProjectVersion.txt") or "")
+    scan.walk()
+    if not scan.dir_complete: scan.notes.add("discoveryLimit: asset inventory incomplete")
+    allowed=set(scan.folders); scan.folder_set=allowed
+    configs, modules, candidates={},set(),{}
+    # Deterministic discovery irrespective of Win32 enumeration order.
+    for path in sorted(f for f in scan.files if f.rsplit("/",1)[-1]=="ModuleConfigAsset.asset"):
+        directory=path.rsplit("/",1)[0]
+        modules.add(directory)
+        body=scan.read(path,192*1024)
+        if body is None: scan.unreadable_configs=True
+        fields=_xy_inventory_config(body or "")
+        configs[directory]=(path,fields)
+        if not exact:
+            for k in ("Ident","PoiCode"):
+                for value,n in fields.get(k,[]):
+                    if value==module: candidates.setdefault(directory,[]).append({"kind":k,"path":path,"line":n})
+    modules.update(p for p in allowed if p.startswith("Assets/Modules/") and p.count("/")==2)
+    scan.modules=modules
+    if exact:
+        if module in allowed: candidates[module]=[{"kind":"exactDirectory","path":module}]
+    else:
+        for p in sorted(allowed):
+            if p!="Assets" and p.rsplit("/",1)[-1]==module:
+                candidates.setdefault(p,[]).append({"kind":"directoryName","path":p})
+    res={"ok":True,"projectPath":root,"unityVersion":version,"module":module,"modulePath":None,
+         "readOnly":True,"mode":mode,"sourceKind":"staticProjectFiles","runtimeObserved":False,
+         "candidateCount":len(candidates),"candidates":[{"modulePath":p,"basis":candidates[p][:8]} for p in sorted(candidates)[:50]]}
+    if len(candidates)!=1 or (not exact and (not scan.dir_complete or scan.unreadable_configs)):
+        res["status"]="ambiguous" if len(candidates)>1 else "unknown"
+        res["unknowns"]=sorted(scan.notes)+["No unique module was selected. Supply an exact Assets/... directory."]
+        return res
+    target=next(iter(candidates)); scan.target=target; res.update(status="resolved",modulePath=target)
+    local=[f for f in scan.files if _ctx_under(f,target)]
+    identity=[]
+    config,fields=configs.get(target,(None,{}))
+    for k,rows in fields.items():
+        for value,n in rows:
+            identity.append((k,value))
+            scan.add("config","moduleConfigField",config,n,value,field=k)
+    if not fields: scan.notes.add("optionalAdapter: no ARMaz/Rokid module identity observed; generic evidence only")
+    for path in sorted(p for p in local if p.endswith((".asmdef",".asmref"))):
+        body=scan.read(path)
+        try:
+            asm=json.loads(body or "")
+            for field in ("name","references","reference"):
+                raw=asm.get(field,[])
+                arr=raw if isinstance(raw,list) else [raw]
+                for v in arr:
+                    if not isinstance(v,str): continue
+                    field_pos=body.find(json.dumps(field))
+                    pos=body.find(json.dumps(v,ensure_ascii=False),max(0,field_pos))
+                    n=(body.count("\n",0,pos)+1) if pos>=0 else None
+                    scan.add("config" if field=="name" else "dependencies","assembly"+field.title(),path,n,v)
+        except (ValueError, AttributeError): scan.notes.add("assemblyConfig: invalid or unreadable")
+    _ctx_assets(scan,local,identity,"reverseImpacts" in sections or "crossPointRisks" in sections)
+    scan.notes.update(("runtime: execution, callbacks and activation not observed; use session trace",
+                       "coverage: static lexical C# candidates and serialized Assets GUIDs only; reflection, active compilation branches, packages and dynamic addresses are unknown"))
+    if scan.counts["mounts"]: res["mountPolicy"]="AddComponent is a runtime call site, not a missing serialized component"
+    res["counts"]={s:scan.counts[s] for s in sections}
+    res["evidence"]={}
+    offset=args.get("offset",0) if mode=="expand" else 0
+    limit=args.get("limit",40) if mode=="expand" else 2
+    res["page"]={"offset":offset,"perSection":limit}
+    for s in sections: res["evidence"][s]=scan.evidence[s][offset:offset+limit]
+    res["unknowns"]=sorted(scan.notes)
+    if args.get("prefabSnapshot"): res["editorPrefab"]=_ctx_snapshot(root,target,args["prefabSnapshot"])
+    return res
+
+
+def run_module_context(args):
+    try:
+        return json.dumps(module_context_data(args),ensure_ascii=False)
+    except (KeyError,OSError,ValueError,TypeError) as exc:
+        return json.dumps({"ok":False,"status":"unknown","readOnly":True,"error":str(exc)},ensure_ascii=False)
+
+ALL_TOOLS.append(_CTX_SCHEMA)
 
 # ═══════════════ 工具分组（保留给 stdio 按需裁剪工具列表）═══════════════
+# Single-file MCP worker: uses the project's existing Pipeline request path + locked multi-transport binding.
+_VERIFY_PREFIX = "Framework.XYEditor.Bridge.VerifyTests.XYLifecycleEditTests."
+_VERIFY_ASSEMBLY = "XY.Bridge.Verify.EditMode"
+_VERIFY_CASES = {"NormalEntryExit": "normal", "FastExitBeforeLoad": "fast",
+                 "GuardedDelayedA": "guarded", "StaleWriteNegativeControl": "stale"}
+_VERIFY_TOOL = {
+    "name": "unity_verify",
+    "description": "按固定工程和源文件变更指纹核对编译；isolatedFixture=true 仅在已授权的隔离 Editor 用 Pipeline 测试/等待运行四个受控用例。不是业务场景、DLL、打包、播放或真机验收。",
+    "inputSchema": {"type": "object", "additionalProperties": False, "required": ["projectPath", "changeId", "changes"],
+                    "properties": {"projectPath": {"type": "string"}, "changeId": {"type": "string", "minLength": 1, "maxLength": 128},
+                        "changes": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "object",
+                            "required": ["path", "sha256"], "additionalProperties": False,
+                            "properties": {"path": {"type": "string", "description": "Assets/ 或 Packages/ 内相对文件"},
+                                           "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}}}},
+                        "isolatedFixture": {"type": "boolean", "default": False, "description": "调用者已确认此 Editor 是专用隔离测试实例，且允许执行本工具的四个 EditMode 测试。"}}}
+}
+
+
+def _verify_sources(project, changes):
+    if not isinstance(changes, list) or not 1 <= len(changes) <= 32:
+        raise ValueError("changes requires 1..32 project file fingerprints")
+    seen, manifest, total = set(), [], 0
+    root = os.path.realpath(project)
+    for item in changes:
+        if not isinstance(item, dict) or set(item) != {"path", "sha256"}:
+            raise ValueError("changes item requires only path and sha256")
+        rel, sha = item["path"], item["sha256"]
+        parts = rel.split("/") if isinstance(rel, str) else []
+        if (not isinstance(sha, str) or not re.fullmatch("[0-9a-fA-F]{64}", sha)
+                or len(parts) < 2 or parts[0] not in ("Assets", "Packages")
+                or any(not p or p in (".", "..") or ":" in p or "\\" in p or "\x00" in p for p in parts)):
+            raise ValueError("invalid project-relative change fingerprint")
+        full = os.path.realpath(os.path.join(root, *parts))
+        asset_root = os.path.join(root, parts[0])
+        if os.path.normcase(os.path.commonpath([full, asset_root])) != os.path.normcase(asset_root) or not os.path.isfile(full):
+            raise ValueError("missing or outside-project change: " + rel)
+        if os.path.normcase(full) in seen:
+            raise ValueError("duplicate change: " + rel)
+        seen.add(os.path.normcase(full))
+        remaining = 64 * 1024 * 1024 - total
+        if os.path.getsize(full) > remaining:
+            raise ValueError("change input exceeds 64 MiB manifest limit")
+        digest = hashlib.sha256()
+        with open(full, "rb") as stream:
+            while True:
+                block = stream.read(1024 * 1024)
+                if not block: break
+                total += len(block)
+                if total > 64 * 1024 * 1024: raise ValueError("change input exceeds 64 MiB manifest limit")
+                digest.update(block)
+        if digest.hexdigest() != sha.lower(): raise ValueError("source fingerprint changed: " + rel)
+        manifest.append({"path": rel, "sha256": sha.lower()})
+    manifest.sort(key=lambda x: x["path"])
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, ensure_ascii=False, separators=(",",":")).encode("utf-8")).hexdigest()
+
+
+def _verify_exec(command, parameters=None, seconds=10):
+    return pipeline_request("/api/exec", {"command": command, "parameters": parameters or {}, "timeout": seconds * 1000}, seconds)
+
+
+def _verify_object(command, parameters=None):
+    ok, env = _verify_exec(command, parameters)
+    value = env.get("result")
+    if not ok or env.get("success") is not True or not isinstance(value, dict):
+        raise ValueError("%s: %s" % (command, str(env.get("errorDetails") or env.get("error") or "unexpected reply")[:1024]))
+    return value
+
+
+def _verify_ready(project):
+    editor = _verify_object("editor status")
+    if (not _same_project(editor.get("projectPath"), project) or editor.get("status") != "ready" or
+            editor.get("compiling") is not False or editor.get("domainReloadInProgress") is not False or
+            editor.get("playMode") != "stopped" or type(editor.get("codeLoadCount")) is not int):
+        raise ValueError("Editor not provably idle/stopped in this project; no fixture result can be accepted")
+    return {k:editor.get(k) for k in ("projectPath", "unityVersion", "codeLoadCount", "status", "playMode")}
+
+
+def _verify_evaluate(rows, report):
+    expected = {_VERIFY_PREFIX + k: v for k, v in _VERIFY_CASES.items()}
+    rows = rows if isinstance(rows,list) else []
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict): raise ValueError("invalid test record")
+        name = row.get("fullName")
+        if name not in expected or name in seen: raise ValueError("unexpected or duplicate test result")
+        seen.add(name)
+        msg = row.get("message") or ""
+        case = {"test":name,"testStatus":row.get("status"), "stackTrace":(row.get("stackTrace") or "")[:4096]}
+        report["cases"].append(case)
+        if not isinstance(msg,str) or not msg.startswith("XYVERIFY1:") or len(msg) > 10000:
+            case["diagnostic"] = str(msg)[:1500]
+            raise ValueError("missing or incomplete fixture evidence: " + name)
+        evidence = json.loads(msg[len("XYVERIFY1:"):])
+        case["evidence"] = evidence
+        mode = expected[name]
+        if not isinstance(evidence, dict) or evidence.get("scenario") != mode or not evidence.get("states"):
+            raise ValueError("fixture evidence not attributable: " + name)
+        # Unity JsonUtility serializes a null inline event as an empty object with seq=0.
+        first = evidence.get("firstAnomaly")
+        if isinstance(first, dict) and first.get("seq") == 0 and not first.get("classification"):
+            evidence["firstAnomaly"] = None
+        if row.get("status") != "Passed" or evidence.get("status") != "passed":
+            report["firstAnomaly"] = evidence.get("firstAnomaly") or {"reason":evidence.get("problem"),"case":mode}
+            raise ValueError("fixture assertion failed: " + name)
+        if (not evidence.get("module","").startswith("xy.verify/") or not evidence.get("epoch") or
+                not evidence.get("around") or evidence.get("lateReturns") != (0 if mode=="normal" else 1) or
+                evidence.get("staleWrites") != (2 if mode=="stale" else 0) or
+                evidence.get("expectedNegativeControl") is not (mode=="stale")):
+            raise ValueError("fixture coverage incomplete: " + name)
+        first = evidence.get("firstAnomaly")
+        if mode=="stale":
+            if not isinstance(first,dict) or first.get("classification")!="stale_write" or not first.get("source") or not first.get("line"):
+                raise ValueError("negative control missing attributed post-write")
+            report["negativeControlObservation"] = first
+    if seen != set(expected): raise ValueError("incomplete fixture result set")
+
+
+def run_verify(args):
+    report = {"ok":False, "stage":"input", "cases":[], "firstAnomaly":None, "testSubmitted":False,
+              "evidenceScope":{"editor":"not_observed","fixture":"not_run","loadedDllMatchesSources":"unverified",
+                               "package":"unverified","videoOrPlayback":"unverified","uninstrumentedSubscriptions":"unverified",
+                               "realModuleOrDevice":"unverified","screenshot":"not_captured"}}
+    try:
+        if not isinstance(args,dict) or set(args)-{"projectPath","changeId","changes","isolatedFixture"}:
+            raise ValueError("unsupported verify arguments")
+        project, change = args.get("projectPath"), args.get("changeId")
+        execute = args.get("isolatedFixture",False)
+        if (not isinstance(change,str) or not change.strip() or len(change)>128 or not isinstance(project,str)
+                or not os.path.isabs(project) or type(execute) is not bool):
+            raise ValueError("explicit absolute projectPath/changeId and boolean isolatedFixture required")
+        # Snapshot requires a TCP identity and a Pipeline session. No alternate editor discovery or retry on mismatch.
+        snapshot = binding_snapshot(require_tcp=True)
+        if not _same_project(project,snapshot.get("projectPath")) or not snapshot.get("editorSessionId") or snapshot.get("pipelineSession") is None:
+            raise ValueError("requested project/editor or Pipeline not bound")
+        report.update(binding=snapshot,changeId=change,projectPath=project)
+        with binding_scope(snapshot):
+            changes = args.get("changes")
+            report["stage"]="source_before"
+            report["sourceManifestSha256"] = _verify_sources(project,changes)
+            report["changes"] = changes
+            report["stage"]="compile"
+            editor = _verify_ready(project)
+            report["editor"] = editor
+            compiler = _verify_object("script recompile_status")
+            report["compiler"] = {k:compiler.get(k) for k in ("status","failed","compilationFailed","errors")}
+            if (compiler.get("failed") is not False or compiler.get("compilationFailed") is not False or compiler.get("errors") not in (None,[])
+                    or compiler.get("status") not in ("completed","up_to_date","idle")):
+                raise ValueError("compiler not clean/ready; no test dispatched")
+            gate = _verify_object("job wait",{"condition":{"member":"UnityEditor.EditorUtility.scriptCompilationFailed","op":"equals","value":False},"timeout":2})
+            if gate.get("state")!="met" or gate.get("met") is not True or gate.get("value") is not False:
+                raise ValueError("live compile-failure flag not observed false; no test dispatched")
+            report["evidenceScope"]["editor"]="read_only_compiler_check; not a forced compile of these sources"
+            if execute:
+                report["stage"]="test_discovery"
+                ok, listing = _verify_exec("test list",{"mode":"editor"},30)
+                items=listing.get("result")
+                if not ok or listing.get("success") is not True or not isinstance(items,list):
+                    raise ValueError("controlled fixture not discoverable")
+                # The Pipeline's name filter is a partial match: enumerate *all* selected tests before issuing it.
+                matches=[]
+                for item in items:
+                    if not isinstance(item,dict): raise ValueError("invalid test listing")
+                    name = item.get("fullName",item.get("FullName"))
+                    if not isinstance(name,str): raise ValueError("test list has no reliable names")
+                    if _VERIFY_PREFIX.lower() not in name.lower(): continue
+                    if (item.get("assembly",item.get("Assembly"))!=_VERIFY_ASSEMBLY or
+                            item.get("explicit",item.get("Explicit")) is not False or
+                            item.get("mode",item.get("Mode"))!="EditMode"): raise ValueError("unsafe fixture discovery")
+                    matches.append(name)
+                if sorted(matches)!=sorted(_VERIFY_PREFIX + k for k in _VERIFY_CASES):
+                    raise ValueError("fixture unavailable or partial name filter collides")
+                # Never start over an existing run. A previous legitimately failed run may report HTTP 400 + result.
+                statusOk, statusEnvelope = _verify_exec("test status",{"detail":"summary"})
+                status = statusEnvelope.get("result")
+                if (not isinstance(status,dict) or status.get("status") not in ("completed","no_tests","cancelled","error")
+                        or (not statusOk and statusEnvelope.get("httpStatus") != 400)):
+                    raise ValueError("test runner busy/unavailable; not replaced")
+                if _verify_ready(project) != editor: raise ValueError("Editor changed before fixture")
+                _verify_sources(project,changes)
+                report["stage"]="scene_preflight"
+                scene = json.loads(_unity_call("verify_scene_ready", "", timeout_s=5).get("message", ""))
+                if not isinstance(scene, dict) or scene.get("ok") is not True or scene.get("ready") is not True:
+                    raise ValueError(scene.get("error") if isinstance(scene, dict) and scene.get("error") else "Editor scene readiness unverified")
+                report["stage"]="test_run"; report["testSubmitted"]=True
+                ok, env = _verify_exec("test run",{"mode":"editor","filter":_VERIFY_PREFIX,"filter-type":"TestName","async-tests":False},60)
+                if env.get("outcomeUnknown") or env.get("errorCode") == "TIMEOUT" or env.get("httpStatus")==504:
+                    report["outcomeUnknown"]=True
+                    raise ValueError("test result unknown; never replayed")
+                # Accept only this synchronous request's own records. Global status can belong to another caller.
+                if not ok or env.get("success") is not True:
+                    report["pipelineError"] = str(env.get("errorDetails") or env.get("error") or "failed")[:1500]
+                _verify_evaluate(env.get("result"),report)
+                if not ok or env.get("success") is not True: raise ValueError("Pipeline reported failure")
+                report["evidenceScope"]["fixture"] = "four_controlled_EditMode_test_records"
+            report["stage"]="source_after"
+            if _verify_ready(project)!=editor or binding_snapshot(require_tcp=True)!=snapshot or _verify_sources(project,changes)!=report["sourceManifestSha256"]:
+                raise ValueError("source/project/domain changed during verification")
+            report.update(ok=True,stage="done",verdict="controlled_fixture_passed" if execute else "compiler_check_only")
+    except Exception as exc:
+        report["error"] = str(exc)
+        if report["firstAnomaly"] is None: report["firstAnomaly"]={"stage":report["stage"],"reason":str(exc)}
+        if report["testSubmitted"] and report["stage"]=="source_after": report["evidenceScope"]["fixture"]="invalidated"
+    return PipelineToolResult(json.dumps(report,ensure_ascii=False),not report["ok"])
+
+
+
+ALL_TOOLS.append(_VERIFY_TOOL)
+
 TOOL_GROUPS = {
     "core": [  # 基础通讯 & 多工程
         "unity_ping",
@@ -1714,8 +3070,10 @@ TOOL_GROUPS = {
         "unity_get_prefab_structure",
     ],
     "scene": [  # 场景 & 运行时，以及批量编辑验证
+        "unity_verify",
         "unity_batch",
         "unity_audit_module",
+        "unity_module_context",
         "unity_execute_code",
         "unity_get_selection",
         "unity_get_scene_graph",
@@ -1728,6 +3086,7 @@ TOOL_GROUPS = {
     "shader": ["unity_shadergraph"],
     "inspect": ["unity_physics", "unity_profiler", "unity_asset_preview", "unity_frame_debugger"],
     "events": [  # 事件订阅 & 截屏 — 5 tools
+        "unity_trace",
         "unity_subscribe",
         "unity_subscribe_status",
         "unity_poll_events",
@@ -1738,6 +3097,37 @@ TOOL_GROUPS = {
 
 # 默认：全部工具（兼容旧配置）
 TOOLS = ALL_TOOLS
+
+MAX_RESPONSE_LINE_BYTES = 64 * 1024 * 1024
+
+# 工具索引缓存：TOOLS 在启动时可能按分组重建，用对象身份判断是否需要重建
+_TOOL_INDEX_CACHE = (None, None, None)
+
+
+def _get_tool_index():
+    global _TOOL_INDEX_CACHE
+    cached_tools, names, by_name = _TOOL_INDEX_CACHE
+    if cached_tools is TOOLS:
+        return names, by_name
+    names = frozenset(t["name"] for t in TOOLS)
+    by_name = {t["name"]: t for t in TOOLS}
+    _TOOL_INDEX_CACHE = (TOOLS, names, by_name)
+    return names, by_name
+
+
+# tools/list 响应缓存：TOOLS 很大，每次请求重新序列化会重复消耗时间
+_TOOLS_LIST_CACHE = (None, None)
+
+
+def _get_tools_list_json():
+    global _TOOLS_LIST_CACHE
+    cached_tools, payload = _TOOLS_LIST_CACHE
+    if cached_tools is TOOLS and payload is not None:
+        return payload
+    payload = json.dumps({"tools": TOOLS})
+    _TOOLS_LIST_CACHE = (TOOLS, payload)
+    return payload
+
 
 def validate_registry():
     names = [tool["name"] for tool in ALL_TOOLS]
@@ -1753,12 +3143,13 @@ validate_registry()
 
 
 def handle(name: str, args: dict, close_after: bool = False) -> str:
-    if name not in {t["name"] for t in TOOLS}:
+    tool_names, tool_by_name = _get_tool_index()
+    if name not in tool_names:
         return PipelineToolResult(json.dumps({"ok": False, "error": "工具未注册或未在当前分组启用: " + str(name)}, ensure_ascii=False), True)
     if not isinstance(args, dict):
         return PipelineToolResult('{"ok":false,"error":"arguments must be an object"}', True)
     try:
-        definition = next(t for t in TOOLS if t["name"] == name)
+        definition = tool_by_name[name]
         validate_arguments(args, definition["inputSchema"])
     except (ValueError, TypeError) as e:
         return PipelineToolResult(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False), True)
@@ -1777,8 +3168,12 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
     # 避免每次工具调用都断开重连（重连要扫实例目录 + 暖场 ping，最多 5s）。
     # 需要强制本次调用后关闭连接时显式传 True。
     try:
+        if name == "unity_verify":
+            return run_verify(args)
         if name == "unity_batch":
             return run_batch(args)
+        if name == "unity_module_context":
+            return run_module_context(args)
         if name == "unity_audit_module":
             return run_audit(args)
         if name == "unity_list_projects":
@@ -1795,7 +3190,7 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
         elif name == "unity_status":
             r = UP.call("status")
             return json.dumps({"ok": bool(r.get("ok")), "state": r.get("message"), "error": r.get("error"),
-                               "projectPath": r.get("projectPath"), "bridge": bridge_health(r.get("projectPath"))}, ensure_ascii=False)
+                               "projectPath": r.get("projectPath") or UP.project_path, "bridge": bridge_health(r.get("projectPath") or UP.project_path)}, ensure_ascii=False)
         elif name == "unity_execute_code":
             # 首次调用要冷启动 Roslyn（245 个引用），实测可能远超 30s；
             # 超时会被报成「结果未知」，所以这里单独放宽到 120s
@@ -1999,11 +3394,10 @@ def main(server_name: str = "yzjbridge"):
                     file=sys.stderr,
                 )
             elif m == "tools/list":
-                resp = json.dumps(
-                    {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
-                )
+                payload = _get_tools_list_json()
+                resp = '{"jsonrpc": "2.0", "id": ' + json.dumps(mid) + ', "result": ' + payload + "}"
                 print(
-                    f"[YZJ-MCP:{server_name}] >>> tools/list -> {len(TOOLS)} tools, {len(resp)} bytes",
+                    f"[YZJ-MCP:{server_name}] >>> tools/list -> {len(TOOLS)} tools, {len(payload)} bytes",
                     file=sys.stderr,
                 )
                 sys.stdout.write(resp + "\n")

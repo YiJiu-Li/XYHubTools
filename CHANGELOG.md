@@ -5,6 +5,19 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.10.0] - 2026-12-21
+
+### 新增
+- 点位上下文提供 `asyncRisks`，提示等待后的全局资源赋值、组件访问、挂载和退出清理。Agent 增加共享资源会话模板和受控重入回归。
+- 大型 Prefab 支持分页、子树、组件筛选和结构差异。同名节点返回可选的 `indexPath`，`prefabOnly` 可跳过静态工程扫描。
+- 支持编号后缀候选、C# 字符串常量和自定义 Loader 参数位置。`LoadVideo` 默认检查第三个参数。
+- Play Mode 可选观察 PoiMgr、Unity 音视频和 AVPro 事件。业务异步请求和实际写入仍需显式接入。包内提供三组可独立运行的 C# 回归入口。
+
+### 变更
+- 工程体检按变更复用索引，可选跨进程持久化。默认仅使用内存，显式传 `indexPersistence=readWrite` 才会更新工程 Library 下的索引。
+- `reviewReferences=true` 可逐页复核未解析位置，按 GUID 去重、按来源分组，区分当前绑定、疑似残留、可选依赖及未确认风险。
+- 安装状态区分工程脚本、共享安装和运行进程。正确匹配的工程独立模式将共享副本差异降为信息提示。请配套使用 Python MCP 2.4.0、Editor Bridge 2.2.0 和 XY Unity Agent 1.6.0。
+
 ## [2.9.0] - 2026-12-21
 
 ### 新增

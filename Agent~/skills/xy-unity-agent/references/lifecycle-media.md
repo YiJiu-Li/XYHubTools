@@ -1,5 +1,24 @@
 # 生命周期、异步和媒体流程
 
+## 写代码前后都检查
+
+1. 进入时创建独立的会话对象，沿原始调用链传递。退出先令会话失效，再取消请求、解绑、清理。重新进入不能把旧闭包中的令牌重新置为有效。不要在旧回调临时读取“当前会话”来替代原对象。
+2. 对照 `asyncRisks` 的 `awaitLine` 和 `line`。在每个等待点之后重新校验，尤其是调用另一方法再执行 `gameObject.AddComponent` 的场景。先检查调用方是否仍存活，再访问其 gameObject、transform 或其他组件。空的加载结果保留当前值。只在等待之前判断一次，或只取消可取消任务，都不足以保护写入。
+3. 检查退出时的全局资源所有权。多个点位共享天空盒时，在共同宿主集中管理写入，使用会话身份和实际读回共同判断。两个会话可能拿到同一个材质，单靠材质相等不足以判归属。不要在每个 PoiMgr 各建一份互不知情的“全局”状态。
+4. `guardHints` 只表示附近有类似检查的文字。检查所在分支、令牌来源和最后一次 await 是否早于检查。静态扫描无法完整还原跨文件调用、回调、条件编译、异步表达式体和所有控制流。空的 `review` 不表示安全。
+
+可选[共享资源会话模板](lifecycle/PointSessionSlot.cs)适用于主线程独占、读写同步且无重入的单个资源槽。已有公共生命周期时优先复用。由共同宿主保存一份 `PointSessionSlot<Material>`，传入读写 RenderSettings.skybox 的委托及 `x => x != null`。在新点位占用时 `Enter()` 会撤销旧会话并在仍持有资源时恢复旧基线。将 ticket 保存在本次入口上下文中，传给加载器，退出按原 ticket 调用 `Exit(ticket)`。外部写入者、重叠资源栈、场景切换或资源释放策略须由公共宿主协调。
+
+```csharp
+// ticket 由本次入口捕获，slot 由共享宿主持有。示例放在 MonoBehaviour 的异步方法内。
+var material = await LoadMaterialAsync(key, ticket.Token);
+if (!slot.TryAssign(ticket, material, this != null)) return;
+if (!slot.CanContinue(ticket, this != null)) return;
+InitModelMgr();
+```
+
+回归时控制 A 的请求延迟到 B 已写入独立标记之后。先在隔离副本核对负对照，再验证开启保护后的 B 标记保持、无旧组件访问、无异常、无 stale_write，允许 late_return。另测空返回、退出两次、旧清理延后、B 使用相同材质、其他写入者接管。正常快速重入未复现时，确认是否真正覆盖了 A 在 B 之后返回的时序。
+
 ## 定位“第一次正常，第二次异常”
 
 把一次进入视为一个会话，明确初始化、进入、播放、交互、完成、退出、再次进入的状态与异步所有权。检查：

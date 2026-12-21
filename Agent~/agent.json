@@ -1,7 +1,7 @@
 {
   "id": "xy-unity-agent",
   "name": "XY Unity 智能体",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "additionalSkills": ["xy-unity-shader"],
   "description": "通过 Codex 与 XY MCP 完成 Unity 点位开发、诊断和验证。",
   "files": [
@@ -9,6 +9,7 @@
     "agents/openai.yaml",
     "references/modules.md",
     "references/lifecycle-media.md",
+    "references/lifecycle/PointSessionSlot.cs",
     "references/interaction.md",
     "references/uxr-gestures.md",
     "references/diagnostics-assets.md",
@@ -47,7 +48,7 @@
   ],
   "workflows": [
     {"id": "diagnose", "title": "问题诊断", "guidance": "根据复现步骤定位最早失败环节，检查实际源码、对象状态和日志，区分已证实原因与假设。", "example": "检查某点位第二次进入后按钮不响应的原因。"},
-    {"id": "module", "title": "点位开发", "guidance": "核对入口、PoiMgr、本地模板和模块注册，按当前工程约定设计或实现，并检查模块标识与序列化引用。", "example": "参考现有相似模块，实现指定点位的新交互。"},
+    {"id": "module", "title": "点位开发", "guidance": "核对入口、PoiMgr、模板、模块注册和引用。开发前后检查 asyncRisks，逐个确认 await 后的会话、组件存活、空值与退出时的全局资源所有权。", "example": "参考现有相似模块，实现指定点位的新交互。"},
     {"id": "media", "title": "音视频流程", "guidance": "梳理资源准备、播放、UI、交互与结束依赖，检查取消、重复进入和失败路径。", "example": "让语音结束后开放注视，结束 UI 展示完再关闭点位。"},
     {"id": "interaction", "title": "手势交互", "guidance": "沿 SDK、追踪、手数据、代理、碰撞或 UI 到业务回调检查，核对左右手和追踪恢复。", "example": "排查右手可触发、左手无法触发的问题。"},
     {"id": "assets", "title": "资源与加载检查", "guidance": "检查 Prefab 引用、模块资源标识、DLL 或资源包版本以及实际加载配置，避免只验证本地文件。", "example": "检查点位资源引用和设备实际加载版本是否一致。"},

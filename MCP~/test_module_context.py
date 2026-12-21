@@ -161,6 +161,114 @@ MonoBehaviour:
             self.assertEqual("EditorPrefabAsset",s["editorPrefab"]["kind"])
             self.assertFalse(s["runtimeObserved"])
             request=json.loads(call.call_args[0][1]); self.assertEqual({"assetPath":rel,"projectPath":str(self.p)},request)
+    def test_editor_large_prefab_auto_pages_and_continues(self):
+        rel=self.a+"/point.prefab"
+        def page(offset,size):
+            end=min(544,offset+size)
+            return {"message":json.dumps(dict(projectPath=str(self.p),assetPath=rel,snapshotId="example",
+                nodes=[dict(indexPath="@0/"+str(i)) for i in range(offset,end)],
+                offset=offset,total=544,returned=end-offset,truncated=end<544,
+                nextCursor="example:"+str(end) if end<544 else "",since=""))}
+        with mock.patch.object(m.UP,"project_path",str(self.p)),mock.patch.object(m,"_unity_call",
+                side_effect=[page(0,128),page(128,256),page(384,256)]) as call:
+            rows=[]
+            args=dict(prefabSnapshot=rel)
+            for expected in (128,256,160):
+                response=self.find(**args)["editorPrefab"]
+                self.assertEqual("observed",response["status"])
+                self.assertEqual(expected,response["returned"])
+                self.assertEqual("module_context_prefab",call.call_args[0][0])
+                sent=json.loads(call.call_args[0][1])
+                self.assertEqual(args.get("prefabCursor"),sent.get("prefabCursor"))
+                rows.extend(row["indexPath"] for row in response["nodes"])
+                args.update(prefabCursor=response["nextCursor"],prefabPageSize=256)
+            self.assertFalse(response["truncated"])
+            self.assertEqual(["@0/"+str(i) for i in range(544)],rows)
+    def test_prefab_subtree_filter_and_delta(self):
+        rel=self.a+"/point.prefab"
+        opts=dict(prefabRoot="@0/2",prefabComponent="UnityEngine.Light",prefabIncludeInactive=False,
+                  prefabSince="previous")
+        result=dict(projectPath=str(self.p),assetPath=rel,snapshotId="next",since="previous",
+                    returned=1,total=1,offset=0,nextCursor="",truncated=False,
+                    nodes=[dict(nodePath="Root/Poi",indexPath="@0/2",change="removed")])
+        with mock.patch.object(m.UP,"project_path",str(self.p)),mock.patch.object(m,"_unity_call",
+                return_value={"message":json.dumps(result)}) as call:
+            response=self.find(prefabSnapshot=rel,**opts)["editorPrefab"]
+            self.assertEqual("removed",response["nodes"][0]["change"])
+            self.assertEqual(dict(projectPath=str(self.p),assetPath=rel,prefabPageSize=128,**opts),
+                             json.loads(call.call_args[0][1]))
+            result.update(nodes=[],total=0,returned=0)
+            call.return_value={"message":json.dumps(result)}
+            self.assertEqual([],self.find(prefabSnapshot=rel,**opts)["editorPrefab"]["nodes"])
+    def test_prefab_unsupported_or_stale_pages_do_not_claim_success(self):
+        rel=self.a+"/point.prefab"
+        identity=dict(projectPath=str(self.p),assetPath=rel)
+        legacy=dict(**identity,structureJson='{"children":[]}',poiContext="legacy")
+        partial=dict(**identity,snapshotId="wrong",returned=1,total=2,offset=1,
+                     nodes=[{}],nextCursor="",truncated=False)
+        with mock.patch.object(m.UP,"project_path",str(self.p)),mock.patch.object(m,"_unity_call",
+                side_effect=[{"message":json.dumps(legacy)},{"message":json.dumps(partial)},
+                             RuntimeError("Stale Prefab cursor\n  at Editor.Service.Read(C:/work/file.cs:20)"),
+                             RuntimeError("Ambiguous Prefab path\n  at Editor.Service.Read(C:/work/file.cs:20)")]):
+            for args,reason in ((dict(prefabRoot="Root/Poi"),"Upgrade"),
+                                (dict(prefabCursor="previous:1"),"mismatched"),
+                                (dict(prefabCursor="previous:1"),"Stale"),
+                                (dict(prefabRoot="Root/Poi"),"Ambiguous")):
+                result=self.find(prefabSnapshot=rel,**args)
+                self.assertFalse(result["ok"])
+                self.assertEqual("unknown",result["status"])
+                self.assertEqual("resolved",result["moduleStatus"])
+                self.assertTrue(result["evidence"]["entry"])
+                self.assertNotIn("file.cs",json.dumps(result))
+                self.assertEqual("unknown",result["editorPrefab"]["status"])
+                self.assertIn(reason,result["editorPrefab"]["reason"])
+    def test_ambiguous_subtree_reports_actionable_candidates_and_mcp_failure(self):
+        rel = self.a+"/point.prefab"
+        candidates = [dict(nodePath="Root/Same",indexPath="@0/"+str(i),childCount=i,activeSelf=i==0)
+                      for i in range(2)]
+        page = dict(projectPath=str(self.p),assetPath=rel,ok=False,status="unknown",
+                    errorCode="ambiguousPrefabPath",candidateCount=2,candidates=candidates,
+                    reason="Ambiguous Prefab path\n  at Editor.Service.Read(C:/work/file.cs:20)")
+        with mock.patch.object(m.UP,"project_path",str(self.p)),mock.patch.object(m,"_unity_call",
+                return_value={"message":json.dumps(page)}):
+            for only in (True,False):
+                raw=m.handle("unity_module_context",dict(projectPath=str(self.p),module=self.a,
+                    prefabOnly=only,prefabSnapshot=rel,prefabRoot="Root/Same/Leaf"))
+                self.assertTrue(raw.is_error)
+                result=json.loads(raw)
+                self.assertFalse(result["ok"])
+                self.assertEqual("unknown",result["status"])
+                self.assertEqual("resolved",result["moduleStatus"])
+                self.assertEqual("ambiguousPrefabPath",result["errorCode"])
+                self.assertEqual(candidates,result["editorPrefab"]["candidates"])
+                self.assertIn("prefabRoot",result["editorPrefab"]["nextAction"])
+                self.assertIn("indexPath",result["nextAction"])
+                self.assertNotIn("file.cs",raw)
+                if not only: self.assertTrue(result["evidence"]["entry"])
+    def test_prefab_only_requires_exact_target_and_skips_project_walk(self):
+        rel = self.a+"/point.prefab"
+        with mock.patch.object(m._CtxScan, "walk", side_effect=AssertionError), \
+             mock.patch.object(m.UP, "project_path", str(self.p)), \
+             mock.patch.object(m, "_unity_call", return_value={"ok":True, "message":json.dumps({
+                 "assetPath":rel, "projectPath":str(self.p), "nodes":[], "offset":0,
+                 "total":0, "returned":0, "snapshotId":"abcd", "truncated":False, "nextCursor":""
+             })}) as call:
+            self.assertFalse(self.find(prefabOnly=True, prefabSnapshot=rel)["ok"])
+            self.assertFalse(self.find(self.a, prefabOnly=True)["ok"])
+            self.assertFalse(self.find(self.b, prefabOnly=True, prefabSnapshot=rel)["ok"])
+            call.assert_not_called()
+            result = self.find(self.a, prefabOnly=True, prefabSnapshot=rel, prefabPageSize=128)
+            self.assertEqual(result["editorPrefab"]["status"], "observed")
+            self.assertEqual(result["sourceKind"], "prefabOnly")
+            self.assertNotIn("prefabOnly", json.loads(call.call_args[0][1]))
+
+    def test_invalid_prefab_options_do_not_contact_editor(self):
+        with mock.patch.object(m.UP,"project_path",str(self.p)),mock.patch.object(m,"_unity_call",side_effect=AssertionError):
+            self.assertFalse(self.find(prefabCursor="missing:1")["ok"])
+            for opts in (dict(prefabPageSize=0),dict(prefabPageSize=257),dict(prefabPageSize=True),
+                         dict(prefabRoot=" "),dict(prefabComponent="a"*513),dict(prefabIncludeInactive="false"),
+                         dict(prefabCursor=""),dict(prefabSince="previous\x00")):
+                self.assertFalse(self.find(prefabSnapshot=self.a+"/point.prefab",**opts)["ok"])
     def test_no_false_resolved_orphan_meta(self):
         self.w(self.b+"/orphan.mat.meta","guid: "+gu)
         self.w(self.a+"/ref.asset","guid: "+gu)

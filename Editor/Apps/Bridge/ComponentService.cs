@@ -279,6 +279,9 @@ namespace Framework.XYEditor.Bridge
         {
             public string projectPath;
             public string assetPath;
+            public string prefabRoot, prefabComponent, prefabCursor, prefabSince;
+            public int prefabPageSize = -1;
+            public bool prefabIncludeInactive = true;
         }
 
         [Serializable]
@@ -292,9 +295,10 @@ namespace Framework.XYEditor.Bridge
 
         internal static string ModuleContextPrefab(string spec)
         {
-            var request = JsonUtility.FromJson<ContextPrefabRequest>(spec ?? "");
+            var request = new ContextPrefabRequest();
+            JsonUtility.FromJsonOverwrite(spec ?? "", request);
             string current = System.IO.Path.GetFullPath(BridgeServer.ProjectRoot).TrimEnd('/', '\\');
-            if (request == null || string.IsNullOrEmpty(request.projectPath) ||
+            if (string.IsNullOrEmpty(request.projectPath) ||
                 !string.Equals(current, System.IO.Path.GetFullPath(request.projectPath).TrimEnd('/', '\\'),
                     Application.platform == RuntimePlatform.WindowsEditor
                         ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
@@ -310,26 +314,306 @@ namespace Framework.XYEditor.Bridge
             var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(path);
             if (!prefab || !string.Equals(AssetDatabase.GetAssetPath(prefab), path, StringComparison.Ordinal))
                 throw new ArgumentException("Exact prefab not found");
-            // The existing two readers recursively traverse the hierarchy. Bound their input.
-            var todo = new System.Collections.Generic.Stack<System.Collections.Generic.KeyValuePair<Transform,int>>();
-            todo.Push(new System.Collections.Generic.KeyValuePair<Transform,int>(prefab.transform, 0));
+            // Keep the original recursive readers only for small unfiltered requests.
+            if (request.prefabPageSize == -1 && request.prefabIncludeInactive &&
+                string.IsNullOrEmpty(request.prefabRoot) && string.IsNullOrEmpty(request.prefabComponent) &&
+                string.IsNullOrEmpty(request.prefabCursor) && string.IsNullOrEmpty(request.prefabSince) &&
+                FitsLegacySnapshot(prefab.transform))
+            {
+                string snapshot = YZJ.PoiContext.BuildContext(new[] { prefab });
+                string structure = GetPrefabStructure(path);
+                if (snapshot.Length + structure.Length <= MaxPrefabPageChars)
+                    return JsonUtility.ToJson(new ContextPrefabSnapshot
+                    {
+                        projectPath = current, assetPath = path, structureJson = structure, poiContext = snapshot
+                    });
+            }
+            return PrefabPage(request, current, prefab.transform);
+        }
+
+        private static bool FitsLegacySnapshot(Transform root)
+        {
+            var todo = new Stack<(Transform node, int depth)>();
+            todo.Push((root, 0));
             int count = 0;
             while (todo.Count > 0)
             {
                 var item = todo.Pop();
-                if (++count > 512 || item.Value > 48 || count + todo.Count + item.Key.childCount > 512)
-                    throw new ArgumentException("Prefab snapshot exceeds node/depth limit");
-                for (int i = 0; i < item.Key.childCount; ++i)
-                    todo.Push(new System.Collections.Generic.KeyValuePair<Transform,int>(item.Key.GetChild(i), item.Value + 1));
+                if (++count > 512 || item.depth > 48 || count + todo.Count + item.node.childCount > 512)
+                    return false;
+                for (int i = 0; i < item.node.childCount; ++i)
+                    todo.Push((item.node.GetChild(i), item.depth + 1));
             }
-            string snapshot = YZJ.PoiContext.BuildContext(new[] { prefab });
-            string structure = GetPrefabStructure(path);
-            if (snapshot.Length + structure.Length > 262144)
-                throw new ArgumentException("Prefab snapshot exceeds evidence limit");
-            return JsonUtility.ToJson(new ContextPrefabSnapshot
+            return true;
+        }
+
+        private const int MaxPrefabPageChars = 262144;
+        private const int MaxPrefabNodes = 32768;
+
+        [Serializable]
+        private struct PrefabNode
+        {
+            public string nodePath, indexPath, change;
+            public bool activeSelf, activeInPrefab;
+            public int childCount, missingScripts;
+            public string[] components;
+
+            public bool SameStructure(PrefabNode other)
             {
-                projectPath = current, assetPath = path, structureJson = structure, poiContext = snapshot
-            });
+                if (nodePath != other.nodePath || activeSelf != other.activeSelf ||
+                    activeInPrefab != other.activeInPrefab || childCount != other.childCount ||
+                    missingScripts != other.missingScripts || components.Length != other.components.Length)
+                    return false;
+                for (int i = 0; i < components.Length; ++i)
+                    if (components[i] != other.components[i]) return false;
+                return true;
+            }
+        }
+
+        [Serializable]
+        private sealed class PrefabPageResult
+        {
+            public string projectPath, assetPath, snapshotId, nextCursor, since;
+            public int total, offset, returned;
+            public bool truncated;
+            public List<PrefabNode> nodes;
+            public string coverage = "Imported Prefab hierarchy by sibling index, activation and component types. " +
+                                     "Excludes property values, scene overrides and runtime state.";
+        }
+
+        [Serializable]
+        private struct PrefabPathCandidate
+        {
+            public string nodePath, indexPath;
+            public bool activeSelf;
+            public int childCount;
+        }
+
+        [Serializable]
+        private sealed class PrefabPathError
+        {
+            public string projectPath, assetPath;
+            public bool ok = false, truncated;
+            public string status = "unknown", errorCode = "ambiguousPrefabPath";
+            public string reason = "Ambiguous Prefab path. Multiple siblings have the same name.";
+            public string nextAction = "Choose a candidate indexPath as prefabRoot and query that branch again.";
+            public int candidateCount;
+            public List<PrefabPathCandidate> candidates = new List<PrefabPathCandidate>();
+        }
+
+        // Editor main thread only. Cache plain evidence, never Unity objects. Each snapshot
+        // retains its full filtered rows so a delta can also serve as the next baseline.
+        private sealed class PrefabBaseline
+        {
+            public readonly string Id = Guid.NewGuid().ToString("N");
+            public readonly List<PrefabNode> Rows = new List<PrefabNode>();
+            public readonly HashSet<int> IssuedOffsets = new HashSet<int>();
+            public List<PrefabNode> Result;
+            public ContextPrefabRequest Query;
+            public Hash128 Revision;
+            public double Access;
+
+            public bool Matches(ContextPrefabRequest q) =>
+                Query.assetPath == q.assetPath && Query.prefabRoot == q.prefabRoot &&
+                Query.prefabComponent == q.prefabComponent && Query.prefabIncludeInactive == q.prefabIncludeInactive;
+        }
+
+        private static readonly List<PrefabBaseline> PrefabHistory = new List<PrefabBaseline>();
+
+        private static PrefabBaseline GetBaseline(string id, ContextPrefabRequest request)
+        {
+            var baseline = PrefabHistory.Find(x => x.Id == id);
+            if (baseline == null || !baseline.Matches(request))
+                throw new ArgumentException("Expired or mismatched Prefab snapshot. Restart with the same asset and filters.");
+            baseline.Access = EditorApplication.timeSinceStartup;
+            return baseline;
+        }
+
+        private static string PrefabPage(ContextPrefabRequest q, string project, Transform root)
+        {
+            int size = q.prefabPageSize == -1 ? 128 : q.prefabPageSize;
+            if (size < 1 || size > 256)
+                throw new ArgumentException("prefabPageSize must be 1..256");
+            if (q.prefabRoot?.Length > 4096 || q.prefabComponent?.Length > 512 ||
+                q.prefabCursor?.Length > 64 || q.prefabSince?.Length > 64)
+                throw new ArgumentException("Invalid Prefab query length");
+            double now = EditorApplication.timeSinceStartup;
+            PrefabHistory.RemoveAll(x => now - x.Access > 600);
+            var revision = AssetDatabase.GetAssetDependencyHash(q.assetPath);
+            int offset = 0;
+            PrefabBaseline current;
+            if (!string.IsNullOrEmpty(q.prefabCursor))
+            {
+                var parts = q.prefabCursor.Split(':');
+                if (parts.Length != 2 || !int.TryParse(parts[1], out offset) || offset <= 0)
+                    throw new ArgumentException("Invalid Prefab cursor");
+                current = GetBaseline(parts[0], q);
+                if (current.Revision != revision || current.Query.prefabSince != q.prefabSince ||
+                    !current.IssuedOffsets.Contains(offset) || q.prefabCursor != current.Id + ":" + offset)
+                    throw new ArgumentException("Stale or mismatched Prefab cursor. Restart from the first page.");
+            }
+            else
+            {
+                var prior = string.IsNullOrEmpty(q.prefabSince) ? null : GetBaseline(q.prefabSince, q);
+                current = new PrefabBaseline { Query = q, Access = now, Revision = revision };
+                PrefabPathError error = ReadPrefabRows(root, q, current.Rows);
+                if (error != null)
+                {
+                    error.projectPath = project;
+                    error.assetPath = q.assetPath;
+                    return JsonUtility.ToJson(error);
+                }
+                current.Result = prior == null ? current.Rows : DiffPrefabRows(prior.Rows, current.Rows);
+                PrefabHistory.Sort((a, b) => a.Access.CompareTo(b.Access));
+                if (PrefabHistory.Count == 4) PrefabHistory.RemoveAt(0);
+                PrefabHistory.Add(current);
+            }
+            var rows = current.Result;
+            var page = new PrefabPageResult
+            {
+                projectPath = project, assetPath = q.assetPath, snapshotId = current.Id, since = q.prefabSince ?? "",
+                offset = offset, total = rows.Count, returned = Math.Min(size, rows.Count - offset)
+            };
+            while (true)
+            {
+                page.nodes = rows.GetRange(offset, page.returned);
+                int end = offset + page.returned;
+                page.truncated = end < rows.Count;
+                page.nextCursor = page.truncated ? current.Id + ":" + end : "";
+                string json = JsonUtility.ToJson(page);
+                if (json.Length <= MaxPrefabPageChars)
+                {
+                    if (page.truncated) current.IssuedOffsets.Add(end);
+                    return json;
+                }
+                if (page.returned <= 1) throw new ArgumentException("Single Prefab row exceeds evidence limit");
+                page.returned /= 2;
+            }
+        }
+
+        private static List<PrefabNode> DiffPrefabRows(List<PrefabNode> prior, List<PrefabNode> rows)
+        {
+            var old = new Dictionary<string, PrefabNode>();
+            foreach (var row in prior) old.Add(row.indexPath, row);
+            var delta = new List<PrefabNode>();
+            foreach (var row in rows)
+            {
+                var copy = row;
+                if (old.TryGetValue(row.indexPath, out var previous))
+                {
+                    old.Remove(row.indexPath);
+                    if (row.SameStructure(previous)) continue;
+                    copy.change = "modified";
+                }
+                else copy.change = "added";
+                delta.Add(copy);
+            }
+            foreach (var row in prior)
+            {
+                if (!old.ContainsKey(row.indexPath)) continue;
+                var copy = row;
+                copy.change = "removed";
+                delta.Add(copy);
+            }
+            return delta;
+        }
+
+        // Name paths round trip even when an object name contains a slash. @0 is
+        // the asset root, @0/2 its third child, including inactive siblings.
+        private static string PrefabSegment(string name) => string.IsNullOrEmpty(name) ? "%00" :
+            name.Replace("%", "%25").Replace("/", "%2F").Replace("@", "%40");
+
+        private static PrefabPathError ReadPrefabRows(Transform root, ContextPrefabRequest q, List<PrefabNode> rows)
+        {
+            string path = PrefabSegment(root.name), index = "@0";
+            bool ancestorsActive = true;
+            if (!string.IsNullOrEmpty(q.prefabRoot))
+            {
+                string[] parts = q.prefabRoot.Split('/');
+                bool byIndex = parts[0] == "@0";
+                if (!byIndex && parts[0] != path) throw new ArgumentException("Prefab root name mismatch");
+                for (int i = 1; i < parts.Length; ++i)
+                {
+                    int selected = -1;
+                    if (byIndex)
+                    {
+                        if (!int.TryParse(parts[i], out selected) || selected < 0 || selected >= root.childCount ||
+                            parts[i] != selected.ToString()) throw new ArgumentException("Invalid Prefab indexPath");
+                    }
+                    else
+                    {
+                        var matches = new PrefabPathError();
+                        for (int j = 0; j < root.childCount; ++j)
+                        {
+                            var child = root.GetChild(j);
+                            if (PrefabSegment(child.name) != parts[i]) continue;
+                            selected = j;
+                            ++matches.candidateCount;
+                            if (matches.candidates.Count < 16)
+                                matches.candidates.Add(new PrefabPathCandidate
+                                {
+                                    nodePath = path + "/" + parts[i], indexPath = index + "/" + j,
+                                    activeSelf = child.gameObject.activeSelf, childCount = child.childCount
+                                });
+                            else matches.truncated = true;
+                        }
+                        if (selected < 0) throw new ArgumentException("Prefab subtree not found");
+                        if (matches.candidateCount > 1) return matches;
+                    }
+                    ancestorsActive &= root.gameObject.activeSelf;
+                    root = root.GetChild(selected);
+                    path += "/" + PrefabSegment(root.name);
+                    index += "/" + selected;
+                }
+            }
+            var todo = new Stack<(Transform node, string path, string index, bool ancestorsActive)>();
+            todo.Push((root, path, index, ancestorsActive));
+            int visited = 0, charBudget = 4 * 1024 * 1024 - path.Length - index.Length;
+            Type matchedType = null;
+            var components = new List<Component>();
+            var types = new List<string>();
+            while (todo.Count > 0)
+            {
+                var item = todo.Pop();
+                var node = item.node;
+                bool self = node.gameObject.activeSelf, active = self && item.ancestorsActive;
+                if (!active && !q.prefabIncludeInactive) continue;
+                if (++visited + todo.Count + node.childCount > MaxPrefabNodes || charBudget < 0)
+                    throw new ArgumentException("Prefab scope too large. Request a smaller prefabRoot.");
+                for (int i = node.childCount - 1; i >= 0; --i)
+                {
+                    var child = node.GetChild(i);
+                    string childPath = item.path + "/" + PrefabSegment(child.name), childIndex = item.index + "/" + i;
+                    if ((charBudget -= childPath.Length + childIndex.Length) < 0)
+                        throw new ArgumentException("Prefab scope too large. Request a smaller prefabRoot.");
+                    todo.Push((child, childPath, childIndex, active));
+                }
+                bool match = string.IsNullOrEmpty(q.prefabComponent);
+                int missing = 0;
+                types.Clear();
+                node.GetComponents(components);
+                foreach (var component in components)
+                {
+                    if (!component) { ++missing; continue; }
+                    Type type = component.GetType();
+                    types.Add(type.FullName ?? type.Name);
+                    if (q.prefabComponent != type.Name && q.prefabComponent != type.FullName) continue;
+                    if (matchedType != null && matchedType != type)
+                        throw new ArgumentException("Ambiguous component type. Use a fully qualified name.");
+                    matchedType = type;
+                    match = true;
+                }
+                if (!match) continue;
+                foreach (var name in types)
+                    if ((charBudget -= name.Length) < 0)
+                        throw new ArgumentException("Prefab scope too large. Request a smaller prefabRoot.");
+                rows.Add(new PrefabNode
+                {
+                    nodePath = item.path, indexPath = item.index, activeSelf = self, activeInPrefab = active,
+                    childCount = node.childCount, missingScripts = missing, components = types.ToArray(), change = ""
+                });
+            }
+            return null;
         }
 
         internal static string GetPrefabStructure(string assetPath)

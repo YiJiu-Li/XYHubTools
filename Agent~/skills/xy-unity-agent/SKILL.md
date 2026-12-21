@@ -2,7 +2,7 @@
 name: xy-unity-agent
 description: 使用 XY MCP 辅助 Unity 工程中的点位模块开发、故障诊断、音视频流程、Rokid 手势交互、资源引用检查、功能模板查阅（双手射击等）和批量编辑验证。适用于 ModuleBase、PoiMgr、Prefab、Framework/Template 与点位本地模板相关任务；不用于无关的网页、账户或网络管理。
 metadata:
-  version: "1.5.0"
+  version: "1.6.0"
 ---
 
 # XY Unity Agent
@@ -53,6 +53,8 @@ metadata:
 Shader、VFX 或渲染性能专项使用同包的 `xy-unity-shader`；工具或专项技能未安装时使用当前可用能力，不自动创建委托或切换模型。
 
 ## Rokid 点位工程约束
+
+- 写入或审核点位生命周期、媒体和加载逻辑时，先读[异步检查清单](references/lifecycle-media.md)。修改前后主动调用 `unity_module_context`，以准确模块路径和 `mode="expand"` 查看 `asyncRisks`、`entry`、`mounts` 和 `lifecycle`，按页检查到最后一条。缺少工具或字段时直接检查源码。针对每个 await 和回调追到实际写入、组件使用与退出清理，分别给出会话、存活、非空和所有权的证据。静态提示与空结果都不能替代受控重入验证。
 
 - 每个点位的业务资源必须独立闭包：只依赖本点位资源和明确批准的 Framework、SDK 或公共包，不能序列化引用另一个点位目录中的 Prefab、材质、纹理、音视频或配置。创建、迁移和资源检查时读取 [模块开发](references/modules.md) 与 [诊断和资源](references/diagnostics-assets.md)。
 - 点位业务脚本不直接序列化挂在交付 Prefab 上；由模块入口或现有加载框架在运行时挂载并显式初始化，同时防止重复进入时重复挂载。Prefab 负责预建稳定的 UI、视频、音频、锚点和交互节点。

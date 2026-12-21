@@ -1,6 +1,7 @@
 """Offline synthetic audit contracts; no project discovery, live Editor, or user assets."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -22,6 +23,8 @@ class AuditCoverageTests(unittest.TestCase):
         self.no_discovery.start()
         self.addCleanup(self.no_discovery.stop)
         m._AUDIT_CURSORS.clear()
+        m._AUDIT_INDEXES.clear()
+        m._AUDIT_CACHE.clear()
 
     def write(self, rel, value):
         path = self.root / rel
@@ -145,6 +148,63 @@ class AuditCoverageTests(unittest.TestCase):
         self.assertEqual(r["scanProgress"]["touchedSample"],["Assets/Z/M.prefab","Assets/Y.mat","Assets/A.mat"])
         self.assertEqual(r["scanProgress"]["directOrTransitiveDependenciesPromoted"],1)
 
+    def test_impact_evidence_distinguishes_shader_controller_optional_and_unknown(self):
+        material = "Assets/Sky.mat"
+        self.write(material, "Material:\n  m_SavedProperties:\n    m_TexEnvs:\n"
+                   "    - _MainTex:\n        m_Texture: {guid: "+"a"*32+"}\n"
+                   "    - _Tex:\n        m_Texture: {guid: "+"b"*32+"}\n")
+        self.write("Assets/V.prefab", "Animator:\n  m_Controller: {guid: "+"c"*32+"}\n"
+                   "--- !u!328 &42\nVideoPlayer:\n  m_VideoClip: {guid: "+"d"*32+"}\n  extra: {guid: "+"e"*32+"}\n")
+        offline = self.audit()
+        self.assertEqual(offline["scanProgress"]["impactCountsInSample"]["unconfirmed"], 5)
+        response = self.fake_editor("assetGuids", guids=[{"guid":g*32, "path":""} for g in "abcde"])
+        props = [{"file":material, "property":p, "shader":"Skybox/Cubemap", "hasProperty":present,
+                  "textureProperty":present} for p, present in [("_MainTex",False), ("_Tex",True)]]
+        response["message"] = json.dumps(dict(json.loads(response["message"]), materialProperties=props))
+        with patch.object(m.UP, "instance", {"projectPath":str(self.root)}), patch.object(m.UP,"call",
+                          side_effect=[self.fake_editor("assemblyIndex"), response]) as calls:
+            r = self.audit(offline=False, optionalDependencyGuids=["E"*32])
+        self.assertEqual(json.loads(calls.call_args.args[1])["materialProperties"],
+                         [{"file":material, "property":p} for p in ("_MainTex", "_Tex")])
+        page = r["scanProgress"]
+        self.assertEqual(page["impactCountsInSample"],
+                         dict(currentBinding=2, suspectedLegacy=1, optional=1, unconfirmed=1))
+        self.assertEqual(r["danglingRefCount"], 5)  # Optional and legacy still have missing GUIDs.
+        rows = {x["guid"][0]:x for x in page["referenceSampleThisPage"]}
+        self.assertEqual(rows["a"]["shaderEvidence"], props[0])
+        self.assertEqual(rows["b"]["impact"], "currentBinding")
+        self.assertEqual(rows["c"]["serializedBinding"], "Animator.m_Controller")
+        self.assertEqual(rows["d"]["impact"], "unconfirmed")
+        self.assertEqual(rows["e"]["impact"], "optional")
+
+    def test_material_evidence_missing_or_unstable_not_treated_as_has_property_false(self):
+        self.write("Assets/M.mat", "Material:\n  m_SavedProperties:\n    m_TexEnvs:\n"
+                   "    - _MainTex:\n        m_Texture: {guid: "+"a"*32+"}\n")
+        for stable, foreign in ((True,False), (False,False), (True,True)):
+            response = self.fake_editor("assetGuids", guids=[{"guid":"a"*32, "path":""}],
+                                        stable=stable, foreign=foreign)
+            with patch.object(m.UP, "instance", {"projectPath":str(self.root)}), patch.object(m.UP,"call",
+                              side_effect=[self.fake_editor("assemblyIndex"), response]):
+                r = self.audit(offline=False)
+            self.assertEqual(r["danglingRefCount"], int(stable and not foreign))
+            self.assertEqual(r["scanProgress"]["impactCountsInSample"]["unconfirmed"], 1)
+        self.assertFalse(self.audit(optionalDependencyGuids=["bad"])["ok"])
+        first = self.audit(scanBudgetBytes=1)
+        self.assertFalse(self.audit(continuation=first["nextContinuation"], optionalDependencyGuids=["a"*32])["ok"])
+
+    def test_material_context_survives_byte_boundary_but_resets_on_next_document(self):
+        self.write("Assets/M.mat", "Material:\n  m_SavedProperties:\n    m_TexEnvs:\n"
+                   "    - _MainTex:\n        m_Texture: {guid: "+"a"*32+"}\n"
+                   "--- !u!114 &19\nMonoBehaviour:\n        m_Texture: {guid: "+"b"*32+"}\n")
+        rows = []
+        r = self.audit(scanBudgetBytes=35)
+        while True:
+            rows.extend(r["scanProgress"]["referenceSampleThisPage"])
+            if not r["nextContinuation"]:
+                break
+            r = self.audit(scanBudgetBytes=35, continuation=r["nextContinuation"])
+        self.assertEqual([item.get("materialProperty") for item in rows], ["_MainTex", None])
+
     def test_stream_bounded_resume_no_starvation_or_duplicate_reference(self):
         self.write("Assets/A.asset","A:\n"+"  p: {guid: "+"c"*32+"}\n"*1+"z"*200+"\n")
         self.write("Assets/B.mat","Material:\n"+"x"*70)
@@ -171,6 +231,73 @@ class AuditCoverageTests(unittest.TestCase):
         self.assertFalse(self.audit(scanBudgetBytes=9,continuation=token)["ok"])
         self.assertEqual(self.audit()["brokenAsmdefRefCount"],1)
         self.assertGreater(self.audit()["indexCache"]["cacheHits"],0)
+
+    def test_large_project_reuses_index_and_reparses_only_edited_metadata(self):
+        # Exercise the field-size index without creating 32k files on every CI run.
+        asset = self.write("Assets/A.asset", b"A:\n" * 16)
+        inventory = {"Assets/A.asset": m._audit_stat(asset)}
+        for i in range(16095):
+            path = "Assets/%d.png" % i
+            inventory[path] = inventory[path + ".meta"] = (40, 1, 1)
+        reads = []
+        def read(path, kind, state):
+            reads.append(Path(path).name)
+            return "%032x" % (int(Path(path).name.split(".")[0]) + 1)
+        with patch.object(m, "_audit_inventory", side_effect=lambda *_: inventory.copy()), \
+                patch.object(m, "_audit_read_metadata", read):
+            first = self.audit(scanBudgetBytes=12)
+            self.assertEqual(len(reads), 16095)
+            reads.clear()
+            second = self.audit(scanBudgetBytes=12, continuation=first["nextContinuation"])
+            self.assertEqual((second["indexCache"]["cacheHits"], second["indexCache"]["cacheMisses"]), (16095, 0))
+            self.assertTrue(second["indexCache"]["indexReused"])
+            self.assertEqual(reads, [])
+            inventory["Assets/8234.png.meta"] = (40, 2, 1)
+            rejected = self.audit(continuation=second["nextContinuation"])
+            self.assertFalse(rejected["ok"])
+            self.assertEqual(reads, ["8234.png.meta"])
+            self.assertEqual(self.audit()["indexCache"]["metadataReads"], 0)
+
+    def test_new_changed_removed_assets_orphan_meta_and_package_inputs_expire_cursor(self):
+        self.write("Assets/A.asset", "x" * 100)
+        self.write("Assets/A.asset.meta", "guid: " + "a"*32)
+        self.fixture()
+        def must_expire(change):
+            token = self.audit(scanBudgetBytes=1)["nextContinuation"]
+            change()
+            self.assertIn("continuation expired", self.audit(continuation=token)["error"])
+        must_expire(lambda: self.write("Assets/B.prefab", "B"))
+        must_expire(lambda: self.write("Assets/B.prefab", "B edited"))
+        must_expire((self.root / "Assets/B.prefab").unlink)
+        must_expire(lambda: self.write("Assets/B.prefab.meta", "guid: " + "a"*32))
+        self.assertEqual(self.audit()["duplicateGuidCount"], 1)
+        def change_guid():
+            p = self.write("Assets/B.prefab.meta", "guid: " + "b"*32)
+            os.utime(p, ns=(p.stat().st_atime_ns, p.stat().st_mtime_ns + 2000000000))
+        must_expire(change_guid)
+        self.assertEqual(self.audit()["duplicateGuidCount"], 0)
+        must_expire((self.root / "Assets/B.prefab.meta").unlink)
+        package = "Library/PackageCache/com.unity.burst@1.0.0/"
+        must_expire(lambda: self.write(package+"Unity.Burst.asmdef", {"name": "Unity.Burst", "references": ["A"]}))
+        must_expire(lambda: self.write(package+"package.json", {"name":"com.unity.burst","version":"1.0.0","extra":1}))
+        must_expire(lambda: self.write("Packages/manifest.json", {"dependencies": {}}))
+        lock = self.root / "Packages/packages-lock.json"
+        must_expire(lambda: self.write("Packages/packages-lock.json", lock.read_text(encoding="utf-8")+" "))
+
+    def test_editor_graph_or_package_identity_change_expires_cursor_even_on_index_hit(self):
+        self.write("Assets/A.asset", "x"*100)
+        def graph(ref, version):
+            data = self.fake_editor("assemblyIndex", assemblies=[{"name":"A","references":[ref]}])
+            body = json.loads(data["message"])
+            body["packages"] = [{"name":"com.test","version":version}]
+            data["message"] = json.dumps(body)
+            return data
+        for changed in [graph("C", "1"), graph("B", "2")]:
+            with patch.object(m.UP, "instance", {"projectPath":str(self.root)}), \
+                    patch.object(m.UP, "call", side_effect=[graph("B","1"), changed]):
+                first = self.audit(offline=False, scanBudgetBytes=1)
+                rejected = self.audit(offline=False, continuation=first["nextContinuation"])
+                self.assertIn("continuation expired", rejected["error"])
 
     def test_unreadable_binary_and_malformed_metadata_never_clean(self):
         self.write("Assets/Bad.asmdef","not json")

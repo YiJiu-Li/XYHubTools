@@ -191,7 +191,11 @@ namespace Framework.XYEditor.Bridge
             }
 
             EditorGUILayout.LabelField("脚本检查", BridgeSetup.ScriptStatus, BridgeStyles.MutedWrap);
-            EditorGUILayout.LabelField("运行版本", "通过 MCP unity_status 查看；更新脚本后需重新连接 MCP。", BridgeStyles.MutedWrap);
+            if (!string.IsNullOrEmpty(BridgeSetup.ScriptWarning))
+                EditorGUILayout.HelpBox(BridgeSetup.ScriptWarning, MessageType.Warning);
+            EditorGUILayout.LabelField("工程技能", BridgeSetup.AgentStatus, BridgeStyles.MutedWrap);
+            EditorGUILayout.LabelField("运行版本", "Editor TCP " + BridgeServer.BridgeVersion
+                + "。通过常用客户端的 unity_status 核对运行中的 MCP、包版本和脚本来源。", BridgeStyles.MutedWrap);
             GUILayout.Space(3);
 
             using (new EditorGUILayout.HorizontalScope())
@@ -276,7 +280,7 @@ namespace Framework.XYEditor.Bridge
 
                 if (
                     GUILayout.Button(
-                        "安装 / 更新 MCP（一次性）",
+                        "安装 / 更新 MCP",
                         BridgeStyles.Button,
                         GUILayout.Height(BtnH),
                         GUILayout.Width(150)
@@ -284,7 +288,7 @@ namespace Framework.XYEditor.Bridge
                 )
                 {
                     BridgeSetup.SetupAll();
-                    AddLog("MCP 配置已更新（单条 " + BridgeSetup.StableServerName + "）");
+                    AddLog("MCP 脚本检查：" + BridgeSetup.ScriptStatus);
                     AddLog("Hub 脚本: " + BridgeSetup.StableScript);
                 }
             }

@@ -36,6 +36,8 @@ namespace Framework.XYEditor.GitPushWatcher
         // ── 状态 ──────────────────────────────────────────────────────────
         private static double s_nextCheckTime;
         private static volatile bool s_isFetching;
+        // FileSystemWatcher 回调在后台线程触发，只置标志位，由主线程消费
+        private static volatile bool s_pendingRecheck;
         private static FileSystemWatcher s_fsWatcher;
         private static string s_watchedGitDir;
         private static readonly object s_lock = new object();
@@ -112,6 +114,13 @@ namespace Framework.XYEditor.GitPushWatcher
             if (!GitPushWatcherSettings.Enabled)
                 return;
 
+            if (s_pendingRecheck)
+            {
+                s_pendingRecheck = false;
+                if (!s_isFetching)
+                    s_nextCheckTime = EditorApplication.timeSinceStartup;
+            }
+
             if (!s_isFetching && EditorApplication.timeSinceStartup >= s_nextCheckTime)
             {
                 int interval = GitPushWatcherSettings.IntervalSec;
@@ -183,14 +192,11 @@ namespace Framework.XYEditor.GitPushWatcher
 
         private static void OnGitDirChanged(object sender, FileSystemEventArgs e)
         {
+            // ⚠ 该回调运行在 FileSystemWatcher 的后台线程：
+            // 不得访问任何 Unity API（EditorApplication / EditorPrefs 等），只置标志位。
             string name = e.Name ?? "";
             if (name.Replace('\\', '/').Contains("refs/") || name.Contains("FETCH_HEAD"))
-            {
-                if (!s_isFetching && GitPushWatcherSettings.Enabled)
-                {
-                    s_nextCheckTime = EditorApplication.timeSinceStartup;
-                }
-            }
+                s_pendingRecheck = true;
         }
 
         // ── 公开 API ──────────────────────────────────────────────────────
@@ -220,22 +226,36 @@ namespace Framework.XYEditor.GitPushWatcher
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 // git 子进程全部在后台线程执行，主线程只做状态更新与 UI 事件
-                string branch = ResolveBranchOnBackground(repoRoot, configuredBranch);
-                GitCommandResult fetchResult = RunGit(
-                    repoRoot,
-                    $"fetch {QuoteArg(remote)} --prune"
-                );
-                PushCheckResult detect = DetectPushOnBackground(
-                    repoRoot,
-                    branch,
-                    remote,
-                    lastSeenHash,
-                    lastSeenBranch
-                );
+                string branch = null;
+                GitCommandResult fetchResult = default;
+                PushCheckResult detect = null;
+                Exception failure = null;
+                try
+                {
+                    branch = ResolveBranchOnBackground(repoRoot, configuredBranch);
+                    fetchResult = RunGit(repoRoot, $"fetch {QuoteArg(remote)} --prune");
+                    detect = DetectPushOnBackground(
+                        repoRoot,
+                        branch,
+                        remote,
+                        lastSeenHash,
+                        lastSeenBranch
+                    );
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
 
                 EnqueueMainThread(() =>
                 {
                     s_isFetching = false;
+                    if (failure != null)
+                    {
+                        LastError = failure.Message;
+                        Log($"git fetch 异常: {failure.Message}", LogLevel.Error);
+                        return;
+                    }
                     LastFetchTime = DateTime.Now;
                     if (!fetchResult.Ok)
                     {
@@ -247,7 +267,8 @@ namespace Framework.XYEditor.GitPushWatcher
                         LastError = null;
                         Log("git fetch 完成", LogLevel.Info);
                     }
-                    ApplyDetectResult(detect);
+                    if (detect != null)
+                        ApplyDetectResult(detect);
                 });
             });
         }
@@ -255,6 +276,8 @@ namespace Framework.XYEditor.GitPushWatcher
         /// <summary>不执行 fetch，仅读取当前 remote ref 并比对</summary>
         public static void CheckAsync()
         {
+            if (s_isFetching)
+                return;
             EnsurePathsResolved();
             string repoRoot = s_cachedRepoRoot;
             string gitDir = s_cachedGitDir;
@@ -270,17 +293,30 @@ namespace Framework.XYEditor.GitPushWatcher
             string lastSeenHash = GitPushWatcherSettings.LastSeenRemoteHash;
             string lastSeenBranch = GitPushWatcherSettings.LastSeenBranch;
 
+            s_isFetching = true;
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string branch = ResolveBranchOnBackground(repoRoot, configuredBranch);
-                PushCheckResult detect = DetectPushOnBackground(
-                    repoRoot,
-                    branch,
-                    remote,
-                    lastSeenHash,
-                    lastSeenBranch
-                );
-                EnqueueMainThread(() => ApplyDetectResult(detect));
+                PushCheckResult detect = null;
+                try
+                {
+                    string branch = ResolveBranchOnBackground(repoRoot, configuredBranch);
+                    detect = DetectPushOnBackground(
+                        repoRoot,
+                        branch,
+                        remote,
+                        lastSeenHash,
+                        lastSeenBranch
+                    );
+                }
+                finally
+                {
+                    EnqueueMainThread(() =>
+                    {
+                        s_isFetching = false;
+                        if (detect != null)
+                            ApplyDetectResult(detect);
+                    });
+                }
             });
         }
 

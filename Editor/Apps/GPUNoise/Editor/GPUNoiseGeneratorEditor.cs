@@ -98,7 +98,9 @@ namespace Framework.GPUNoise.Editor
                     EditorGUILayout.PropertyField(seed, new GUIContent("种子"));
                     if (GUILayout.Button("随机", GUILayout.Width(50)))
                     {
+                        Undo.RecordObject(generator, "随机种子");
                         generator.RandomizeSeed();
+                        EditorUtility.SetDirty(generator);
                         serializedObject.Update();
                         seed.floatValue = generator.Seed;
                     }
@@ -107,12 +109,16 @@ namespace Framework.GPUNoise.Editor
                 indent: true
             );
 
-            // FBM 设置
-            if (generator.NoiseType == NoiseType.FBM)
+            // FBM / Ridged / Turbulence 共用八度等分形参数
+            if (
+                generator.NoiseType == NoiseType.FBM
+                || generator.NoiseType == NoiseType.Ridged
+                || generator.NoiseType == NoiseType.Turbulence
+            )
             {
                 EditorGUILayout.Space(5);
                 XYEditorGUI.DrawSection(
-                    "FBM 设置",
+                    "FBM / Ridged / Turbulence 设置",
                     () =>
                     {
                         EditorGUILayout.PropertyField(octaves, new GUIContent("八度数"));

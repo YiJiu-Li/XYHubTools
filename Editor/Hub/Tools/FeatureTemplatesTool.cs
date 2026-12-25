@@ -29,8 +29,29 @@ namespace Framework.XYEditor.Tools
             public string Content;
             public string Error;
             public int LineCount;
+            public bool Loaded;
             public bool Readable => Error == null && Content != null;
-            public string Summary => LineCount > 0 ? LineCount + " 行" : "空文件";
+            public string Summary =>
+                LineCount > 0 ? LineCount + " 行" : (Loaded ? "空文件" : "…");
+
+            /// <summary>首次需要时才读取文件内容（避免 OnEnable 时一次性读入全部模板源码）。</summary>
+            public void EnsureLoaded()
+            {
+                if (Loaded)
+                    return;
+                Loaded = true;
+                try
+                {
+                    Content = File.ReadAllText(Path, Encoding.UTF8);
+                    LineCount = Content == null
+                        ? 0
+                        : Content.Replace("\r\n", "\n").Split('\n').Length;
+                }
+                catch (Exception ex)
+                {
+                    Error = ex.Message;
+                }
+            }
         }
 
         private sealed class FeatureEntry
@@ -184,19 +205,10 @@ namespace Framework.XYEditor.Tools
             Array.Sort(files, StringComparer.OrdinalIgnoreCase);
             foreach (string file in files)
             {
-                var source = new SourceFile { FileName = Path.GetFileName(file), Path = file };
-                try
-                {
-                    source.Content = File.ReadAllText(file, Encoding.UTF8);
-                    source.LineCount = source.Content == null
-                        ? 0
-                        : source.Content.Replace("\r\n", "\n").Split('\n').Length;
-                }
-                catch (Exception ex)
-                {
-                    source.Error = ex.Message;
-                }
-                entry.Sources.Add(source);
+                // 只登记路径，内容等真正显示/复制时再读取
+                entry.Sources.Add(
+                    new SourceFile { FileName = Path.GetFileName(file), Path = file }
+                );
             }
 
             if (entry.Sources.Count == 0)
@@ -543,6 +555,7 @@ namespace Framework.XYEditor.Tools
                 for (int i = 0; i < entry.Sources.Count; i++)
                 {
                     SourceFile source = entry.Sources[i];
+                    source.EnsureLoaded();
                     Color previous = GUI.backgroundColor;
                     if (i == _sourceIndex)
                         GUI.backgroundColor = new Color(0.35f, 0.6f, 0.9f, 0.45f);
@@ -579,6 +592,7 @@ namespace Framework.XYEditor.Tools
         private void DrawSourcePreview(FeatureEntry entry)
         {
             SourceFile source = entry.Sources[_sourceIndex];
+            source.EnsureLoaded();
 
             using (new EditorGUILayout.HorizontalScope())
             {
@@ -625,6 +639,7 @@ namespace Framework.XYEditor.Tools
             for (int i = 0; i < entry.Sources.Count; i++)
             {
                 SourceFile source = entry.Sources[i];
+                source.EnsureLoaded();
                 if (!source.Readable)
                     continue;
                 if (builder.Length > 0)

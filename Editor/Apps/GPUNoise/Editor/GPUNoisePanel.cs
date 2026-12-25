@@ -54,6 +54,8 @@ namespace Framework.GPUNoise.Editor
 
         // ── 预览 ─────────────────────────────────────────────────────────
         private Texture2D previewTexture;
+        private GPUNoiseGenerator _generator;
+        private NoisePreset[] _builtInPresets;
         private bool autoPreview = true;
         private Vector2 scrollPosition;
 
@@ -119,16 +121,29 @@ namespace Framework.GPUNoise.Editor
         private class NoiseHistoryEntry
         {
             public NoiseType noiseType;
+            public int resolution;
             public float scale;
+            public Vector2 offset;
             public float seed;
             public int octaves;
             public float persistence;
+            public float lacunarity;
             public bool invert;
+            public Color tintColor;
             public bool seamless;
             public float contrast;
             public float brightness;
+            public float normalStrength;
             public bool enableDomainWarp;
             public float warpStrength;
+            public float warpScale;
+            public int warpIterations;
+            public bool enableGradientMap;
+            public Texture2D gradientTexture;
+            public bool enableBlend;
+            public Texture2D blendTexture;
+            public NoiseBlendMode blendMode;
+            public float blendFactor;
             public string timestamp;
         }
 
@@ -156,10 +171,22 @@ namespace Framework.GPUNoise.Editor
             }
         }
 
-        /// <summary>停用时调用（清理预览纹理）</summary>
+        /// <summary>停用时调用（清理预览纹理与缓存的生成器 / 预设）</summary>
         public void Cleanup()
         {
             CleanupPreview();
+            if (_generator != null)
+            {
+                UnityEngine.Object.DestroyImmediate(_generator);
+                _generator = null;
+            }
+            if (_builtInPresets != null)
+            {
+                foreach (var p in _builtInPresets)
+                    if (p != null)
+                        UnityEngine.Object.DestroyImmediate(p);
+                _builtInPresets = null;
+            }
         }
 
         /// <summary>
@@ -519,12 +546,10 @@ namespace Framework.GPUNoise.Editor
                 return;
             CleanupPreview();
 
-            var generator = ScriptableObject.CreateInstance<GPUNoiseGenerator>();
-            ConfigureGenerator(generator);
+            var generator = EnsureGenerator();
             generator.Resolution = Mathf.Min(resolution, 256);
 
             previewTexture = generator.GenerateNoiseTexture2D();
-            UnityEngine.Object.DestroyImmediate(generator);
 
             _repaintAction?.Invoke();
         }
@@ -540,11 +565,39 @@ namespace Framework.GPUNoise.Editor
 
         private Texture2D GenerateFullTexture()
         {
-            var generator = ScriptableObject.CreateInstance<GPUNoiseGenerator>();
-            ConfigureGenerator(generator);
-            var tex = generator.GenerateNoiseTexture2D();
-            UnityEngine.Object.DestroyImmediate(generator);
-            return tex;
+            var generator = EnsureGenerator();
+            return generator.GenerateNoiseTexture2D();
+        }
+
+        /// <summary>复用同一个生成器实例，避免每次生成都 CreateInstance / DestroyImmediate。</summary>
+        private GPUNoiseGenerator EnsureGenerator()
+        {
+            if (_generator == null)
+                _generator = ScriptableObject.CreateInstance<GPUNoiseGenerator>();
+            ConfigureGenerator(_generator);
+            return _generator;
+        }
+
+        /// <summary>判断路径是否位于工程的 Assets 目录内（规范化后比较，避免大小写/分隔符误判）。</summary>
+        private static bool IsUnderAssets(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return false;
+            try
+            {
+                string assets = Path.GetFullPath(Application.dataPath)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string full = Path.GetFullPath(path);
+                return full.StartsWith(
+                        assets + Path.DirectorySeparatorChar,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                    || string.Equals(full, assets, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private void ConfigureGenerator(GPUNoiseGenerator generator)
@@ -596,7 +649,7 @@ namespace Framework.GPUNoise.Editor
                 return;
             File.WriteAllBytes(path, tex.EncodeToPNG());
             UnityEngine.Object.DestroyImmediate(tex);
-            if (path.StartsWith(Application.dataPath))
+            if (IsUnderAssets(path))
                 AssetDatabase.Refresh();
             EditorUtility.DisplayDialog("成功", $"噪声图已保存到:\n{path}", "确定");
         }
@@ -616,15 +669,13 @@ namespace Framework.GPUNoise.Editor
             );
             if (string.IsNullOrEmpty(path))
                 return;
-            var generator = ScriptableObject.CreateInstance<GPUNoiseGenerator>();
-            ConfigureGenerator(generator);
+            var generator = EnsureGenerator();
             var normalTex = generator.GenerateNormalMap();
-            UnityEngine.Object.DestroyImmediate(generator);
             if (normalTex == null)
                 return;
             File.WriteAllBytes(path, normalTex.EncodeToPNG());
             UnityEngine.Object.DestroyImmediate(normalTex);
-            if (path.StartsWith(Application.dataPath))
+            if (IsUnderAssets(path))
                 AssetDatabase.Refresh();
             EditorUtility.DisplayDialog("成功", $"法线贴图已保存到:\n{path}", "确定");
         }
@@ -639,26 +690,38 @@ namespace Framework.GPUNoise.Editor
             if (string.IsNullOrEmpty(folder))
                 return;
             float originalSeed = seed;
-            for (int i = 0; i < batchCount; i++)
+            try
             {
-                seed = originalSeed + i * 100f;
-                var tex = GenerateFullTexture();
-                if (tex == null)
-                    continue;
-                File.WriteAllBytes(
-                    Path.Combine(folder, $"{batchPrefix}_{noiseType}_{i:D2}.png"),
-                    tex.EncodeToPNG()
-                );
-                UnityEngine.Object.DestroyImmediate(tex);
-                EditorUtility.DisplayProgressBar(
-                    "批量生成",
-                    $"正在生成 {i + 1}/{batchCount}",
-                    (float)(i + 1) / batchCount
-                );
+                for (int i = 0; i < batchCount; i++)
+                {
+                    seed = originalSeed + i * 100f;
+                    var tex = GenerateFullTexture();
+                    if (tex == null)
+                        continue;
+                    try
+                    {
+                        File.WriteAllBytes(
+                            Path.Combine(folder, $"{batchPrefix}_{noiseType}_{i:D2}.png"),
+                            tex.EncodeToPNG()
+                        );
+                    }
+                    finally
+                    {
+                        UnityEngine.Object.DestroyImmediate(tex);
+                    }
+                    EditorUtility.DisplayProgressBar(
+                        "批量生成",
+                        $"正在生成 {i + 1}/{batchCount}",
+                        (float)(i + 1) / batchCount
+                    );
+                }
             }
-            seed = originalSeed;
-            EditorUtility.ClearProgressBar();
-            if (folder.StartsWith(Application.dataPath))
+            finally
+            {
+                seed = originalSeed;
+                EditorUtility.ClearProgressBar();
+            }
+            if (IsUnderAssets(folder))
                 AssetDatabase.Refresh();
             EditorUtility.DisplayDialog("完成", $"已生成 {batchCount} 张噪声图!", "确定");
         }
@@ -669,13 +732,10 @@ namespace Framework.GPUNoise.Editor
 
         private void ApplyBuiltInPreset(int index)
         {
-            var presets = NoisePreset.CreateBuiltInPresets();
-            if (index >= 0 && index < presets.Length)
-            {
-                LoadFromPreset(presets[index]);
-                foreach (var p in presets)
-                    UnityEngine.Object.DestroyImmediate(p);
-            }
+            if (_builtInPresets == null)
+                _builtInPresets = NoisePreset.CreateBuiltInPresets();
+            if (index >= 0 && index < _builtInPresets.Length)
+                LoadFromPreset(_builtInPresets[index]);
         }
 
         private void LoadFromPreset(NoisePreset preset)
@@ -758,16 +818,29 @@ namespace Framework.GPUNoise.Editor
                 new NoiseHistoryEntry
                 {
                     noiseType = noiseType,
+                    resolution = resolution,
                     scale = scale,
+                    offset = offset,
                     seed = seed,
                     octaves = octaves,
                     persistence = persistence,
+                    lacunarity = lacunarity,
                     invert = invert,
+                    tintColor = tintColor,
                     seamless = seamless,
                     contrast = contrast,
                     brightness = brightness,
+                    normalStrength = normalStrength,
                     enableDomainWarp = enableDomainWarp,
                     warpStrength = warpStrength,
+                    warpScale = warpScale,
+                    warpIterations = warpIterations,
+                    enableGradientMap = enableGradientMap,
+                    gradientTexture = gradientTexture,
+                    enableBlend = enableBlend,
+                    blendTexture = blendTexture,
+                    blendMode = blendMode,
+                    blendFactor = blendFactor,
                     timestamp = DateTime.Now.ToString("HH:mm:ss"),
                 }
             );
@@ -785,16 +858,29 @@ namespace Framework.GPUNoise.Editor
                 return;
             var e = history[index];
             noiseType = e.noiseType;
+            resolution = e.resolution > 0 ? e.resolution : resolution;
             scale = e.scale;
+            offset = e.offset;
             seed = e.seed;
             octaves = e.octaves;
             persistence = e.persistence;
+            lacunarity = e.lacunarity;
             invert = e.invert;
+            tintColor = e.tintColor;
             seamless = e.seamless;
             contrast = e.contrast;
             brightness = e.brightness;
+            normalStrength = e.normalStrength;
             enableDomainWarp = e.enableDomainWarp;
             warpStrength = e.warpStrength;
+            warpScale = e.warpScale;
+            warpIterations = e.warpIterations;
+            enableGradientMap = e.enableGradientMap;
+            gradientTexture = e.gradientTexture;
+            enableBlend = e.enableBlend;
+            blendTexture = e.blendTexture;
+            blendMode = e.blendMode;
+            blendFactor = e.blendFactor;
             if (autoPreview)
                 GeneratePreview();
         }

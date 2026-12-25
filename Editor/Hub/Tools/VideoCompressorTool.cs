@@ -12,7 +12,7 @@ namespace Framework.XYEditor.Tools
         public override string Description =>
             "将项目 VideoClip 单个或批量压缩为 MP4，支持覆盖已有输出或源文件，内置 Windows FFmpeg";
         public override string DocumentPath =>
-            "Assets/XYHubTools/Editor/Apps/VideoCompressor/README.md";
+            "Editor/Apps/VideoCompressor/README.md";
         public override Texture2D Icon => EditorGUIUtility.FindTexture("VideoClip Icon");
 
         protected override VideoCompressorPanel CreatePanel(Action repaint) =>

@@ -158,12 +158,19 @@ namespace Framework.GPUNoise
         private int domainWarpKernel;
         private int gradientMapKernel;
         private int noiseBlendKernel;
+        private bool kernelsInitialized;
 
         // Properties
         public ComputeShader NoiseComputeShader
         {
             get => noiseComputeShader;
-            set => noiseComputeShader = value;
+            set
+            {
+                if (noiseComputeShader == value)
+                    return;
+                noiseComputeShader = value;
+                kernelsInitialized = false;
+            }
         }
 
         public NoiseType NoiseType
@@ -322,6 +329,8 @@ namespace Framework.GPUNoise
         {
             if (noiseComputeShader == null)
                 return;
+            if (kernelsInitialized)
+                return;
 
             perlinKernel = noiseComputeShader.FindKernel("CSPerlinNoise");
             simplexKernel = noiseComputeShader.FindKernel("CSSimplexNoise");
@@ -335,6 +344,7 @@ namespace Framework.GPUNoise
             domainWarpKernel = noiseComputeShader.FindKernel("CSDomainWarp");
             gradientMapKernel = noiseComputeShader.FindKernel("CSGradientMap");
             noiseBlendKernel = noiseComputeShader.FindKernel("CSNoiseBlend");
+            kernelsInitialized = true;
         }
 
         /// <summary>
@@ -342,6 +352,16 @@ namespace Framework.GPUNoise
         /// </summary>
         /// <returns>生成的RenderTexture</returns>
         public RenderTexture GenerateNoise()
+        {
+            return GenerateNoiseInto(null);
+        }
+
+        /// <summary>
+        /// 生成噪声并写入指定 RenderTexture（复用显存，避免每帧新建 RT）。
+        /// <paramref name="target"/> 为 null 时新建一张 RT。
+        /// 返回最终结果（启用后处理时可能是新建的 RT，调用方以返回值为准）。
+        /// </summary>
+        public RenderTexture GenerateNoiseInto(RenderTexture target)
         {
             if (noiseComputeShader == null)
             {
@@ -351,15 +371,18 @@ namespace Framework.GPUNoise
 
             InitializeKernels();
 
-            // 创建RenderTexture
-            RenderTexture renderTexture = new RenderTexture(
-                resolution,
-                resolution,
-                0,
-                RenderTextureFormat.ARGB32
-            );
-            renderTexture.enableRandomWrite = true;
-            renderTexture.Create();
+            RenderTexture renderTexture = target;
+            if (renderTexture == null)
+            {
+                renderTexture = new RenderTexture(
+                    resolution,
+                    resolution,
+                    0,
+                    RenderTextureFormat.ARGB32
+                );
+                renderTexture.enableRandomWrite = true;
+                renderTexture.Create();
+            }
 
             // 设置Shader参数
             SetShaderParameters(renderTexture);

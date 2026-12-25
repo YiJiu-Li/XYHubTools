@@ -96,6 +96,10 @@ namespace Framework.XYEditor.VideoCompressor
         private string _status = "在 Project 窗口多选 VideoClip，然后点击“添加当前选中的 VideoClip”。";
         private string _ffmpegPath;
         private double _nextRepaint;
+        // FFmpeg 可用性缓存（避免每帧 OnGUI 做 File.Exists）
+        private bool _ffmpegChecked;
+        private bool _ffmpegAvailable;
+        private double _nextFfmpegCheck;
 
         public VideoCompressorPanel(Action repaint)
         {
@@ -132,6 +136,7 @@ namespace Framework.XYEditor.VideoCompressor
                 AddSelectedClips(false);
 
             _ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
+            _ffmpegChecked = false;
             _service = new VideoCompressionService(_ffmpegPath);
             EditorApplication.update += OnEditorUpdate;
         }
@@ -163,7 +168,15 @@ namespace Framework.XYEditor.VideoCompressor
                 MessageType.Info
             );
 
-            bool ffmpegAvailable = !string.IsNullOrEmpty(_ffmpegPath) && File.Exists(_ffmpegPath);
+            double now = EditorApplication.timeSinceStartup;
+            if (!_ffmpegChecked || now >= _nextFfmpegCheck)
+            {
+                _ffmpegChecked = true;
+                _nextFfmpegCheck = now + 2.0;
+                _ffmpegAvailable =
+                    !string.IsNullOrEmpty(_ffmpegPath) && File.Exists(_ffmpegPath);
+            }
+            bool ffmpegAvailable = _ffmpegAvailable;
             EditorGUILayout.HelpBox(
                 ffmpegAvailable ? "内置 Windows FFmpeg：已就绪" : "未找到内置 FFmpeg：" + _ffmpegPath,
                 ffmpegAvailable ? MessageType.None : MessageType.Error

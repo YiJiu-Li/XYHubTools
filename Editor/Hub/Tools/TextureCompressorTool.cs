@@ -12,7 +12,7 @@ namespace Framework.XYEditor.Tools
         public override string Description =>
             "将项目 PNG / JPG / TGA / TIFF / BMP 贴图批量压缩，支持无损与有损、原图对比、仅写入更小且有效的结果，内置 Windows oxipng、pngquant、jpegoptim、FFmpeg";
         public override string DocumentPath =>
-            "Assets/XYHubTools/Editor/Apps/TextureCompressor/README.md";
+            "Editor/Apps/TextureCompressor/README.md";
         public override Texture2D Icon => EditorGUIUtility.FindTexture("Texture2D Icon");
 
         protected override TextureCompressorPanel CreatePanel(Action repaint) =>

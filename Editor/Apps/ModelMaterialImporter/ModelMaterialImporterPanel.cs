@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using Framework.XYEditor;
 using UnityEditor;
 using UnityEngine;
@@ -166,16 +167,21 @@ public class ModelMaterialImporterPanel : IXYPanel
 
     private void CreateAndSaveTemplate(ShaderMaterialTemplate template, string defaultName)
     {
+        const string prefDir = "XYModelMaterialImporter_TemplateDir";
+        string lastDir = EditorPrefs.GetString(prefDir, "Assets");
         string path = EditorUtility.SaveFilePanelInProject(
             "保存Shader模板",
             defaultName,
             "asset",
             "选择保存位置",
-            "Assets/Framework/Editor/XZ"
+            lastDir
         );
 
         if (!string.IsNullOrEmpty(path))
         {
+            string dir = Path.GetDirectoryName(path)?.Replace('\\', '/');
+            if (!string.IsNullOrEmpty(dir))
+                EditorPrefs.SetString(prefDir, dir);
             AssetDatabase.CreateAsset(template, path);
             AssetDatabase.SaveAssets();
             _currentTemplate = template;

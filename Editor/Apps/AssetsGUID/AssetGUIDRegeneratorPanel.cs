@@ -16,6 +16,11 @@ public class AssetGUIDRegeneratorPanel : IXYPanel
     // ── 状态 ──────────────────────────────────────────────────────────────
     private Vector2 _scroll;
 
+    // ── 选中项缓存（避免每帧 OnGUI 都查 AssetDatabase / 磁盘）────────────
+    private string[] _selGuidCache;
+    private string[] _selPathCache;
+    private bool[] _selIsDirCache;
+
     // ── 重绘回调 ──────────────────────────────────────────────────────────
     private readonly Action _repaint;
 
@@ -106,11 +111,14 @@ public class AssetGUIDRegeneratorPanel : IXYPanel
                         EditorStyles.miniLabel
                     );
                     EditorGUILayout.Space(2);
-                    foreach (var guid in selectedGUIDs)
+                    RefreshSelectionCache(selectedGUIDs);
+                    for (int i = 0; i < selectedGUIDs.Length; i++)
                     {
-                        var path = AssetDatabase.GUIDToAssetPath(guid);
-                        string icon = IsDirectory(path) ? "📁" : "📄";
-                        EditorGUILayout.LabelField($"  {icon} {path}", EditorStyles.miniLabel);
+                        string icon = _selIsDirCache[i] ? "📁" : "📄";
+                        EditorGUILayout.LabelField(
+                            $"  {icon} {_selPathCache[i]}",
+                            EditorStyles.miniLabel
+                        );
                     }
                 }
             }
@@ -196,6 +204,34 @@ public class AssetGUIDRegeneratorPanel : IXYPanel
     // ═══════════════════════════════════════════════════════════════════════
     //  辅助方法
     // ═══════════════════════════════════════════════════════════════════════
+
+    private void RefreshSelectionCache(string[] selectedGUIDs)
+    {
+        if (_selGuidCache != null && _selGuidCache.Length == selectedGUIDs.Length)
+        {
+            bool same = true;
+            for (int i = 0; i < selectedGUIDs.Length; i++)
+            {
+                if (_selGuidCache[i] != selectedGUIDs[i])
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if (same)
+                return;
+        }
+
+        _selGuidCache = (string[])selectedGUIDs.Clone();
+        _selPathCache = new string[selectedGUIDs.Length];
+        _selIsDirCache = new bool[selectedGUIDs.Length];
+        for (int i = 0; i < selectedGUIDs.Length; i++)
+        {
+            string path = AssetDatabase.GUIDToAssetPath(selectedGUIDs[i]);
+            _selPathCache[i] = path;
+            _selIsDirCache[i] = IsDirectory(path);
+        }
+    }
 
     private static bool IsSelectionValid(string[] guids)
     {

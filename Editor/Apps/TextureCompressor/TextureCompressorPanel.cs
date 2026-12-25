@@ -60,6 +60,13 @@ namespace Framework.XYEditor.TextureCompressor
         private string _jpegoptimPath;
         private string _ffmpegPath;
         private double _nextRepaint;
+        // 引擎可用性缓存（避免每帧 OnGUI 做 4 次 File.Exists）
+        private bool _enginesChecked;
+        private bool _oxipngReady;
+        private bool _pngquantReady;
+        private bool _jpegoptimReady;
+        private bool _ffmpegReady;
+        private double _nextEngineCheck;
 
         public TextureCompressorPanel(Action repaint)
         {
@@ -86,6 +93,7 @@ namespace Framework.XYEditor.TextureCompressor
             _pngquantPath = TextureCompressionService.ResolvePngquantPath();
             _jpegoptimPath = TextureCompressionService.ResolveJpegoptimPath();
             _ffmpegPath = TextureCompressionService.ResolveFfmpegPath();
+            _enginesChecked = false;
             _service = new TextureCompressionService(
                 _oxipngPath,
                 _pngquantPath,
@@ -153,10 +161,11 @@ namespace Framework.XYEditor.TextureCompressor
             );
 
             bool windowsEditor = Application.platform == RuntimePlatform.WindowsEditor;
-            bool oxipngReady = windowsEditor && !string.IsNullOrEmpty(_oxipngPath) && File.Exists(_oxipngPath);
-            bool pngquantReady = windowsEditor && !string.IsNullOrEmpty(_pngquantPath) && File.Exists(_pngquantPath);
-            bool jpegoptimReady = windowsEditor && !string.IsNullOrEmpty(_jpegoptimPath) && File.Exists(_jpegoptimPath);
-            bool ffmpegReady = windowsEditor && !string.IsNullOrEmpty(_ffmpegPath) && File.Exists(_ffmpegPath);
+            RefreshEngineAvailability(windowsEditor);
+            bool oxipngReady = _oxipngReady;
+            bool pngquantReady = _pngquantReady;
+            bool jpegoptimReady = _jpegoptimReady;
+            bool ffmpegReady = _ffmpegReady;
             if (!windowsEditor)
             {
                 EditorGUILayout.HelpBox(
@@ -220,6 +229,20 @@ namespace Framework.XYEditor.TextureCompressor
 
             DrawOutputs();
             EditorGUILayout.EndScrollView();
+        }
+
+        /// <summary>每 2 秒检查一次内置引擎文件是否存在（结果缓存，不在每帧 OnGUI 里做磁盘 I/O）。</summary>
+        private void RefreshEngineAvailability(bool windowsEditor)
+        {
+            double now = EditorApplication.timeSinceStartup;
+            if (_enginesChecked && now < _nextEngineCheck)
+                return;
+            _enginesChecked = true;
+            _nextEngineCheck = now + 2.0;
+            _oxipngReady = windowsEditor && !string.IsNullOrEmpty(_oxipngPath) && File.Exists(_oxipngPath);
+            _pngquantReady = windowsEditor && !string.IsNullOrEmpty(_pngquantPath) && File.Exists(_pngquantPath);
+            _jpegoptimReady = windowsEditor && !string.IsNullOrEmpty(_jpegoptimPath) && File.Exists(_jpegoptimPath);
+            _ffmpegReady = windowsEditor && !string.IsNullOrEmpty(_ffmpegPath) && File.Exists(_ffmpegPath);
         }
 
         private bool NeededEnginesReady(

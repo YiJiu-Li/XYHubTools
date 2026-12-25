@@ -10,10 +10,11 @@ namespace Framework.XYEditor
     /// <para>参考 Odin Inspector 的声明式设计理念：属性即配置，生命周期自动管理。</para>
     /// </summary>
     /// <typeparam name="TPanel">面板类型，需实现 <see cref="IXYPanel"/></typeparam>
-    public abstract class XYEditorToolBase<TPanel> : IXYEditorTool
+    public abstract class XYEditorToolBase<TPanel> : IXYEditorTool, IXYRepaintHostAware
         where TPanel : class, IXYPanel
     {
         private TPanel _panel;
+        private Action _repaintHost = () => { };
 
         // ── 子类必须实现的属性 ────────────────────────────────────────────
         public abstract string ToolName { get; }
@@ -28,10 +29,16 @@ namespace Framework.XYEditor
         /// </summary>
         protected abstract TPanel CreatePanel(Action repaint);
 
+        /// <summary>由宿主窗口（Hub / 浮动窗口）注入真正的重绘委托。</summary>
+        public void SetRepaintHost(Action repaint)
+        {
+            _repaintHost = repaint ?? (() => { });
+        }
+
         // ── 生命周期（自动管理）──────────────────────────────────────────
         public void OnEnable()
         {
-            _panel = CreatePanel(() => EditorWindow.focusedWindow?.Repaint());
+            _panel = CreatePanel(() => _repaintHost());
             _panel.Init();
         }
 
@@ -47,8 +54,14 @@ namespace Framework.XYEditor
                 OnEnable();
 
             GUILayout.BeginArea(rect);
-            _panel.Draw(rect.width);
-            GUILayout.EndArea();
+            try
+            {
+                _panel.Draw(rect.width);
+            }
+            finally
+            {
+                GUILayout.EndArea();
+            }
         }
     }
 }

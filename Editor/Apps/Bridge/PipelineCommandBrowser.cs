@@ -23,6 +23,14 @@ namespace Framework.XYEditor.Bridge
         private int _tag;
         private bool _expanded = true, _loading, _requested;
         private Vector2 _listScroll, _detailScroll;
+        // 过滤结果缓存（仅在搜索词 / 标签 / 命令列表变化时重算，避免每帧 Where().ToArray()）
+        private Entry[] _filtered = Array.Empty<Entry>();
+        private Entry[] _filteredSource;
+        private string _filteredQuery = "";
+        private int _filteredTag = -1;
+        private Entry _selectedEntry;
+        private Entry[] _selectedEntrySource;
+        private string _selectedEntryName;
 
         internal void Draw()
         {
@@ -47,10 +55,23 @@ namespace Framework.XYEditor.Bridge
                 return;
             }
             var query = _search.Trim();
-            var filtered = _commands.Where(c =>
-                (_tag == 0 || (c.tags ?? Array.Empty<string>()).Contains(_tags[_tag])) &&
-                (Contains(c.name, query) || Contains(c.description, query) || Contains(c.originalDescription, query) ||
-                 (c.tags ?? Array.Empty<string>()).Any(t => Contains(t, query)))).ToArray();
+            if (
+                _filteredSource != _commands
+                || _filteredTag != _tag
+                || _filteredQuery != query
+            )
+            {
+                _filteredSource = _commands;
+                _filteredTag = _tag;
+                _filteredQuery = query;
+                _filtered = _commands
+                    .Where(c =>
+                        (_tag == 0 || (c.tags ?? Array.Empty<string>()).Contains(_tags[_tag]))
+                        && (Contains(c.name, query) || Contains(c.description, query) || Contains(c.originalDescription, query)
+                            || (c.tags ?? Array.Empty<string>()).Any(t => Contains(t, query))))
+                    .ToArray();
+            }
+            var filtered = _filtered;
             GUILayout.Label("显示 " + filtered.Length + " / " + _commands.Length + "　·　功能说明已中文化", BridgeStyles.Muted);
             _listScroll = EditorGUILayout.BeginScrollView(_listScroll, GUILayout.Height(260));
             foreach (var c in filtered)
@@ -67,7 +88,15 @@ namespace Framework.XYEditor.Bridge
             }
             if (filtered.Length == 0) GUILayout.Label("没有匹配的命令。可搜索命令名、中英文功能说明或分类标签。", BridgeStyles.MutedWrap);
             EditorGUILayout.EndScrollView();
-            var selected = _commands.FirstOrDefault(c => c.name == _selected);
+            if (_selectedEntrySource != _commands || _selectedEntryName != _selected)
+            {
+                _selectedEntrySource = _commands;
+                _selectedEntryName = _selected;
+                _selectedEntry = _selected == null
+                    ? null
+                    : _commands.FirstOrDefault(c => c.name == _selected);
+            }
+            var selected = _selectedEntry;
             if (selected == null)
             {
                 GUILayout.Label("点击上方命令名称查看参数。", BridgeStyles.Muted);
@@ -123,8 +152,12 @@ namespace Framework.XYEditor.Bridge
             finally
             {
                 _loading = false;
-                foreach (var w in Resources.FindObjectsOfTypeAll<EditorWindow>())
-                    if (w.GetType().Namespace == "Framework.XYEditor") w.Repaint();
+                // 只重绘当前获得焦点的窗口，避免遍历所有 EditorWindow 触发全局重绘
+                EditorApplication.delayCall += () =>
+                {
+                    if (EditorWindow.focusedWindow != null)
+                        EditorWindow.focusedWindow.Repaint();
+                };
             }
         }
     }

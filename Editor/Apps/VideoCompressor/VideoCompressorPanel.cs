@@ -173,14 +173,27 @@ namespace Framework.XYEditor.VideoCompressor
             {
                 _ffmpegChecked = true;
                 _nextFfmpegCheck = now + 2.0;
+                _ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
                 _ffmpegAvailable =
                     !string.IsNullOrEmpty(_ffmpegPath) && File.Exists(_ffmpegPath);
             }
             bool ffmpegAvailable = _ffmpegAvailable;
-            EditorGUILayout.HelpBox(
-                ffmpegAvailable ? "内置 Windows FFmpeg：已就绪" : "未找到内置 FFmpeg：" + _ffmpegPath,
-                ffmpegAvailable ? MessageType.None : MessageType.Error
-            );
+            if (ffmpegAvailable)
+            {
+                EditorGUILayout.HelpBox("Windows FFmpeg：已就绪（" + _ffmpegPath + "）", MessageType.None);
+            }
+            else
+            {
+                FFmpegDownloader.DrawStatusOrDownloadBox(() =>
+                {
+                    _ffmpegChecked = false;
+                    _ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
+                    _service = new VideoCompressionService(_ffmpegPath);
+                    _repaint?.Invoke();
+                });
+                if (FFmpegDownloader.IsDownloading)
+                    _repaint?.Invoke();
+            }
 
             DrawSourceList();
             DrawParameters(ffmpegAvailable);

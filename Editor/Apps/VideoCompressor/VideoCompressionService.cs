@@ -27,7 +27,7 @@ namespace Framework.XYEditor.VideoCompressor
             string packageRoot = package != null && !string.IsNullOrEmpty(package.resolvedPath)
                 ? package.resolvedPath
                 : Path.Combine(Application.dataPath, "XYHubTools");
-            return Path.Combine(packageRoot, "FFmpeg~", "Windows", "ffmpeg.exe");
+            return FFmpegDownloader.ResolveExecutablePath(packageRoot);
         }
 
         public Task<VideoCompressionResult> CompressAsync(

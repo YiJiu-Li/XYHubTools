@@ -130,9 +130,17 @@ namespace Framework.XYEditor.AssetPipeline
                 result.ScannedTextures++;
 
                 long bytes = new FileInfo(disk).Length;
-                var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
-                int w = tex != null ? tex.width : 0;
-                int h = tex != null ? tex.height : 0;
+                int w = 0, h = 0;
+                var texImporter = AssetImporter.GetAtPath(path) as TextureImporter;
+                if (texImporter != null)
+                {
+                    texImporter.GetSourceTextureWidthAndHeight(out w, out h);
+                }
+                else
+                {
+                    var tex = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+                    if (tex != null) { w = tex.width; h = tex.height; }
+                }
                 bool overSize = bytes > maxTexBytes;
                 bool overDim = w > maxTexDim || h > maxTexDim;
 

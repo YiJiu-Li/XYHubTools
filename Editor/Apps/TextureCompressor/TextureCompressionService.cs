@@ -50,7 +50,7 @@ namespace Framework.XYEditor.TextureCompressor
 
         public static string ResolveFfmpegPath()
         {
-            return Path.Combine(ResolvePackageRoot(), "FFmpeg~", "Windows", "ffmpeg.exe");
+            return Framework.XYEditor.VideoCompressor.FFmpegDownloader.ResolveExecutablePath(ResolvePackageRoot());
         }
 
         public static string ResolveOxipngPath()

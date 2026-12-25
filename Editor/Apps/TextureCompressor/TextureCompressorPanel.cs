@@ -190,9 +190,21 @@ namespace Framework.XYEditor.TextureCompressor
                 if (!jpegoptimReady) missing.Add("jpegoptim：" + _jpegoptimPath);
                 if (!ffmpegReady) missing.Add("ffmpeg：" + _ffmpegPath);
                 EditorGUILayout.HelpBox(
-                    "未找到内置压缩引擎：" + string.Join("；", missing.ToArray()),
-                    MessageType.Error
+                    "未找到压缩引擎：" + string.Join("；", missing.ToArray()),
+                    oxipngReady && pngquantReady && jpegoptimReady ? MessageType.Warning : MessageType.Error
                 );
+                if (!ffmpegReady)
+                {
+                    Framework.XYEditor.VideoCompressor.FFmpegDownloader.DrawStatusOrDownloadBox(() =>
+                    {
+                        _enginesChecked = false;
+                        _ffmpegPath = TextureCompressionService.ResolveFfmpegPath();
+                        _service = new TextureCompressionService(_oxipngPath, _pngquantPath, _jpegoptimPath, _ffmpegPath);
+                        _repaint?.Invoke();
+                    });
+                    if (Framework.XYEditor.VideoCompressor.FFmpegDownloader.IsDownloading)
+                        _repaint?.Invoke();
+                }
             }
 
             DrawSourceList();

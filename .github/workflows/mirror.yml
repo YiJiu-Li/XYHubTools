@@ -1,0 +1,40 @@
+name: Mirror to Domestic Git
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push mirror to CNB / GitCode
+        env:
+          MIRROR_REPO_URL: ${{ secrets.MIRROR_REPO_URL }}
+          MIRROR_USER: ${{ secrets.MIRROR_USER }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: |
+          if [ -z "$MIRROR_REPO_URL" ] || [ -z "$MIRROR_TOKEN" ]; then
+            echo "MIRROR_REPO_URL 或 MIRROR_TOKEN 尚未配置，跳过本次镜像同步。"
+            echo "请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 中配置后手动触发或再次 push。"
+            exit 0
+          fi
+
+          USER_NAME="${MIRROR_USER:-cnb}"
+          AUTH_B64=$(printf '%s:%s' "$USER_NAME" "$MIRROR_TOKEN" | base64 -w 0)
+
+          git remote remove mirror 2>/dev/null || true
+          git remote add mirror "$MIRROR_REPO_URL"
+
+          git -c "http.extraHeader=Authorization: Basic $AUTH_B64" push mirror HEAD:refs/heads/main --force
+          git -c "http.extraHeader=Authorization: Basic $AUTH_B64" push mirror --tags --force
+          echo "Mirror sync completed."

@@ -537,6 +537,7 @@ namespace Framework.XYEditor.Bridge
 
             string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
             var guidPathCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var directDepsCache = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
             Func<string, string> resolveGuid = g =>
             {
                 if (string.IsNullOrEmpty(g)) return "";
@@ -546,6 +547,16 @@ namespace Framework.XYEditor.Bridge
                     guidPathCache[g] = resolved;
                 }
                 return resolved;
+            };
+            Func<string, string[]> getDirectDeps = assetPath =>
+            {
+                if (string.IsNullOrEmpty(assetPath)) return Array.Empty<string>();
+                if (!directDepsCache.TryGetValue(assetPath, out string[] deps))
+                {
+                    deps = AssetDatabase.GetDependencies(assetPath, false) ?? Array.Empty<string>();
+                    directDepsCache[assetPath] = deps;
+                }
+                return deps;
             };
 
             var docHeaderRegex = new Regex(@"^--- !u!(\d+) &(-?\d+)(?:\s+stripped)?[ \t]*$", RegexOptions.Compiled);
@@ -721,26 +732,39 @@ namespace Framework.XYEditor.Bridge
                     }
                 }
 
-                // 检查跨点位依赖（使用 AssetDatabase 递归依赖）
+                // 检查跨点位依赖（使用缓存的非递归直接依赖 BFS，最大深度 3，避免重复遍历全图）
                 if (!string.IsNullOrEmpty(owningModule))
                 {
                     var seenCross = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (string dep in AssetDatabase.GetDependencies(relPath, true))
+                    var visitedDeps = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { relPath };
+                    var queue = new Queue<(string path, int depth)>();
+                    queue.Enqueue((relPath, 0));
+
+                    while (queue.Count > 0 && crossRefs.Count < 20 && visitedDeps.Count < 1024)
                     {
-                        if (string.IsNullOrEmpty(dep) || dep == relPath || !dep.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
-                            continue;
-                        string depModule = ResolveOwningModule(dep, modules);
-                        if (!string.IsNullOrEmpty(depModule)
-                            && !string.Equals(depModule, owningModule, StringComparison.OrdinalIgnoreCase)
-                            && seenCross.Add(dep) && crossRefs.Count < 20)
+                        var (cur, depth) = queue.Dequeue();
+                        if (depth >= 3) continue;
+                        foreach (string dep in getDirectDeps(cur))
                         {
-                            crossRefs.Add(new CrossModuleRefFact
+                            if (string.IsNullOrEmpty(dep) || !dep.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            if (!visitedDeps.Add(dep))
+                                continue;
+                            string depModule = ResolveOwningModule(dep, modules);
+                            if (!string.IsNullOrEmpty(depModule)
+                                && !string.Equals(depModule, owningModule, StringComparison.OrdinalIgnoreCase)
+                                && seenCross.Add(dep) && crossRefs.Count < 20)
                             {
-                                guid = AssetDatabase.AssetPathToGUID(dep) ?? "",
-                                targetPath = dep,
-                                targetModule = depModule,
-                                line = 0,
-                            });
+                                crossRefs.Add(new CrossModuleRefFact
+                                {
+                                    guid = AssetDatabase.AssetPathToGUID(dep) ?? "",
+                                    targetPath = dep,
+                                    targetModule = depModule,
+                                    line = 0,
+                                });
+                            }
+                            if (depth + 1 < 3 && IsExpandableAssetPath(dep))
+                                queue.Enqueue((dep, depth + 1));
                         }
                     }
                 }
@@ -764,6 +788,14 @@ namespace Framework.XYEditor.Bridge
 
             facts.prefabs = result.ToArray();
             facts.prefabCount = result.Count;
+        }
+
+        private static bool IsExpandableAssetPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            return ext == ".prefab" || ext == ".mat" || ext == ".controller" || ext == ".anim"
+                || ext == ".overridecontroller" || ext == ".playable" || ext == ".asset";
         }
 
         private static string GetRelativeNodePath(Transform root, Transform node)
@@ -815,7 +847,7 @@ namespace Framework.XYEditor.Bridge
             facts.rokidScriptCount = result.Count;
         }
 
-        private static RokidScriptFact InspectRokidScript(string relPath, string sourceText)
+        internal static RokidScriptFact InspectRokidScript(string relPath, string sourceText)
         {
             string masked = StringOrCommentRegex.Replace(sourceText, m => Regex.Replace(m.Value, @"[^\n]", " "));
             string[] lines = masked.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');

@@ -36,6 +36,27 @@ namespace Framework.XYEditor.Audit
             _moduleFilter = EditorPrefs.GetString(PrefModule, "");
         }
 
+        public void RunForAssetPath(string assetPath)
+        {
+            if (string.IsNullOrEmpty(assetPath)) return;
+            _scopeIndex = 2; // rokid
+            EditorPrefs.SetInt(PrefScope, _scopeIndex);
+            if (assetPath.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+            {
+                _prefabFilter = assetPath;
+                _moduleFilter = Path.GetDirectoryName(assetPath)?.Replace('\\', '/') ?? "";
+            }
+            else
+            {
+                _prefabFilter = "";
+                _moduleFilter = AssetDatabase.IsValidFolder(assetPath)
+                    ? assetPath
+                    : (Path.GetDirectoryName(assetPath)?.Replace('\\', '/') ?? "");
+            }
+            EditorPrefs.SetString(PrefModule, _moduleFilter ?? "");
+            RunAudit();
+        }
+
         public void Cleanup()
         {
             EditorPrefs.SetInt(PrefScope, _scopeIndex);

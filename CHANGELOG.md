@@ -9,6 +9,11 @@
 
 ### 变更
 - **FFmpeg 按需下载（包体积减负）**：将 `FFmpeg~/`（约 234 MB 二进制文件）从仓库剥离，改为在「视频压缩」与「贴图压缩」面板按需从国内 CNB Release（GitHub Release 兜底）一键下载、校验 SHA256 并缓存至 `~/.xybridge/tools/ffmpeg/Windows/`，一次下载全工程共用。
+- **全工程 Prefab 体检性能优化**：`AuditService` 跨点位依赖排查改为缓存非递归直接依赖的广度优先遍历，避免重复展开全图。
+
+### 新增
+- **Project 窗口右键快捷入口**：在 `Assets/` 任意目录或 Prefab 上右键新增 `XY Tools / 体检此目录或 Prefab (Rokid)` 与 `XY Tools / 扫描此目录超标资产`。
+- **C# EditMode 回归测试 & 自动发版工作流**：新增 `XYHubToolsRegressionTests`（覆盖 Console 过滤、Rokid 宏检测、AI 修复上下文、资产预算格式化与 FFmpeg 路径解析）与 `.github/workflows/release.yml`（推送 `v*` 标签自动打包 `.tgz` 并发布 GitHub Release）。
 
 ## [2.11.0] - 2026-12-25
 

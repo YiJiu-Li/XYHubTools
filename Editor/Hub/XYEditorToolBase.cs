@@ -16,6 +16,8 @@ namespace Framework.XYEditor
         private TPanel _panel;
         private Action _repaintHost = () => { };
 
+        internal TPanel Panel => _panel;
+
         // ── 子类必须实现的属性 ────────────────────────────────────────────
         public abstract string ToolName { get; }
         public abstract string Category { get; }

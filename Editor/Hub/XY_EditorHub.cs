@@ -72,6 +72,22 @@ namespace Framework.XYEditor
             win.Show();
         }
 
+        public static TTool OpenAndSelectTool<TTool>() where TTool : class, IXYEditorTool
+        {
+            var win = GetWindow<XY_EditorHub>(false, "XY 编辑器工具集");
+            win.minSize = new Vector2(680, 480);
+            win.Show();
+            for (int i = 0; i < win._allTools.Count; i++)
+            {
+                if (win._allTools[i] is TTool matched)
+                {
+                    win.SelectTool(matched);
+                    return matched;
+                }
+            }
+            return null;
+        }
+
         // -- 生命周期 --------------------------------------------------------
         private void OnEnable()
         {

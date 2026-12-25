@@ -48,6 +48,16 @@ namespace Framework.XYEditor.AssetPipeline
             EditorApplication.update += DrainQueue;
         }
 
+        public void ScanForFolder(string assetPath)
+        {
+            if (string.IsNullOrEmpty(assetPath)) return;
+            _scanFolder = AssetDatabase.IsValidFolder(assetPath)
+                ? assetPath
+                : (Path.GetDirectoryName(assetPath)?.Replace('\\', '/') ?? "Assets");
+            EditorPrefs.SetString(PrefFolder, _scanFolder);
+            RunScan();
+        }
+
         public void Cleanup()
         {
             EditorApplication.update -= DrainQueue;

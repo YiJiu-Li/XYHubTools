@@ -16,7 +16,7 @@ namespace Framework.XYEditor.Bridge
         [Serializable] internal class Result
         {
             public bool ok = true, uniformSample;
-            public string path, view;
+            public string path, view, gameOrientation;
             public int width, height, graphics, matched, renderers, selectables;
             public List<Finding> findings = new List<Finding>();
             public List<string> limits = new List<string>();
@@ -88,7 +88,7 @@ namespace Framework.XYEditor.Bridge
         }
 
         // Read the existing GameView buffer without resizing, focusing or opening a window.
-        static Texture2D GameFrame()
+        internal static RenderTexture GameTarget()
         {
             var type = typeof(EditorWindow).Assembly.GetType("UnityEditor.GameView");
             var view = type == null ? null : Resources.FindObjectsOfTypeAll(type).FirstOrDefault();
@@ -100,17 +100,36 @@ namespace Framework.XYEditor.Bridge
                 rt = field?.GetValue(view) as RenderTexture;
             }
             if (!rt || !rt.IsCreated() || rt.width*(long)rt.height>16777216) return null;
+            return rt;
+        }
+
+        static Texture2D GameFrame()
+        {
+            var rt=GameTarget();
+            if (!rt) return null;
             var previous = RenderTexture.active;
+            RenderTexture upright = null;
             var tex = new Texture2D(rt.width,rt.height,TextureFormat.RGB24,false);
             try
             {
-                RenderTexture.active=rt;
+                // The GameView target is in GPU UV coordinates. Only normalize this
+                // buffer, never the independently rendered SceneView/camera fallback.
+                if (SystemInfo.graphicsUVStartsAtTop)
+                {
+                    upright = RenderTexture.GetTemporary(rt.width,rt.height,0,RenderTextureFormat.ARGB32);
+                    Graphics.Blit(rt,upright,new Vector2(1,-1),Vector2.up);
+                }
+                RenderTexture.active = upright ? upright : rt;
                 tex.ReadPixels(new Rect(0,0,rt.width,rt.height),0,0);
                 tex.Apply();
                 return tex;
             }
             catch { UnityEngine.Object.DestroyImmediate(tex); throw; }
-            finally { RenderTexture.active=previous; }
+            finally
+            {
+                RenderTexture.active=previous;
+                if (upright) RenderTexture.ReleaseTemporary(upright);
+            }
         }
 
         internal static string Capture(string json)
@@ -124,6 +143,7 @@ namespace Framework.XYEditor.Bridge
                 {
                     Inspect(report,q.target);
                     frame = GameFrame();
+                    if (frame) report.gameOrientation = "upright";
                     if (!frame && Camera.main)
                     {
                         frame = ScreenshotService.CaptureCamera(Camera.main,1280,720);

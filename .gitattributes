@@ -1,3 +1,5 @@
 # Patch hashes and patch application must be stable across Windows/Linux checkouts.
 Pipeline~/patches/*.patch text eol=lf
 Pipeline~/pipeline.tgz binary
+# Keep the installed single-file MCP fingerprint stable across Git and tarball installs.
+MCP~/xy_mcp_server.py text eol=lf

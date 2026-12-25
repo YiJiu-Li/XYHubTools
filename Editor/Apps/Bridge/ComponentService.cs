@@ -337,7 +337,8 @@ namespace Framework.XYEditor.Bridge
             public string projectPath;
             public string assetPath;
             public string prefabRoot, prefabComponent, prefabCursor, prefabSince;
-            public int prefabPageSize = -1;
+            public int prefabPageSize = -1, prefabDepth = -1;
+            public bool prefabDetails, prefabSummary;
             public bool prefabIncludeInactive = true;
         }
 
@@ -414,10 +415,12 @@ namespace Framework.XYEditor.Bridge
             public bool activeSelf, activeInPrefab;
             public int childCount, missingScripts;
             public string[] components;
+            public string valueHash, referenceHash, changedFields;
+            [NonSerialized] public Dictionary<string,string> Fields;
 
             public bool SameStructure(PrefabNode other)
             {
-                if (nodePath != other.nodePath || activeSelf != other.activeSelf ||
+                if (valueHash != other.valueHash || referenceHash != other.referenceHash || nodePath != other.nodePath || activeSelf != other.activeSelf ||
                     activeInPrefab != other.activeInPrefab || childCount != other.childCount ||
                     missingScripts != other.missingScripts || components.Length != other.components.Length)
                     return false;
@@ -434,6 +437,8 @@ namespace Framework.XYEditor.Bridge
             public int total, offset, returned;
             public bool truncated;
             public List<PrefabNode> nodes;
+            public int scanned, missing, inactive, omitted;
+            public string[] typeCounts;
             public string coverage = "Imported Prefab hierarchy by sibling index, activation and component types. " +
                                      "Excludes property values, scene overrides and runtime state.";
         }
@@ -468,11 +473,14 @@ namespace Framework.XYEditor.Bridge
             public List<PrefabNode> Result;
             public ContextPrefabRequest Query;
             public Hash128 Revision;
+            public int Missing, Inactive, Omitted;
+            public string[] Types;
             public double Access;
 
             public bool Matches(ContextPrefabRequest q) =>
                 Query.assetPath == q.assetPath && Query.prefabRoot == q.prefabRoot &&
-                Query.prefabComponent == q.prefabComponent && Query.prefabIncludeInactive == q.prefabIncludeInactive;
+                Query.prefabComponent == q.prefabComponent && Query.prefabIncludeInactive == q.prefabIncludeInactive &&
+                Query.prefabDepth == q.prefabDepth && Query.prefabDetails == q.prefabDetails && Query.prefabSummary == q.prefabSummary;
         }
 
         private static readonly List<PrefabBaseline> PrefabHistory = new List<PrefabBaseline>();
@@ -521,6 +529,31 @@ namespace Framework.XYEditor.Bridge
                     return JsonUtility.ToJson(error);
                 }
                 current.Result = prior == null ? current.Rows : DiffPrefabRows(prior.Rows, current.Rows);
+                if (q.prefabSummary)
+                {
+                    var types = new Dictionary<string,int>();
+                    var keys = new List<PrefabNode>();
+                    foreach (var row in current.Result)
+                    {
+                        current.Missing += row.missingScripts;
+                        if (!row.activeInPrefab) current.Inactive++;
+                        bool key = row.missingScripts>0 || row.indexPath=="@0" || row.change!="" ||
+                            row.indexPath.LastIndexOf('/')<=2;
+                        foreach (var name in row.components)
+                        {
+                            types.TryGetValue(name,out int n);
+                            types[name]=n+1;
+                            if (name.StartsWith("UnityEngine.UI.") || name.EndsWith("Source") ||
+                                name.EndsWith("Player") || !name.StartsWith("UnityEngine.")) key=true;
+                        }
+                        if (key) keys.Add(row);
+                    }
+                    current.Omitted=current.Result.Count-keys.Count;
+                    var typeList=new List<string>();
+                    foreach (var pair in types) typeList.Add(pair.Key+"="+pair.Value);
+                    current.Types=typeList.ToArray();
+                    current.Result=keys;
+                }
                 PrefabHistory.Sort((a, b) => a.Access.CompareTo(b.Access));
                 if (PrefabHistory.Count == 4) PrefabHistory.RemoveAt(0);
                 PrefabHistory.Add(current);
@@ -531,6 +564,13 @@ namespace Framework.XYEditor.Bridge
                 projectPath = project, assetPath = q.assetPath, snapshotId = current.Id, since = q.prefabSince ?? "",
                 offset = offset, total = rows.Count, returned = Math.Min(size, rows.Count - offset)
             };
+            page.scanned = rows.Count+current.Omitted;
+            page.missing = current.Missing;
+            page.inactive = current.Inactive;
+            page.omitted = current.Omitted;
+            page.typeCounts = current.Types;
+            if (q.prefabDetails) page.coverage="Imported serialized components and references. Excludes scene and runtime. Deltas compare sibling positions.";
+            if (q.prefabDepth>=0) page.coverage+=" Depth limited to "+q.prefabDepth+".";
             while (true)
             {
                 page.nodes = rows.GetRange(offset, page.returned);
@@ -561,6 +601,14 @@ namespace Framework.XYEditor.Bridge
                     old.Remove(row.indexPath);
                     if (row.SameStructure(previous)) continue;
                     copy.change = "modified";
+                    if (row.Fields!=null && previous.Fields!=null)
+                    {
+                        var names=new SortedSet<string>(row.Fields.Keys,StringComparer.Ordinal);
+                        names.UnionWith(previous.Fields.Keys);
+                        names.RemoveWhere(k=>row.Fields.TryGetValue(k,out var a) &&
+                            previous.Fields.TryGetValue(k,out var b) && a==b);
+                        copy.changedFields=string.Join(",",names);
+                    }
                 }
                 else copy.change = "added";
                 delta.Add(copy);
@@ -623,6 +671,8 @@ namespace Framework.XYEditor.Bridge
                     index += "/" + selected;
                 }
             }
+            if (q.prefabDepth < -1 || q.prefabDepth>128) throw new ArgumentException("Invalid depth");
+            int baseLength=index.Length, fieldBudget=50000;
             var todo = new Stack<(Transform node, string path, string index, bool ancestorsActive)>();
             todo.Push((root, path, index, ancestorsActive));
             int visited = 0, charBudget = 4 * 1024 * 1024 - path.Length - index.Length;
@@ -637,7 +687,10 @@ namespace Framework.XYEditor.Bridge
                 if (!active && !q.prefabIncludeInactive) continue;
                 if (++visited + todo.Count + node.childCount > MaxPrefabNodes || charBudget < 0)
                     throw new ArgumentException("Prefab scope too large. Request a smaller prefabRoot.");
-                for (int i = node.childCount - 1; i >= 0; --i)
+                int level=0;
+                for (int i=baseLength;i<item.index.Length;i++) if (item.index[i]=='/') level++;
+                bool expand=q.prefabDepth<0 || level<q.prefabDepth;
+                for (int i = node.childCount - 1; expand && i >= 0; --i)
                 {
                     var child = node.GetChild(i);
                     string childPath = item.path + "/" + PrefabSegment(child.name), childIndex = item.index + "/" + i;
@@ -664,13 +717,50 @@ namespace Framework.XYEditor.Bridge
                 foreach (var name in types)
                     if ((charBudget -= name.Length) < 0)
                         throw new ArgumentException("Prefab scope too large. Request a smaller prefabRoot.");
-                rows.Add(new PrefabNode
+                var row=new PrefabNode
                 {
                     nodePath = item.path, indexPath = item.index, activeSelf = self, activeInPrefab = active,
                     childCount = node.childCount, missingScripts = missing, components = types.ToArray(), change = ""
-                });
+                };
+                if (q.prefabDetails) Fingerprint(components,ref row,ref fieldBudget);
+                rows.Add(row);
             }
             return null;
+        }
+
+        // Only names and digests leave the Editor. Never export serialized values here.
+        static void Fingerprint(List<Component> components,ref PrefabNode row,ref int budget)
+        {
+            var values=new StringBuilder();
+            var references=new StringBuilder();
+            row.Fields=new Dictionary<string,string>();
+            int index=0;
+            foreach (var component in components)
+            {
+                if (!component) continue;
+                string key=(index++)+"."+component.GetType().Name+".";
+                using (var obj=new SerializedObject(component))
+                using (var it=obj.GetIterator())
+                {
+                    while (it.Next(true))
+                    {
+                        if (--budget<0) throw new ArgumentException("Detail budget exceeded; filter by root/component");
+                        string name=key+it.propertyPath;
+                        string value=it.contentHash.ToString();
+                        if (it.propertyType==SerializedPropertyType.ObjectReference)
+                        {
+                            var target=it.objectReferenceValue;
+                            value=target && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(target,out string guid,out long id)
+                                ? guid+":"+id : it.objectReferenceInstanceIDValue.ToString();
+                            references.Append(name).Append('=').Append(value).Append(';');
+                        }
+                        else values.Append(name).Append('=').Append(value).Append(';');
+                        row.Fields[name]=value;
+                    }
+                }
+            }
+            row.valueHash=Hash128.Compute(values.ToString()).ToString();
+            row.referenceHash=Hash128.Compute(references.ToString()).ToString();
         }
 
         internal static string GetPrefabStructure(string assetPath)

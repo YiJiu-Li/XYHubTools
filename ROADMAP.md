@@ -12,7 +12,7 @@
 
 ## 当前源码的验收边界（补充）
 
-旧表保留原决策。XY Hub Tools 2.10.0 配套 Python MCP 2.4.0、Editor Bridge 2.2.0 和 Agent 1.6.0。已接入异步生命周期检查、可选媒体观察、按需 Prefab 快照、索引复用与引用复核。离线用例、隔离 Unity 回归和现场验证分别记录。
+旧表保留原决策。XY Hub Tools 2.11.0 配套 Python MCP 2.6.0、Editor Bridge 2.2.0 和 Agent 1.8.0。采集策略、快照差异和异步截图已接入。已接入异步生命周期检查、可选媒体观察、按需 Prefab 快照、索引复用与引用复核。离线用例、隔离 Unity 回归和现场验证分别记录。
 
 下一步在实际工程核对 AVPro 事件覆盖和短会话采集情况，按设备实载 DLL、资源包指纹与真机日志补齐证据。参见[回归与待证项](Agent~/skills/xy-unity-agent/references/bridge-regressions.json)。
 

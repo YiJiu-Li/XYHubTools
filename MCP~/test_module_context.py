@@ -63,6 +63,42 @@ MonoBehaviour:
         p=self.p/f; p.parent.mkdir(exist_ok=True,parents=True); p.write_text(s,encoding="utf8")
     def find(self,mod="demo-a",**args):
         return json.loads(m.handle("unity_module_context",dict(projectPath=str(self.p),module=mod,**args)))
+    def test_focus_and_index_refresh(self):
+        self.assertEqual(set(self.find(focus="logic")["counts"]),{"entry","mounts","lifecycle","asyncRisks"})
+        self.assertIn("loaders",self.find(focus="media")["counts"])
+        self.assertFalse(self.find(focus="references",sections=["entry"])["ok"])
+        before=self.find(focus="references")
+        self.assertEqual(1,before["counts"]["reverseImpacts"])
+        self.assertEqual(before,self.find(focus="references"))
+        self.w(self.b+"/incoming.asset","changed")
+        self.assertEqual(0,self.find(focus="references")["counts"]["reverseImpacts"])
+        self.w(self.a+"/point.prefab.meta","guid: "+g3)
+        self.assertEqual(self.find(refreshIndex=True),self.find())
+
+    def test_frozen_budget(self):
+        original=self.find(mode="expand")
+        args=dict(mode="expand",maxChars=2048)
+        v=self.find(**args)
+        self.assertIn("nextPageCursor",v)
+        bad=self.find(mode="expand",maxChars=3000,pageCursor=v["nextPageCursor"])
+        self.assertFalse(bad["ok"])
+        seen={k:[] for k in original["evidence"]}
+        while True:
+            self.assertLessEqual(len(m._small(v)),2048)
+            for k,values in v["evidence"].items(): seen[k].extend(values)
+            if not v["nextPageCursor"]: break
+            v=self.find(**args,pageCursor=v["nextPageCursor"])
+        self.assertEqual(original["evidence"],seen)
+
+    def test_collect_schema_and_partial_failure(self):
+        args={"projectPath":str(self.p),"items":[{"kind":"component","target":"missing"}]}
+        with mock.patch.object(m,"_observe",return_value=json.dumps({"items":[{"error":"missing"}]})):
+            r=m.handle("unity_collect",args)
+            self.assertTrue(r.is_error)
+            self.assertEqual(json.loads(r)["failedIndices"],[0])
+        args["items"]*=17
+        self.assertTrue(m.handle("unity_collect",args).is_error)
+
     def test_summary_and_expand(self):
         s=self.find();self.assertEqual("resolved",s["status"]); self.assertEqual(self.a,s["modulePath"])
         self.assertTrue(s["readOnly"]);self.assertFalse(s["runtimeObserved"])

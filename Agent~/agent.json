@@ -1,7 +1,7 @@
 {
   "id": "xy-unity-agent",
   "name": "XY Unity 智能体",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "additionalSkills": ["xy-unity-shader"],
   "description": "通过 Codex 与 XY MCP 完成 Unity 点位开发、诊断和验证。",
   "files": [
@@ -15,6 +15,7 @@
     "references/uxr-gestures.md",
     "references/diagnostics-assets.md",
     "references/tools-verification.md",
+    "references/collection.md",
     "references/solution-design.md",
     "references/features/dual-hand-shooting.md",
     "references/features/dual-hand-shooting/DualHandShootingController.cs",

@@ -12,15 +12,19 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 > 不再需要 pywin32。** 升级说明见 [CHANGELOG](CHANGELOG.md)。
 
 
-## Bridge 2.10.0 使用说明
+## Bridge 2.11.0 使用说明
 
-配套使用 XY Hub Tools 2.10.0、Python MCP 2.4.0、Editor TCP 2.2.0 和 XY Unity Agent 1.6.0。重连后用 `unity_status` 查看工程、脚本来源和运行进程。工程独立脚本已匹配时，无需为消除信息提示覆盖共享安装。旧端缺少会话字段时会被拒绝。单步或批量属性写入限于编辑态场景对象。Git 或 TGZ 安装如需运行专用测试，在测试工程 `Packages/manifest.json` 顶层 `testables` 数组中加入 `com.yzj.xyhubtools`，保留其他项。
+配套使用 XY Hub Tools 2.11.0、Python MCP 2.6.0、Editor TCP 2.2.0 和 XY Unity Agent 1.8.0。重连后用 `unity_status` 查看工程、脚本来源和运行进程。工程独立脚本已匹配时，无需为消除信息提示覆盖共享安装。旧端缺少会话字段时会被拒绝。单步或批量属性写入限于编辑态场景对象。Git 或 TGZ 安装如需运行专用测试，在测试工程 `Packages/manifest.json` 顶层 `testables` 数组中加入 `com.yzj.xyhubtools`，保留其他项。
 
-同一工程身份贯穿 TCP 与 Pipeline；连接或域变化后旧计划失效，断线后结果未知不会自动重放。三个新增入口仍由同一个 `MCP~/xy_mcp_server.py` 提供，无新增 Python 模块依赖。
+同一工程身份贯穿 TCP 与 Pipeline；连接或域变化后旧计划失效，断线后结果未知不会自动重放。以下入口由同一个 `MCP~/xy_mcp_server.py` 提供，无新增 Python 模块依赖。
 
 | 入口 / 分组 | 何时使用 |
 |---|---|
-| `unity_module_context` / scene | 按需查看 `asyncRisks`、资源键与依赖。大型 Prefab 可分页读取、按子树筛选或查看结构变化。 |
+| `unity_module_context` / scene | 按任务传 `focus`，支持预制体摘要、子树、属性及引用差异和字符预算。 |
+| `unity_collect` / assets | 合并读取场景组件、预制体与素材预览。检查每项结果和失败序号。 |
+| `unity_find_assets` / assets | 按目录筛选，使用 `nextCursor` 续读。 |
+| `unity_asset_preview` / inspect | 等比缩略图、编号总览、隔离网格预览。 |
+| `unity_screenshot_to_file` / scene | 分档抓取 GameView，支持对象裁剪、活动 UI 编号和像素差异。详见[按任务采集](Agent~/skills/xy-unity-agent/references/collection.md)。 |
 | `unity_trace` / events | 读取显式业务探针和可选的组件观察。参考[媒体与会话接入](MCP~/Adapters/README.md)。 |
 | `unity_verify` / scene | 按已绑定工程与源码指纹请求编译检查；仅获准的专用 Editor 可显式运行四个隔离用例。 |
 
@@ -143,7 +147,7 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 ### 方法 3: 指定版本安装
 
 ```json
-"com.yzj.xyhubtools": "https://github.com/YiJiu-Li/XYHubTools.git#v2.10.0"
+"com.yzj.xyhubtools": "https://github.com/YiJiu-Li/XYHubTools.git#v2.11.0"
 ```
 
 ## 🚀 快速开始

@@ -1,21 +1,7 @@
-// ═══════════════════════════════════════════════════════════════
-//  AssetPreviewService — 资产缩略图
-//
-//  消息：type = "asset_preview"，message = 扁平 JSON：
-//      {"op":"get","path":"Assets/...","width":256}
-//  返回：{"ok":true,"path":"<绝对路径>.png","kind":"material", ...}
-//        首次调用材质/预制体时可能返回 {"ok":true,"pending":true}，
-//        客户端稍后重试即可（AssetPreview 是异步渲染的）。
-//
-//  为什么不用 PreviewRenderUtility：它走内置管线，在 URP 工程里渲染出来
-//  几乎全黑（实测球体只有一圈暗边）。AssetPreview 走的是项目当前 SRP，
-//  和 Project 窗口里看到的一致。
-// ═══════════════════════════════════════════════════════════════
-
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Text;
+using System.Linq;
 using UnityEditor;
 using UnityEngine;
 
@@ -23,175 +9,180 @@ namespace Framework.XYEditor.Bridge
 {
     public static class AssetPreviewService
     {
-        static string OutDir
+        internal static bool AssetPath(string path, bool folder=false)
         {
-            get
-            {
-                string root = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
-                return Path.Combine(root, "Library", "XYPreviews");
-            }
+            return !string.IsNullOrEmpty(path) && (path.StartsWith("Assets/",StringComparison.Ordinal) || (folder && path=="Assets"))
+                && !path.Contains("\\") && !path.Contains(":") && !path.Split('/').Any(x=>x=="" || x=="." || x=="..")
+                && (!folder || AssetDatabase.IsValidFolder(path));
         }
 
         public static string Execute(string json)
         {
-            Dictionary<string, object> a;
-            try { a = FlatJson.Parse(json ?? "{}"); }
-            catch (Exception ex) { return XyJ.Fail("参数不是合法 JSON: " + ex.Message); }
-
-            string op = XyJ.Str(a, "op").Trim().ToLowerInvariant();
             try
             {
-                switch (op)
+                var a=FlatJson.Parse(json);
+                switch (XyJ.Str(a,"op"))
                 {
-                    case "": case "get": return Get(a);
-                    case "batch": return Batch(a);
-                    default:
-                        return XyJ.Fail("未知 op: " + op + "（可用: get/batch）");
+                    case "get": case "": return Get(a,XyJ.Str(a,"path"));
+                    case "batch": return Batch(a,false);
+                    case "sheet": return Batch(a,true);
+                    case "model": return ModelPreview.Render(XyJ.Str(a,"path"),Mathf.Clamp(XyJ.Int(a,"width",512),64,1024));
+                    default: return XyJ.Fail("expected get/batch/sheet/model");
                 }
             }
-            catch (Exception ex)
-            {
-                return XyJ.Fail(op + " 失败: " + ex.Message);
-            }
+            catch(Exception e) { return XyJ.Fail(e.Message); }
         }
 
-        // ───────────── get ─────────────
+        static readonly Dictionary<string,(string reply,long size,long ticks)> Cache =
+            new Dictionary<string,(string,long,long)>();
 
-        static string Get(Dictionary<string, object> a)
+        static string Get(Dictionary<string,object> a,string input)
         {
-            string assetPath = XyJ.Str(a, "path").Replace('\\', '/').Trim();
-            if (string.IsNullOrEmpty(assetPath)) return XyJ.Fail("缺少 path");
-            if (!assetPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
-                return XyJ.Fail("path 必须以 Assets/ 开头: " + assetPath);
-
-            int w = Mathf.Clamp(XyJ.Int(a, "width", 256), 32, 1024);
-            int h = Mathf.Clamp(XyJ.Int(a, "height", w), 32, 1024);
-            bool transparent = XyJ.Bool(a, "transparent", false);
-            Color bg = transparent ? new Color(0.16f, 0.16f, 0.16f, 0f) : new Color(0.16f, 0.16f, 0.16f, 1f);
-
-            var asset = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(assetPath);
-            if (asset == null) return XyJ.Fail("资产不存在或无法加载: " + assetPath);
-
+            var path=input.Trim().Replace('\\','/');
+            if (!AssetPath(path)) return XyJ.Fail("Expected Assets/ path");
+            int w=Mathf.Clamp(XyJ.Int(a,"width",256),32,1024);
+            int h=Mathf.Clamp(XyJ.Int(a,"height",w),32,1024);
+            bool transparent=XyJ.Bool(a,"transparent",false);
+            string dir=Path.Combine(BridgeServer.ProjectRoot,"Library","XYPreviews");
+            Directory.CreateDirectory(dir);
+            if ((File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0) return XyJ.Fail("Linked preview folder");
+            string id=AssetDatabase.AssetPathToGUID(path,AssetPathToGUIDOptions.OnlyExistingAssets);
+            if (string.IsNullOrEmpty(id)) return XyJ.Fail("Missing asset: "+path);
+            var stamp=AssetDatabase.GetAssetDependencyHash(path);
+            string key=Hash128.Compute("v2/"+path+"/"+id+"/"+stamp+"/"+w+"/"+h+"/"+transparent+"/"+QualitySettings.activeColorSpace).ToString();
+            string file=Path.Combine(dir,"preview_"+key+".png");
+            var info=new FileInfo(file);
+            if (info.Exists && (info.Attributes&FileAttributes.ReparsePoint)!=0) return XyJ.Fail("Linked file");
+            if (stamp.isValid && Cache.TryGetValue(key,out var hit) && info.Exists &&
+                info.Length==hit.size && info.LastWriteTimeUtc.Ticks==hit.ticks)
+                return hit.reply;
+            var asset=AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(path);
+            if (!asset) return XyJ.Fail("Asset unavailable: "+path);
+            Texture source;
             string kind;
-            Texture source = null;
-
-            if (asset is Texture2D)
+            if (asset is Texture2D texture) { source=texture; kind="texture"; }
+            else if (asset is Sprite sprite) { source=sprite.texture; kind="sprite"; }
+            else if (asset is Material || asset is GameObject)
             {
-                kind = "texture";
-                source = asset as Texture2D;
+                source=AssetPreview.GetAssetPreview(asset);
+                kind=asset is Material ? "material" : "prefab";
             }
-            else if (asset is Sprite)
-            {
-                kind = "sprite";
-                source = (asset as Sprite).texture;
-            }
-            else if (asset is Material)
-            {
-                kind = "material";
-                source = AssetPreview.GetAssetPreview(asset);
-            }
-            else if (asset is GameObject)
-            {
-                kind = "prefab";
-                source = AssetPreview.GetAssetPreview(asset);
-            }
-            else
-            {
-                kind = "icon";
-                source = AssetPreview.GetMiniThumbnail(asset);
-            }
-
-            if (source == null)
-            {
-                // 异步预览还没生成，让客户端稍后重试
-                return "{\"ok\":true,\"pending\":true,\"assetPath\":" + XyJ.Q(assetPath) +
-                       ",\"kind\":" + XyJ.Q(kind) +
-                       ",\"hint\":" + XyJ.Q("预览还在生成，稍后重试即可") + "}";
-            }
-
-            var tex = Scale(source, w, h, bg);
-            if (tex == null) return XyJ.Fail("无法为该资产生成缩略图: " + assetPath);
-
+            else { source=AssetPreview.GetMiniThumbnail(asset); kind="icon"; }
+            string prefix="{\"ok\":true,\"assetPath\":"+XyJ.Q(path)+",\"kind\":"+XyJ.Q(kind);
+            if (!source) return prefix+",\"pending\":true}";
+            var tex=Scale(source,w,h,transparent,out int cw,out int ch);
             byte[] png;
-            try { png = tex.EncodeToPNG(); }
+            try { png=tex.EncodeToPNG(); }
             finally { UnityEngine.Object.DestroyImmediate(tex); }
-
-            if (png == null || png.Length == 0) return XyJ.Fail("PNG 编码失败");
-
-            Directory.CreateDirectory(OutDir);
-            string file = Path.Combine(OutDir, FileName(assetPath, w, h));
-            File.WriteAllBytes(file, png);
-
-            return "{\"ok\":true,\"pending\":false,\"path\":" + XyJ.Q(file) +
-                   ",\"assetPath\":" + XyJ.Q(assetPath) +
-                   ",\"kind\":" + XyJ.Q(kind) +
-                   ",\"width\":" + w + ",\"height\":" + h +
-                   ",\"sourceSize\":\"" + source.width + "x" + source.height + "\"" +
-                   ",\"bytes\":" + png.Length + "}";
-        }
-
-        // ───────────── batch ─────────────
-
-        static string Batch(Dictionary<string, object> a)
-        {
-            string list = XyJ.Str(a, "paths");
-            if (string.IsNullOrEmpty(list)) return XyJ.Fail("缺少 paths（逗号或换行分隔）");
-
-            var parts = list.Split(new[] { ',', '\n', ';' }, StringSplitOptions.RemoveEmptyEntries);
-            int max = Mathf.Clamp(XyJ.Int(a, "maxResults", 20), 1, 100);
-
-            var sb = new StringBuilder(512);
-            sb.Append("{\"ok\":true,\"items\":[");
-            int count = 0, pending = 0;
-            foreach (var raw in parts)
-            {
-                if (count >= max) break;
-                string p = raw.Trim();
-                if (p.Length == 0) continue;
-
-                var sub = new Dictionary<string, object>(a) { ["path"] = p, ["op"] = "get" };
-                var parsed = FlatJson.Parse(Get(sub));
-                if (XyJ.Bool(parsed, "pending", false)) { pending++; continue; }
-                if (!XyJ.Bool(parsed, "ok", false)) continue;
-
-                if (count > 0) sb.Append(',');
-                sb.Append("{\"assetPath\":").Append(XyJ.Q(p))
-                  .Append(",\"path\":").Append(XyJ.Q(XyJ.Str(parsed, "path")))
-                  .Append(",\"kind\":").Append(XyJ.Q(XyJ.Str(parsed, "kind"))).Append('}');
-                count++;
-            }
-            sb.Append("],\"count\":").Append(count).Append(",\"pending\":").Append(pending).Append('}');
-            return sb.ToString();
-        }
-
-        // ───────────── 缩放/采样 ─────────────
-
-        static Texture2D Scale(Texture src, int w, int h, Color bg)
-        {
-            if (src == null) return null;
-            var rt = RenderTexture.GetTemporary(w, h, 24, RenderTextureFormat.ARGB32);
-            var prev = RenderTexture.active;
+            string temp=file+"."+Guid.NewGuid().ToString("N");
             try
             {
-                RenderTexture.active = rt;
-                GL.Clear(true, true, bg);
-                Graphics.Blit(src, rt);
-                var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);
-                tex.ReadPixels(new Rect(0, 0, w, h), 0, 0);
-                tex.Apply();
-                return tex;
+                File.WriteAllBytes(temp,png);
+                if (File.Exists(file)) File.Replace(temp,file,null);
+                else File.Move(temp,file);
             }
-            finally
-            {
-                RenderTexture.active = prev;
-                RenderTexture.ReleaseTemporary(rt);
-            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+            string result=prefix+",\"pending\":false,\"path\":"+XyJ.Q(file)+",\"width\":"+w+",\"height\":"+h+
+                ",\"contentWidth\":"+cw+",\"contentHeight\":"+ch+",\"sourceSize\":\""+source.width+"x"+source.height+
+                "\",\"bytes\":"+png.Length+"}";
+            info.Refresh();
+            if (Cache.Count>=512) Cache.Remove(Cache.Keys.First());
+            Cache[key]=("{\"cached\":true,"+result.Substring(1),info.Length,info.LastWriteTimeUtc.Ticks);
+            return "{\"cached\":false,"+result.Substring(1);
         }
 
-        static string FileName(string assetPath, int w, int h)
+        static string Batch(Dictionary<string,object> a,bool sheet)
         {
-            string safe = assetPath.Replace("Assets/", "").Replace('/', '_').Replace('\\', '_').Replace(':', '_');
-            return safe + "_" + w + "x" + h + ".png";
+            var inputs=XyJ.Str(a,"paths").Split(',','\n',';').Select(p=>p.Trim()).Where(p=>p.Length!=0).ToArray();
+            if (inputs.Length==0) return XyJ.Fail("paths required");
+            int max=Mathf.Clamp(XyJ.Int(a,"maxResults",20),1,100);
+            int tile=Mathf.Clamp(XyJ.Int(a,"width",128),64,256);
+            int cols=Math.Min(4,Math.Min(inputs.Length,max));
+            int width=cols*tile,height=0;
+            byte[] pixels=null;
+            if (sheet)
+            {
+                max=Math.Min(max,32);
+                height=((Math.Min(inputs.Length,max)+cols-1)/cols)*(tile+18);
+                pixels=new byte[width*height*4];
+                a["width"]=a["height"]=tile;
+            }
+            var items=new List<string>();
+            int pending=0, failed=0;
+            foreach (string path in inputs.Take(max))
+            {
+                string value;
+                try { value=Get(a,path); }
+                catch(Exception ex) { value=XyJ.Fail(ex.Message); }
+                var item=FlatJson.Parse(value);
+                string status="ready";
+                if (!XyJ.Bool(item,"ok",false))
+                {
+                    status="failed";
+                    failed++;
+                    value="{\"assetPath\":"+XyJ.Q(path)+","+value.Substring(1);
+                }
+                else if (XyJ.Bool(item,"pending",false)) { status="pending"; pending++; }
+                int id=items.Count+1;
+                if (sheet)
+                {
+                    int x=items.Count%cols*tile,y=height-(items.Count/cols+1)*(tile+18);
+                    if (status=="ready")
+                    {
+                        var image=new Texture2D(2,2,TextureFormat.RGBA32,false);
+                        try
+                        {
+                            if (!image.LoadImage(File.ReadAllBytes(XyJ.Str(item,"path"))) || image.width!=tile || image.height!=tile)
+                                throw new IOException("Invalid preview");
+                            // LoadImage chooses its own native pixel format. Normalize channels and
+                            // composite transparent sprites on a neutral background for the contact sheet.
+                            var data=image.GetPixels32();
+                            for (int row=0;row<tile;row++)
+                            for (int col=0;col<tile;col++)
+                            {
+                                var c=data[row*tile+col];
+                                int index=((row+y)*width+x+col)*4;
+                                int bg=(255-c.a)*41;
+                                pixels[index]=(byte)((c.r*c.a+bg)/255);
+                                pixels[index+1]=(byte)((c.g*c.a+bg)/255);
+                                pixels[index+2]=(byte)((c.b*c.a+bg)/255);
+                                pixels[index+3]=255;
+                            }
+                            value="{\"assetPath\":"+XyJ.Q(path)+"}";
+                        }
+                        finally { UnityEngine.Object.DestroyImmediate(image); }
+                    }
+                    ReviewImages.Label(pixels,width,x,y+tile+16,id);
+                }
+                items.Add("{\"id\":"+id+",\"status\":"+XyJ.Q(status)+","+value.Substring(1));
+            }
+            string extra=sheet ? ",\"path\":"+XyJ.Q(ReviewImages.Write(Path.Combine(BridgeServer.ProjectRoot,
+                "Library","XYPreviews"),"sheet",ReviewImages.Png(pixels,width,height))) : "";
+            return "{\"ok\":"+XyJ.B(failed==0)+extra+",\"items\":["+string.Join(",",items)+
+                "],\"count\":"+(items.Count-pending-failed)+",\"pending\":"+pending+
+                ",\"failed\":"+failed+",\"requested\":"+inputs.Length+",\"truncated\":"+XyJ.B(items.Count<inputs.Length)+"}";
+        }
+
+        static Texture2D Scale(Texture src,int w,int h,bool transparent,out int cw,out int ch)
+        {
+            float factor=Mathf.Min((float)w/src.width,(float)h/src.height);
+            cw=Mathf.Clamp(Mathf.RoundToInt(src.width*factor),1,w);
+            ch=Mathf.Clamp(Mathf.RoundToInt(src.height*factor),1,h);
+            var rt=RenderTexture.GetTemporary(cw,ch,0,RenderTextureFormat.ARGB32);
+            var previous=RenderTexture.active;
+            Texture2D tex=null;
+            try
+            {
+                Graphics.Blit(src,rt);
+                RenderTexture.active=rt;
+                tex=new Texture2D(w,h,TextureFormat.RGBA32,false);
+                var bg=transparent ? Color.clear : new Color(.16f,.16f,.16f,1f);
+                if (cw!=w || ch!=h) tex.SetPixels32(Enumerable.Repeat((Color32)bg,w*h).ToArray());
+                tex.ReadPixels(new Rect(0,0,cw,ch),(w-cw)/2,(h-ch)/2,false);
+                return tex;
+            }
+            catch { if (tex) UnityEngine.Object.DestroyImmediate(tex); throw; }
+            finally { RenderTexture.active=previous; RenderTexture.ReleaseTemporary(rt); }
         }
     }
 }

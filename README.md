@@ -132,6 +132,8 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
    https://github.com/YiJiu-Li/XYHubTools.git
    ```
 
+> **国内免代理自动镜像说明**：本仓库已内置 [`.github/workflows/mirror.yml`](.github/workflows/mirror.yml)。在 GitHub 仓库 `Settings > Secrets and variables > Actions` 配置 `MIRROR_REPO_URL`（如 CNB `https://cnb.cool/<组织或个人>/XYHubTools.git` 或 GitCode 地址）、`MIRROR_TOKEN`（及可选 `MIRROR_USER`，默认 `cnb`）后，每次推送 `main` 或 `v*` 标签都会自动同步到国内仓库，团队 `manifest.json` 可直接改用国内镜像地址免 VPN 安装。
+
 ### 方法 2: 通过 manifest.json 安装
 
 在项目的 `Packages/manifest.json` 文件中，添加以下内容到 `dependencies` 部分：

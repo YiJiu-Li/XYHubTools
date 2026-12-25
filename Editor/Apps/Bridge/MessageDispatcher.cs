@@ -240,40 +240,8 @@ namespace Framework.XYEditor.Bridge
                         return YZJBridge.Ok(reqId, await tcs.Task);
                     }
                     case "find_assets":
-                    {
-                        var tcs = new TaskCompletionSource<string>();
-                        string filter = msg.message ?? "";
-                        YZJBridge.PostToMainThread(() =>
-                        {
-                            try
-                            {
-                                var guids = AssetDatabase.FindAssets(filter);
-                                var sb = new System.Text.StringBuilder();
-                                sb.Append("{\"count\":")
-                                    .Append(guids.Length)
-                                    .Append(",\"results\":[");
-                                int max = Math.Min(guids.Length, 100);
-                                for (int i = 0; i < max; i++)
-                                {
-                                    if (i > 0)
-                                        sb.Append(',');
-                                    string p = AssetDatabase.GUIDToAssetPath(guids[i]);
-                                    sb.Append("{\"guid\":\"")
-                                        .Append(guids[i])
-                                        .Append("\",\"path\":\"")
-                                        .Append(JsonEscape.String(p))
-                                        .Append("\"}");
-                                }
-                                sb.Append("]}");
-                                tcs.SetResult(sb.ToString());
-                            }
-                            catch (Exception ex)
-                            {
-                                tcs.SetException(ex);
-                            }
-                        });
-                        return YZJBridge.Ok(reqId, await tcs.Task);
-                    }
+                    case "find_assets_page":
+                        return await RunOnMain(reqId, () => AssetSearch.Read(msg.message, msg.type=="find_assets"));
                     // ═══════════════════════════════════════════════════
                     //  Scene
                     case "editor_snapshot":
@@ -423,6 +391,8 @@ namespace Framework.XYEditor.Bridge
                     case "screenshot_to_file":
                     {
                         var tcs = new TaskCompletionSource<string>();
+                        if (msg.message=="game|" || msg.message=="game")
+                            return YZJBridge.Ok(reqId, await FrameCapture.Read("{\"quality\":\"full\"}"));
                         // message 格式: "target|path"，target=game/scene, path=绝对或项目相对
                         var parts = (msg.message ?? "game|").Split('|');
                         string target = parts[0].Trim();
@@ -570,6 +540,10 @@ namespace Framework.XYEditor.Bridge
                         return await RunOnMain(reqId, () => PhysicsService.Execute(msg.message));
                     case "profiler":
                         return await RunOnMain(reqId, () => ProfilerService.Execute(msg.message));
+                    case "collect":
+                        return await RunOnMain(reqId, () => BridgeCollect.Read(msg.message));
+                    case "capture_frame":
+                        return YZJBridge.Ok(reqId, await FrameCapture.Read(msg.message));
                     case "asset_preview":
                         return await RunOnMain(reqId, () => AssetPreviewService.Execute(msg.message));
                     case "visual_review":

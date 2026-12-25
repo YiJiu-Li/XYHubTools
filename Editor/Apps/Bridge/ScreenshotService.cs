@@ -177,7 +177,7 @@ namespace Framework.XYEditor.Bridge
                     System.IO.Directory.CreateDirectory(dir);
                     path = System.IO.Path.Combine(
                         dir,
-                        "shot_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".png"
+                        "shot_" + Guid.NewGuid().ToString("N") + ".png"
                     );
                 }
                 System.IO.File.WriteAllBytes(path, png);

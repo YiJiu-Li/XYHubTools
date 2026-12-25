@@ -27,7 +27,7 @@ from contextlib import contextmanager
 import urllib.request, urllib.error, urllib.parse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SERVER_VERSION = "2.5.0"
+SERVER_VERSION = "2.6.0"
 with open(__file__, "rb") as _script_file:
     RUNNING_SCRIPT_SHA256 = hashlib.sha256(_script_file.read()).hexdigest()
 
@@ -1198,7 +1198,10 @@ ALL_TOOLS = [
         "description": "按名称/类型搜索资源（AssetDatabase.FindAssets 语法，如 t:Prefab Player）",
         "inputSchema": {
             "type": "object",
-            "properties": {"filter": {"type": "string"}},
+            "properties": {"filter": {"type": "string"},
+                "folder":{"type":"string","description":"限制在 Assets 子目录"},
+                "pageSize":{"type":"integer","minimum":1,"maximum":500},
+                "cursor":{"type":"string","description":"原条件及 nextCursor，过期后从头查"}},
             "required": ["filter"],
         },
     },
@@ -1277,10 +1280,17 @@ ALL_TOOLS = [
     },
     {
         "name": "unity_screenshot_to_file",
-        "description": "截取 Game/Scene 视图并直接写入磁盘 PNG（推荐；避免 base64 巨大 JSON）。参数: target|path，path 留空写到 项目根/TempScreenshots/shot_*.png",
+        "description": "Game 快照优先 spec=game| 配合 quality=standard，支持 UI 编号、局部裁剪、原图像素差异。传统 target|path 可截 Scene 或指定文件。",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "quality":{"type":"string","enum":["quick","standard","full"],"description":"GameView 等比限制长边 640/960/原图。使用 game| 自动命名"},
+                "target":{"type":"string","description":"裁剪到活动场景对象完整路径（UI 或 Renderer）"},
+                "annotate":{"type":"boolean","description":"在副本标注活动 UI 路径编号，不能与 target 同用"},
+                "baseline":{"type":"boolean","description":"保留当前原图作对比，至多 4 张/64MiB"},
+                "compareTo":{"type":"string","description":"同场景同尺寸 baseline ID，生成差异图和变化比例"},
+                "threshold":{"type":"integer","minimum":0,"maximum":255,"description":"任一 RGB 通道变化超过阈值计入，默认 12"},
+                "asyncReadback":{"type":"boolean","description":"异步 GPU 回读和后台编码，默认开启"},
                 "spec": {"type": "string", "description": "target|path，例如 'scene|' 或 'game|C:/shots/a.png'"}
             },
             "required": ["spec"],
@@ -1435,14 +1445,14 @@ ALL_TOOLS.extend([
     },
     {
         "name": "unity_asset_preview",
-        "description": "将材质、Prefab、贴图或图标渲染为 PNG，返回磁盘路径。op=get 用 path；batch 用 paths。预览异步生成时返回 pending=true，稍后重试。",
+        "description": "将材质、Prefab、贴图或图标渲染为 PNG，返回磁盘路径。op=get 用 path；batch 或编号总览 sheet 用 paths；model 用 path 隔离预览静态网格。预览异步生成时返回 pending=true，稍后重试。",
         "inputSchema": {"type": "object", "properties": {
-            "op": {"type": "string", "enum": ["get", "batch"]},
+            "op": {"type": "string", "enum": ["get", "batch", "sheet", "model"]},
             "path": {"type": "string", "description": "Assets/ 下的资源路径"},
             "paths": {"type": "string", "description": "逗号或换行分隔的资源路径"},
             "width": {"type": "integer", "minimum": 32, "maximum": 1024},
             "height": {"type": "integer", "minimum": 32, "maximum": 1024},
-            "transparent": {"type": "boolean"}, "maxResults": {"type": "integer"}
+            "transparent": {"type": "boolean"}, "maxResults": {"type": "integer","minimum":1,"maximum":100}
         }, "required": ["op"]}
     },
     {
@@ -3482,11 +3492,13 @@ _CTX_LITERAL = re.compile(r'\s*@?"([^"\\\r\n]{1,240})"\s*')
 _CTX_ARG = re.compile(r'\s*((?:\w+\s*\.\s*)?\w+)\s*')
 _CTX_MOUNT = re.compile(r"\bAddComponent\s*(?:<\s*([\w.]+)\s*>\s*\(|\(\s*typeof\s*\(\s*([\w.]+)|\()")
 _CTX_SCHEMA = {"name": "unity_module_context",
-    "description": "只读定位 Unity 模块/点位。默认摘要含源码定位；expand 按 sections 展开。离线证据不等于运行轨迹；不会因业务脚本运行时挂载而报 Prefab 缺失。",
+    "description": "只读定位 Unity 模块/点位。优先 focus=logic/media/references/prefab/ui 自动选范围，expand 按 sections 展开。离线证据不等于运行轨迹；不会因业务脚本运行时挂载而报 Prefab 缺失。",
     "inputSchema": {"type":"object", "additionalProperties":False, "required":["projectPath","module"],
       "properties":{"projectPath":{"type":"string","description":"本机 Unity 工程绝对路径"},
         "module":{"type":"string","description":"精确 Assets/... 模块目录、目录名、Ident 或 PoiCode。仅匹配四位数字后缀时只返回候选，需按完整路径重查。"},
         "mode":{"type":"string","enum":["summary","expand"],"default":"summary"},
+        "focus":{"type":"string","enum":["logic","media","references","prefab","ui"],"description":"按任务自动选择采集范围与阅读预算。prefab/ui 需精确模块路径和 prefabSnapshot。"},
+        "refreshIndex":{"type":"boolean","description":"忽略已有 GUID 与反向引用缓存，适用于外部同步或时间戳不可信的工程"},
         "sections":{"type":"array","minItems":1,"maxItems":len(_CTX_SECTIONS),
                     "items":{"type":"string","enum":list(_CTX_SECTIONS)}},
         "limit":{"type":"integer","minimum":1,"maximum":150,"default":40},
@@ -3495,6 +3507,11 @@ _CTX_SCHEMA = {"name": "unity_module_context",
             "description":"按方法指定资源键所在实参，从 1 开始。LoadVideo 默认取第 3 个，其余 Load* 默认取第 1 个。方法名可写 LoadAudio、Loader.LoadAudio、Util.Loader.LoadAudio，具体规则优先。",
             "items":{"type":"object","additionalProperties":False,"required":["method","argument"],
                      "properties":{"method":{"type":"string"},"argument":{"type":"integer","minimum":1,"maximum":16}}}},
+        "prefabFormat":{"type":"string","enum":["full","compact","summary"],"description":"summary 给出关键节点和全范围统计；compact 列式节点，types 为字典，以 indexPath 展开。"},
+        "prefabDepth":{"type":"integer","minimum":0,"maximum":128,"description":"从 prefabRoot 向下读取层数，0 仅读根"},
+        "prefabDetails":{"type":"boolean","description":"小范围跟踪序列化属性、引用指纹和变更字段，与 prefabSince 配合使用"},
+        "maxChars":{"type":"integer","minimum":2048,"maximum":131072,"description":"本次返回字符预算；先用 pageCursor 续读冻结分片，再翻 Prefab 页"},
+        "pageCursor":{"type":"string","maxLength":64,"description":"同参数续读 nextPageCursor，5 分钟有效"},
         "prefabSnapshot":{"type":"string","description":"同工程编辑器中模块内的精确 Assets/...prefab 资产路径。大型 Prefab 自动分页，其余可用 prefabPageSize 开启分页。"},
         "prefabOnly":{"type":"boolean","description":"仅请求快照，跳过工程静态扫描。需提供精确 Assets/... 模块目录和 prefabSnapshot，推荐翻页时使用。"},
         "prefabRoot":{"type":"string","description":"快照子树根，使用返回的 nodePath（含根名）或 indexPath（如 @0/2）。同名路径须用 indexPath。"},
@@ -3519,6 +3536,42 @@ def _ctx_local(root, rel):
     return path
 
 
+# Per-process bounded derived index. Never cache a "clean" verdict or skip inventory.
+from collections import OrderedDict
+_ctx_index = OrderedDict()
+_ctx_index_lock = threading.RLock()
+_ctx_weight = 0
+
+def _ctx_indexed(scan, path, head=False):
+    global _ctx_weight
+    key = (scan.root,path,head)
+    revision = scan.revisions.get(path)
+    cost = min(revision[0],220) if head and revision else (revision or (0,))[0]
+    with _ctx_index_lock:
+        hit = _ctx_index.get(key)
+        if not scan.refresh_index and revision and hit and hit[0] == revision and cost <= scan.remaining:
+            scan.remaining -= cost
+            _ctx_index.move_to_end(key)
+            return hit[1]
+    body = scan.read(path,220,head=True) if head else scan.read(path)
+    if body is None:
+        return None
+    if head:
+        match = re.search(r"^guid:\s*([a-fA-F0-9]{32})\s*$",body,re.M)
+        value = match[1].lower() if match else ""
+    else:
+        value = [(n,m[1].lower()) for n,line in enumerate(body.splitlines(),1) for m in _CTX_GUID.finditer(line)]
+    if revision:
+        weight = 1 if head else 1+len(value)
+        with _ctx_index_lock:
+            old = _ctx_index.pop(key,None)
+            _ctx_weight += weight - (old[2] if old else 0)
+            _ctx_index[key] = (revision,value,weight)
+            while _ctx_weight>160000 or len(_ctx_index)>60000:
+                _ctx_weight -= _ctx_index.popitem(last=False)[1][2]
+    return value
+
+
 class _CtxScan:
     def __init__(self, root):
         self.root, self.files, self.folders, self.notes = root, [], [], set()
@@ -3527,6 +3580,9 @@ class _CtxScan:
         self.counts = {s:0 for s in _CTX_SECTIONS}
         self.unreadable_configs = False
         self.loader_arguments = {}
+        self.revisions = {}
+        self.refresh_index = False
+        self.track_revisions = False
 
     def read(self, rel, cap=1024*1024, head=False):
         try:
@@ -3569,7 +3625,11 @@ class _CtxScan:
                             self.notes.add("linksExcluded: linked assets/directories are outside scope")
                             continue
                         if e.is_dir(follow_symlinks=False): children.append(rp)
-                        elif e.is_file(follow_symlinks=False): self.files.append(rp)
+                        elif e.is_file(follow_symlinks=False):
+                            self.files.append(rp)
+                            if self.track_revisions and (rp.endswith(".meta") or rp.lower().endswith(_CTX_SERIAL)):
+                                st = e.stat(follow_symlinks=False)
+                                self.revisions[rp] = (st.st_size,st.st_mtime_ns,st.st_ctime_ns,st.st_ino)
                     pending.extend(sorted(children, reverse=True))
             except (OSError, ValueError):
                 self.dir_complete = False
@@ -3885,10 +3945,9 @@ def _ctx_assets(scan, local, identity, sections):
             key=os.path.splitext(f.rsplit("/Resources/",1)[1])[0]
             resources.setdefault(key,[]).append(f)
         if need_graph and f.endswith(".meta"):
-            pre=scan.read(f, 220, head=True)
-            m=re.search(r"^guid:\s*([a-fA-F0-9]{32})\s*$", pre or "", re.M)
-            if m and (f[:-5] in file_set or f[:-5] in scan.folder_set): ids.setdefault(m[1].lower(),[]).append(f[:-5])
-            elif m: scan.notes.add("orphanOrUnindexedMeta: orphaned or out-of-scope assets are not resolved")
+            guid = _ctx_indexed(scan,f,True)
+            if guid and (f[:-5] in file_set or f[:-5] in scan.folder_set): ids.setdefault(guid,[]).append(f[:-5])
+            elif guid: scan.notes.add("orphanOrUnindexedMeta: orphaned or out-of-scope assets are not resolved")
     # Local source evidence takes priority over broad optional external scans.
     _ctx_scripts(scan,sorted(f for f in local if f.endswith(".cs") and "/Editor/" not in f),identity,resources,file_set)
     if not need_graph:
@@ -3928,21 +3987,17 @@ def _ctx_assets(scan, local, identity, sections):
     if need_reverse:
         for path in scan.files:
             if not serial(path) or _ctx_under(path,scan.target): continue
-            body=scan.read(path)
-            if body is None: continue
-            for n,line in enumerate(body.splitlines(),1):
-                for m in _CTX_GUID.finditer(line):
-                    g=m[1].lower()
-                    if g in local_ids:
-                        targets=ids[g]
-                        scan.add("reverseImpacts","incomingSerializedGuid" if len(targets)==1 else "ambiguousIncomingGuid",
-                                 path,n,targets[0] if len(targets)==1 else g,assetCandidates=targets[:20])
-                        if len(targets)==1 and _ctx_cross(scan,path):
-                            scan.add("crossPointRisks","incomingFromOtherModule",path,n,targets[0])
+            for n,g in _ctx_indexed(scan,path) or ():
+                if g in local_ids:
+                    targets=ids[g]
+                    scan.add("reverseImpacts","incomingSerializedGuid" if len(targets)==1 else "ambiguousIncomingGuid",
+                             path,n,targets[0] if len(targets)==1 else g,assetCandidates=targets[:20])
+                    if len(targets)==1 and _ctx_cross(scan,path):
+                        scan.add("crossPointRisks","incomingFromOtherModule",path,n,targets[0])
     return resources
 
 
-_PREFAB_OPTIONS = ("prefabRoot","prefabComponent","prefabIncludeInactive","prefabPageSize","prefabCursor","prefabSince")
+_PREFAB_OPTIONS = ("prefabDepth","prefabDetails","prefabFormat","prefabRoot","prefabComponent","prefabIncludeInactive","prefabPageSize","prefabCursor","prefabSince")
 
 
 def _ctx_prefab_failure(reason, code="prefabUnavailable"):
@@ -3980,6 +4035,7 @@ def _ctx_snapshot(root, module, rel, args):
             raise ValueError("Invalid " + key)
     if options:
         options.setdefault("prefabPageSize",128)
+        if options.pop("prefabFormat",None)=="summary": options["prefabSummary"]=True
     # The receiving editor independently verifies project identity in this SAME request.
     try:
         with UP._lock:
@@ -4017,7 +4073,13 @@ def _ctx_snapshot(root, module, rel, args):
                     or v.get("since","")!=options.get("prefabSince","")
                     or options.get("prefabCursor","")!=(v["snapshotId"]+":"+str(offset) if offset else "")):
                 raise ValueError("Invalid or mismatched Prefab page")
-            return dict(status="observed",kind="EditorPrefabAsset",assetPath=rel,
+            if (options.get("prefabDetails") or options.get("prefabSummary") or "prefabDepth" in options) and "scanned" not in v:
+                raise ValueError("Upgrade Editor Bridge to use detailed queries")
+            if not options.get("prefabDetails"):
+                for row in rows:
+                    for key in ("valueHash","referenceHash","changedFields"): row.pop(key,None)
+            summary=({k:v[k] for k in ("scanned","missing","inactive","omitted","typeCounts")} if options.get("prefabSummary") else {})
+            return dict(status="observed",kind="EditorPrefabAsset",assetPath=rel,**summary,
                         **{k:v[k] for k in ("nodes","offset","returned","total","snapshotId","nextCursor",
                                            "truncated","since","coverage") if k in v})
         if options:
@@ -4045,6 +4107,7 @@ def module_context_data(args):
     mode=args.get("mode","summary")
     sections=args.get("sections",list(_CTX_SECTIONS))
     scan=_CtxScan(root)
+    scan.refresh_index = args.get("refreshIndex",False)
     for item in args.get("loaderArguments", []):
         method = item["method"]
         if (len(method)>160 or not re.fullmatch(r"(?:[^\W\d]\w*\.){0,2}Load\w*",method)
@@ -4060,6 +4123,7 @@ def module_context_data(args):
                       modulePath=module, readOnly=True, runtimeObserved=False, sourceKind="prefabOnly",
                       unknowns=["static module evidence not requested"])
         return _ctx_attach_prefab(result, root, module, args)
+    scan.track_revisions = bool(set(sections) & {"dependencies","reverseImpacts","crossPointRisks"})
     scan.walk()
     if not scan.dir_complete: scan.notes.add("discoveryLimit: asset inventory incomplete")
     allowed=set(scan.folders); scan.folder_set=allowed
@@ -4143,9 +4207,129 @@ def module_context_data(args):
     return res
 
 
+def _small(value):
+    return json.dumps(value,ensure_ascii=False,separators=(",",":"))
+
+
+def _compact_prefab(p, details):
+    columns=["indexPath","name","activeSelf","activeInPrefab","childCount","missingScripts","types","change"]
+    if details:
+        columns.extend(["valueHash","referenceHash","changedFields"])
+    types={}
+    rows=[]
+    for row in p.pop("nodes"):
+        ids=[types.setdefault(name,len(types)) for name in row["components"]]
+        record=[row["indexPath"],row["nodePath"].rsplit("/",1)[-1],int(row["activeSelf"]),
+                int(row["activeInPrefab"]),row["childCount"],row["missingScripts"],ids,row["change"]]
+        if details:
+            record.extend(row.get(key,"") for key in columns[-3:])
+        rows.append(record)
+    p.update(columns=columns,types=list(types),rows=rows)
+
+
+# Pages are frozen slices of one response. Never rerun a query or mix Editor sessions.
+_budget_pages=OrderedDict()
+_budget_lock=threading.RLock()
+
+
+def _collection_options(args):
+    focus=args.get("focus")
+    if not focus: return args
+    query=dict(args)
+    query.setdefault("maxChars",8192)
+    if focus in ("prefab","ui"):
+        if not query.get("prefabSnapshot") or query.get("prefabOnly") is False or "sections" in query:
+            raise ValueError("Use prefabSnapshot and an exact directory without static sections for this focus")
+        query["prefabOnly"]=True
+        if focus=="ui": query.setdefault("prefabComponent","UnityEngine.UI.Image")
+        narrow=any(k in query for k in ("prefabRoot","prefabComponent","prefabDetails","prefabSince","prefabDepth"))
+        query.setdefault("prefabFormat","compact" if narrow else "summary")
+    else:
+        if query.get("prefabOnly"): raise ValueError("Static focus conflicts with prefabOnly")
+        groups={"logic":["entry","mounts","lifecycle","asyncRisks"],
+                "media":["entry","lifecycle","loaders","resources","asyncRisks"],
+                "references":["dependencies","reverseImpacts","crossPointRisks"]}
+        if focus=="references" and "sections" in query and not set(groups[focus]).issubset(query["sections"]):
+            raise ValueError("references requires all dependency and reverse impact sections")
+        query.setdefault("sections",groups[focus])
+    return query
+
+
+def _context_reply(args):
+    args=_collection_options(args)
+    limit=args.get("maxChars")
+    cursor=args.get("pageCursor")
+    if "prefabFormat" in args and not args.get("prefabSnapshot"):
+        raise ValueError("prefabFormat requires prefabSnapshot")
+    if not limit and not cursor and "prefabFormat" not in args:
+        return json.dumps(module_context_data(args),ensure_ascii=False)
+    key=_small(sorted((k,v) for k,v in args.items() if k!="pageCursor"))
+    if args.get("prefabSnapshot") and (limit or cursor):
+        key+=str(binding_snapshot(require_tcp=False))
+    if cursor:
+        with _budget_lock:
+            cached=_budget_pages.get(cursor)
+            if not cached or cached[0]!=key or time.monotonic()>cached[1]:
+                raise ValueError("Expired or mismatched pageCursor; restart the query")
+            return cached[2]
+    data=module_context_data(args)
+    p=data.get("editorPrefab",{})
+    if args.get("prefabFormat") in ("compact","summary") and "nodes" in p:
+        _compact_prefab(p,args.get("prefabDetails"))
+    full=_small(data)
+    if not limit or len(full)<=limit: return full
+    # Keep metadata and complete rows. Use the underlying prefabCursor only after the last slice.
+    rows=[]
+    sections=data.get("evidence",{})
+    for name,group in sections.items():
+        rows.extend((group,row) for row in group)
+        group.clear()
+    for field in ("nodes","rows"):
+        if field in p:
+            group=p[field]
+            rows.extend((group,row) for row in group)
+            group.clear()
+    underlying=p.pop("nextCursor",None)
+    token=uuid.uuid4().hex
+    pages=[]
+    data["slice"]={"offset":0,"count":0,"total":len(rows),"frozen":True}
+    data["nextPageCursor"]=token
+    if underlying is not None: p["nextCursor"]=""
+    used=len(_small(data))+96
+    base=used
+    for group,row in rows:
+        cost=len(_small(row))+1
+        if base+cost>limit: raise ValueError("Metadata or one row exceeds maxChars; increase budget or narrow filters")
+        if used+cost>limit:
+            pages.append((token,_small(data)))
+            if len(pages)>64: raise ValueError("Too many pages; narrow the query")
+            for g,_ in rows[data["slice"]["offset"]:data["slice"]["offset"]+data["slice"]["count"]]:
+                g.clear()
+            token=uuid.uuid4().hex
+            data["nextPageCursor"]=token
+            data["slice"]["offset"]+=data["slice"]["count"]
+            data["slice"]["count"]=0
+            used=base
+        group.append(row)
+        data["slice"]["count"]+=1
+        used+=cost
+    data["nextPageCursor"]=""
+    if underlying is not None: p["nextCursor"]=underlying
+    pages.append(("",_small(data)))
+    if any(len(s)>limit for _,s in pages): raise ValueError("Metadata exceeds maxChars; narrow the query")
+    with _budget_lock:
+        expiry=time.monotonic()+300
+        for expired in [k for k,v in _budget_pages.items() if v[1]<time.monotonic()]:
+            del _budget_pages[expired]
+        for (token,_),(_,s) in zip(pages,pages[1:]):
+            _budget_pages[token]=(key,expiry,s)
+        while len(_budget_pages)>128: _budget_pages.popitem(last=False)
+    return pages[0][1]
+
+
 def run_module_context(args):
     try:
-        return json.dumps(module_context_data(args),ensure_ascii=False)
+        return _context_reply(args)
     except (KeyError,OSError,ValueError,TypeError) as exc:
         return json.dumps({"ok":False,"status":"unknown","readOnly":True,"error":str(exc)},ensure_ascii=False)
 
@@ -4162,6 +4346,15 @@ def _workflow_schema(fields, *required):
     return {"type":"object","additionalProperties":False,
             "properties":{"projectPath":_PROJECT_FIELD, **fields},
             "required":["projectPath", *required]}
+
+
+ALL_TOOLS.append({"name":"unity_collect","description":"一次 TCP 批量读 Prefab、场景组件和素材预览，按输入顺序逐项检查。每项 kind=prefab/preview 使用 path，component 使用 target 和 component_type。",
+    "inputSchema":_workflow_schema({"items":{"type":"array","minItems":1,"maxItems":16,"items":{
+        "type":"object","additionalProperties":False,"required":["kind"],"properties":{
+        "kind":{"type":"string","enum":["prefab","preview","component"]},"path":_TEXT_FIELD,"target":_TEXT_FIELD,
+        "component_type":_TEXT_FIELD,"properties":{"type":"array","items":_TEXT_FIELD,"maxItems":32},
+        "prefabRoot":_TEXT_FIELD,"prefabComponent":_TEXT_FIELD,"prefabPageSize":{"type":"integer","minimum":1,"maximum":128},
+        "width":{"type":"integer","minimum":32,"maximum":512}}}}},"items")})
 
 
 def _workflow_root(args):
@@ -4432,15 +4625,70 @@ def _receipt(root,kind,key):
     return record[3]
 
 
+def _active_graphic_owner(target):
+    # VisualReview also inspects preview scenes. GameView renders the active game,
+    # so a matching Graphic in a prefab or preview alone cannot substantiate a capture.
+    graph = _editor_json("get_scene_graph",{"nameFilter":target.rsplit("/",1)[-1],
+                                             "activeOnly":True,"maxObjects":256})
+    matches = [row for row in graph.get("matches",[]) if row["path"]==target and row.get("active")]
+    if len(matches)==1 and not graph.get("truncated"):
+        return matches[0].get("instanceId")
+    return None
+
+
+def _legacy_game_capture(data):
+    # Pre-fix editors read the raw GPU surface. Pipeline blits with the correct
+    # device UV origin and refreshes the Game tab. Never overwrite the raw PNG.
+    root = bound_project_path()
+    raw = data["path"]
+    if not root or not re.fullmatch(r"qa_[0-9a-f]{32}\.png",os.path.basename(raw)):
+        raise ValueError("unrecognized GameView output")
+    directory = _ctx_local(root,"TempScreenshots")
+    if not _same_project(directory,os.path.dirname(raw)):
+        raise ValueError("unexpected screenshot directory")
+    output = os.path.join(directory,"qa_"+uuid.uuid4().hex+".png")
+    width,height = data["width"],data["height"]
+    if not (0<width<=4096 and 0<height<=4096): raise ValueError("unsupported capture size")
+    request = {"width":width,"height":height,"source":"screen","output-path":output}
+    shot = _verify_object("capture game_view",request)
+    if (shot.get("source")!="screen" or shot.get("encoding")!="png" or
+            (shot.get("width"),shot.get("height"))!=(width,height) or
+            os.path.normcase(shot.get("savedPath",""))!=os.path.normcase(output) or
+            not os.path.isfile(output) or os.path.getsize(output)!=shot.get("bytes")):
+        raise ValueError("missing or inconsistent screen capture")
+    data.update(rawPath=raw,path=output,gameOrientation="upright",captureSource="pipeline_screen")
+
+
 def _visual_data(args):
     view = args.get("view","game")
-    if view=="scene" and args.get("target"): raise ValueError("UI target requires game view")
-    data = _editor_json("visual_review",{"view":view,"target":args.get("target","")})
-    data["captureComplete"] = bool(data.get("path") and data["view"]==view and not data["uniformSample"])
-    data["status"] = ("review" if data["findings"] else "incomplete" if
-        not data.get("path") or data["view"]!=view or data["uniformSample"] or
-        (view=="game" and (not data["matched"] or any("budget" in s for s in data["limits"])))
-        else "sampled")
+    target = args.get("target","")
+    if view=="scene" and target: raise ValueError("UI target requires game view")
+    before = _active_graphic_owner(target) if target else None
+    data = _editor_json("visual_review",{"view":view,"target":target})
+    valid = bool(data.get("path") and data["view"]==view and not data["uniformSample"])
+    if valid and view=="game" and data.get("matched") and data.get("gameOrientation")!="upright":
+        try:
+            _legacy_game_capture(data)
+        except (ValueError,RuntimeError,OSError,KeyError,TypeError) as exc:
+            data["limits"].append("GameView orientation unverified: "+str(exc)[:180])
+            valid = False
+    if view=="game":
+        if target:
+            after = _active_graphic_owner(target)
+            same = bool(before and before==after and data["matched"]==1)
+            data["targetInActiveScene"] = same
+            if not same:
+                data["limits"].append("target absent, ambiguous or changed in active scene; layout evidence only")
+                valid = False
+            else:
+                data["targetInstanceId"] = before
+        elif valid and data.get("matched"):
+            graph = _editor_json("get_scene_graph",{"componentFilter":"CanvasRenderer","activeOnly":True,"maxObjects":1})
+            valid = bool(graph.get("matches"))
+        if not data.get("matched") or any("budget" in s for s in data.get("limits",[])):
+            valid = False
+    data["captureComplete"] = valid
+    data["status"] = "review" if data["findings"] else ("sampled" if valid else "incomplete")
     return data
 
 
@@ -4656,7 +4904,7 @@ def _acceptance(root,args):
 
 
 ALL_TOOLS.extend([
-    {"name": "unity_visual_qa","description":"自动截图到工程 TempScreenshots，检查 Game UI 布局、透明和射线遮挡候选。scene 仅取景。",
+    {"name": "unity_visual_qa","description":"截图到 TempScreenshots。传完整 target 路径核对截图前后活动场景中的同一控件。预览对象只提供布局证据，需另看实际画面。",
      "inputSchema":_workflow_schema({"view":_VIEW,"target":_TEXT_FIELD})},
     {"name": "unity_reproduce","description":"根据问题生成步骤，before 自动采样，after 按同一 baseline 重跑断言。不会触发业务交互。",
      "inputSchema":_workflow_schema({"mode":{"type":"string","enum":["plan","before","after"]},
@@ -5060,6 +5308,7 @@ TOOL_GROUPS = {
         "unity_pipeline_job",
     ],
     "assets": [  # 资源管理 — 6 tools
+        "unity_collect",
         "unity_select_asset",
         "unity_find_assets",
         "unity_import_assets",
@@ -5107,6 +5356,8 @@ TOOL_PRESETS = {
         "unity_clear_console",
         "unity_audit_module",
         "unity_module_context",
+        "unity_collect",
+        "unity_asset_preview",
         "unity_batch",
         "unity_execute_code",
         "unity_get_scene_graph",
@@ -5232,6 +5483,15 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
     # 避免每次工具调用都断开重连（重连要扫实例目录 + 暖场 ping，最多 5s）。
     # 需要强制本次调用后关闭连接时显式传 True。
     try:
+        if name == "unity_collect":
+            root = _workflow_root(args)
+            response=_observe(root, lambda: _unity_call("collect",json.dumps(args,ensure_ascii=False),timeout_s=30)["message"])
+            data=json.loads(response)
+            if "items" not in data: return response
+            rows=data["items"]
+            if len(rows)!=len(args["items"]): raise ValueError("Incomplete collection")
+            failures=[i for i,row in enumerate(rows) if row.get("error") or row.get("ok") is False]
+            return _small(dict(ok=not failures,failedIndices=failures,items=rows))
         if name in _WORKFLOWS:
             try:
                 result = _WORKFLOWS[name](_workflow_root(args), args)
@@ -5307,7 +5567,9 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
             r = _unity_call("get_selection")
             return f"当前选中:\n{r.get('message', r)}"
         elif name == "unity_find_assets":
-            r = _unity_call("find_assets", args["filter"])
+            r = (_unity_call("find_assets_page",json.dumps(args,ensure_ascii=False))
+                 if any(k in args for k in ("folder","pageSize","cursor"))
+                 else _unity_call("find_assets", args["filter"]))
             return f"{r.get('message', r)}"
         elif name == "unity_get_scene_graph":
             has_filter = any(k in args for k in ("root_path", "name_filter", "component_filter", "active_only", "max_objects"))
@@ -5339,6 +5601,9 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
             return f"❌ {r.get('error', m)}"
         elif name == "unity_screenshot_to_file":
             spec = args.get("spec", "game|")
+            if set(args)-{"spec"}:
+                if spec!="game|": raise ValueError("Advanced capture requires game|")
+                return _unity_call("capture_frame",json.dumps(args,ensure_ascii=False),timeout_s=20)["message"]
             r = _unity_call("screenshot_to_file", spec)
             return f"{r.get('message', r)}"
         elif name == "unity_subscribe":

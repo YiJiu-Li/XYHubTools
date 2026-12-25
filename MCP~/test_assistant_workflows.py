@@ -212,3 +212,43 @@ class AcceptanceTests(ProjectTest):
             self.assertEqual("failed",m._run_check(spec)["status"])
             frame["matched"]=2
             self.assertEqual("review",m._run_check(spec)["status"])
+
+    def test_game_capture_requires_the_same_live_target(self):
+        spec={"view":"game","target":"Canvas/Progress"}
+        frame=dict(view="game",gameOrientation="upright",matched=1,path="frame.png",uniformSample=False,findings=[],limits=[])
+        def graph(instance):
+            return {"matches":[{"instanceId":instance,"path":"Canvas/Progress","active":True}],"truncated":False}
+        for before,after,expected in [(graph(1),graph(1),True),(graph(1),graph(2),False),
+                                      ({"matches":[]},{"matches":[]},False)]:
+            with patch.object(m,"_editor_json",side_effect=[before,dict(frame,limits=[]),after]):
+                reply=m._visual_data(spec)
+            self.assertEqual(expected,reply["captureComplete"])
+            self.assertEqual("sampled" if expected else "incomplete",reply["status"])
+
+    def test_empty_game_background_is_not_ui_evidence(self):
+        frame=dict(view="game",matched=0,path="frame.png",uniformSample=False,findings=[],limits=[])
+        with patch.object(m,"_editor_json",return_value=frame):
+            self.assertFalse(m._visual_data({})["captureComplete"])
+
+    def test_legacy_screen_capture_requires_verified_output(self):
+        directory=self.project/"TempScreenshots"
+        directory.mkdir()
+        raw=directory/("qa_"+"a"*32+".png")
+        raw.write_bytes(b"old")
+        data={"path":str(raw),"width":900,"height":600}
+        def pipeline(command,args):
+            self.assertEqual(command,"capture game_view")
+            self.assertEqual("screen",args["source"])
+            path=Path(args["output-path"])
+            self.assertEqual(directory,path.parent)
+            path.write_bytes(b"new")
+            return dict(source="screen",encoding="png",width=900,height=600,savedPath=str(path),bytes=3)
+        with patch.object(m,"bound_project_path",return_value=str(self.project)):
+            with patch.object(m,"_verify_object",return_value={"source":"camera"}):
+                with self.assertRaises(ValueError):
+                    m._legacy_game_capture(data)
+            with patch.object(m,"_verify_object",side_effect=pipeline):
+                m._legacy_game_capture(data)
+        self.assertEqual(b"old",raw.read_bytes())
+        self.assertEqual(b"new",Path(data["path"]).read_bytes())
+        self.assertEqual("upright",data["gameOrientation"])

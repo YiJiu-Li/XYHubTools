@@ -536,6 +536,23 @@ namespace Framework.XYEditor.Bridge
             }
 
             string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            var guidPathCache = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Func<string, string> resolveGuid = g =>
+            {
+                if (string.IsNullOrEmpty(g)) return "";
+                if (!guidPathCache.TryGetValue(g, out string resolved))
+                {
+                    resolved = AssetDatabase.GUIDToAssetPath(g) ?? "";
+                    guidPathCache[g] = resolved;
+                }
+                return resolved;
+            };
+
+            var docHeaderRegex = new Regex(@"^--- !u!(\d+) &(-?\d+)(?:\s+stripped)?[ \t]*$", RegexOptions.Compiled);
+            var goNameRegex = new Regex(@"^  m_Name:\s*(.*?)\s*$", RegexOptions.Compiled);
+            var mbGoRegex = new Regex(@"^  m_GameObject:\s*\{fileID:\s*(-?\d+)", RegexOptions.Compiled);
+            var mbScriptRegex = new Regex(@"^  m_Script:\s*\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]{32}))?", RegexOptions.Compiled);
+
             var result = new List<PrefabFact>(candidates.Count);
             foreach (string relPath in candidates)
             {
@@ -547,57 +564,164 @@ namespace Framework.XYEditor.Bridge
                 int nodeCount = 0;
                 int nestedCount = 0;
 
-                GameObject root = null;
+                string diskPath = Path.Combine(projectRoot, relPath);
+                bool parsedFromYaml = false;
                 try
                 {
-                    root = PrefabUtility.LoadPrefabContents(relPath);
-                    if (root == null) throw new IOException("无法加载 Prefab");
+                    if (File.Exists(diskPath) && new FileInfo(diskPath).Length <= 16 * 1024 * 1024)
                     {
-                        var transforms = root.GetComponentsInChildren<Transform>(true);
-                        nodeCount = transforms.Length;
-                        foreach (var tr in transforms)
+                        string[] lines = File.ReadAllLines(diskPath);
+                        bool isBinary = Array.Exists(lines, line => line.IndexOf('\0') >= 0);
+                        if (!isBinary)
                         {
-                            var go = tr.gameObject;
-                            if (go != root && PrefabUtility.IsAnyPrefabInstanceRoot(go))
-                                nestedCount++;
+                            parsedFromYaml = true;
+                            var goNames = new Dictionary<string, string>(StringComparer.Ordinal);
+                            var docs = new List<(int start, string kind, string fid)>();
+                            var seenDangling = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                            var comps = go.GetComponents<Component>();
-                            foreach (var comp in comps)
+                            for (int i = 0; i < lines.Length; i++)
                             {
-                                if (comp == null)
+                                string line = lines[i];
+                                var hm = docHeaderRegex.Match(line);
+                                if (hm.Success)
+                                    docs.Add((i, hm.Groups[1].Value, hm.Groups[2].Value));
+
+                                foreach (Match m in GuidRefRegex.Matches(line))
                                 {
-                                    if (missingNodes.Count < 20)
-                                        missingNodes.Add(GetRelativeNodePath(root.transform, tr));
-                                    continue;
+                                    string g = m.Groups[1].Value.ToLowerInvariant();
+                                    if (g.StartsWith("0000000000000000", StringComparison.Ordinal)) continue;
+                                    if (string.IsNullOrEmpty(resolveGuid(g)) && seenDangling.Add(g) && danglingRefs.Count < 20)
+                                        danglingRefs.Add(new DanglingRefFact { guid = g, line = i + 1 });
                                 }
-                                var mb = comp as MonoBehaviour;
-                                if (mb == null) continue;
-                                var monoScript = MonoScript.FromMonoBehaviour(mb);
-                                string scriptPath = monoScript != null ? AssetDatabase.GetAssetPath(monoScript) : "";
-                                if (IsBusinessScriptPath(scriptPath) && businessScripts.Count < 20)
+                            }
+
+                            for (int d = 0; d < docs.Count; d++)
+                            {
+                                int end = d + 1 < docs.Count ? docs[d + 1].start : lines.Length;
+                                string kind = docs[d].kind;
+                                if (kind == "1001")
                                 {
-                                    businessScripts.Add(new BusinessScriptFact
+                                    nestedCount++;
+                                }
+                                else if (kind == "1")
+                                {
+                                    nodeCount++;
+                                    for (int j = docs[d].start + 1; j < end; j++)
                                     {
-                                        node = GetRelativeNodePath(root.transform, tr),
-                                        script = scriptPath,
-                                        line = 0,
-                                    });
+                                        var nm = goNameRegex.Match(lines[j]);
+                                        if (nm.Success) { goNames[docs[d].fid] = nm.Groups[1].Value; break; }
+                                    }
+                                }
+                            }
+
+                            for (int d = 0; d < docs.Count; d++)
+                            {
+                                if (docs[d].kind != "114") continue;
+                                int end = d + 1 < docs.Count ? docs[d + 1].start : lines.Length;
+                                string goFid = null, scriptFid = null, scriptGuid = null;
+                                int scriptLine = docs[d].start + 1;
+                                for (int j = docs[d].start + 1; j < end; j++)
+                                {
+                                    if (goFid == null)
+                                    {
+                                        var mg = mbGoRegex.Match(lines[j]);
+                                        if (mg.Success) goFid = mg.Groups[1].Value;
+                                    }
+                                    if (scriptFid == null)
+                                    {
+                                        var ms = mbScriptRegex.Match(lines[j]);
+                                        if (ms.Success)
+                                        {
+                                            scriptFid = ms.Groups[1].Value;
+                                            scriptGuid = ms.Groups[2].Success ? ms.Groups[2].Value.ToLowerInvariant() : null;
+                                            scriptLine = j + 1;
+                                        }
+                                    }
+                                }
+                                string nodeName = (goFid != null && goNames.TryGetValue(goFid, out string gn)) ? gn : "(PrefabInstance/Root)";
+                                if (scriptFid == "0" || (scriptFid != null && string.IsNullOrEmpty(scriptGuid)))
+                                {
+                                    if (missingNodes.Count < 20) missingNodes.Add(nodeName);
+                                }
+                                else if (!string.IsNullOrEmpty(scriptGuid) && !scriptGuid.StartsWith("0000000000000000", StringComparison.Ordinal))
+                                {
+                                    string scriptPath = resolveGuid(scriptGuid);
+                                    if (string.IsNullOrEmpty(scriptPath))
+                                    {
+                                        if (missingNodes.Count < 20) missingNodes.Add(nodeName);
+                                    }
+                                    else if (IsBusinessScriptPath(scriptPath) && businessScripts.Count < 20)
+                                    {
+                                        businessScripts.Add(new BusinessScriptFact { node = nodeName, script = scriptPath, line = scriptLine });
+                                    }
                                 }
                             }
                         }
                     }
+                    else
+                    {
+                        warnings.Add("无法扫描文本内容，Prefab 超过 16 MiB 或不存在 " + relPath);
+                    }
                 }
                 catch (Exception ex)
                 {
-                    warnings.Add("检查 Prefab 失败 " + relPath + ": " + ex.Message);
-                    continue;
-                }
-                finally
-                {
-                    if (root != null) PrefabUtility.UnloadPrefabContents(root);
+                    warnings.Add("解析 Prefab 文本失败 " + relPath + ": " + ex.Message);
                 }
 
-                // 检查跨点位依赖（使用 AssetDatabase 递归依赖）与文本中的悬空 GUID
+                // 仅当为二进制序列化 Prefab 时才回退到 LoadPrefabContents
+                if (!parsedFromYaml)
+                {
+                    GameObject root = null;
+                    try
+                    {
+                        root = PrefabUtility.LoadPrefabContents(relPath);
+                        if (root != null)
+                        {
+                            var transforms = root.GetComponentsInChildren<Transform>(true);
+                            nodeCount = transforms.Length;
+                            foreach (var tr in transforms)
+                            {
+                                var go = tr.gameObject;
+                                if (go != root && PrefabUtility.IsAnyPrefabInstanceRoot(go))
+                                    nestedCount++;
+
+                                foreach (var comp in go.GetComponents<Component>())
+                                {
+                                    if (comp == null)
+                                    {
+                                        if (missingNodes.Count < 20)
+                                            missingNodes.Add(GetRelativeNodePath(root.transform, tr));
+                                        continue;
+                                    }
+                                    var mb = comp as MonoBehaviour;
+                                    if (mb == null) continue;
+                                    var monoScript = MonoScript.FromMonoBehaviour(mb);
+                                    string scriptPath = monoScript != null ? AssetDatabase.GetAssetPath(monoScript) : "";
+                                    if (IsBusinessScriptPath(scriptPath) && businessScripts.Count < 20)
+                                    {
+                                        businessScripts.Add(new BusinessScriptFact
+                                        {
+                                            node = GetRelativeNodePath(root.transform, tr),
+                                            script = scriptPath,
+                                            line = 0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        warnings.Add("检查二进制 Prefab 失败 " + relPath + ": " + ex.Message);
+                        continue;
+                    }
+                    finally
+                    {
+                        if (root != null) PrefabUtility.UnloadPrefabContents(root);
+                    }
+                }
+
+                // 检查跨点位依赖（使用 AssetDatabase 递归依赖）
                 if (!string.IsNullOrEmpty(owningModule))
                 {
                     var seenCross = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -620,32 +744,6 @@ namespace Framework.XYEditor.Bridge
                         }
                     }
                 }
-
-                try
-                {
-                    string diskPath = Path.Combine(projectRoot, relPath);
-                    if (File.Exists(diskPath) && new FileInfo(diskPath).Length <= 16 * 1024 * 1024)
-                    {
-                        string[] lines = File.ReadAllLines(diskPath);
-                        if (Array.Exists(lines, line => line.Contains("\0"))) throw new IOException("二进制 Prefab");
-                        var seenDangling = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                        for (int i = 0; i < lines.Length; i++)
-                        {
-                            foreach (Match m in GuidRefRegex.Matches(lines[i]))
-                            {
-                                string g = m.Groups[1].Value.ToLowerInvariant();
-                                if (g.StartsWith("0000000000000000", StringComparison.Ordinal)) continue;
-                                string resolved = AssetDatabase.GUIDToAssetPath(g);
-                                if (string.IsNullOrEmpty(resolved) && seenDangling.Add(g) && danglingRefs.Count < 20)
-                                {
-                                    danglingRefs.Add(new DanglingRefFact { guid = g, line = i + 1 });
-                                }
-                            }
-                        }
-                    }
-                    else warnings.Add("无法扫描 GUID，Prefab 超过 16 MiB 或不存在 " + relPath);
-                }
-                catch (Exception ex) { warnings.Add("未完成 GUID 检查 " + relPath + " " + ex.Message); }
 
                 result.Add(new PrefabFact
                 {

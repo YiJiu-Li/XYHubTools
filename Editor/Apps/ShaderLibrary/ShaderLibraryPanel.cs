@@ -43,7 +43,16 @@ namespace Framework.XYEditor.ShaderLibrary
         private bool _statusError;
         private double _statusClearAt;
 
+        // ── 后台请求 / 主线程队列 ─────────────────────────────────────────
+        private const int MAX_DOWNLOAD_LOG = 500;
         private readonly Action _repaint;
+        private readonly Queue<Action> _mainThreadQueue = new Queue<Action>();
+        private readonly object _queueLock = new object();
+        private bool _updateHooked;
+        private int _backgroundOps;
+        private bool _isDownloading;
+        private volatile bool _cancelDownload;
+        private bool IsBusy => _backgroundOps > 0 || _isDownloading;
 
         // ── 数据类型 ──────────────────────────────────────────────────────
         [Serializable]
@@ -119,6 +128,7 @@ namespace Framework.XYEditor.ShaderLibrary
             _currentRole = EditorPrefs.GetString(PREF_ROLE, "");
             _downloadTargetDir = EditorPrefs.GetString(PREF_DOWNLOAD_DIR, "Assets/ResourceLibrary");
 
+            // 不在 OnEnable 里同步阻塞网络请求，改为后台加载
             if (!string.IsNullOrEmpty(_token))
             {
                 DoRefreshFilePaths();
@@ -130,6 +140,119 @@ namespace Framework.XYEditor.ShaderLibrary
         {
             EditorPrefs.SetString(PREF_URL, _baseUrl);
             EditorPrefs.SetString(PREF_DOWNLOAD_DIR, _downloadTargetDir);
+            _cancelDownload = true;
+            // 仍有后台请求时保留 update 钩子，让回调把状态收尾后再自动解绑
+            if (_backgroundOps == 0 && !_isDownloading)
+                UnhookUpdate();
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        //  后台请求 → 主线程回调
+        // ═══════════════════════════════════════════════════════════════════
+
+        private void PostMain(Action action)
+        {
+            if (action == null)
+                return;
+            lock (_queueLock)
+            {
+                _mainThreadQueue.Enqueue(action);
+            }
+            EnsureUpdateHook();
+        }
+
+        private void EnsureUpdateHook()
+        {
+            if (_updateHooked)
+                return;
+            _updateHooked = true;
+            EditorApplication.update += DrainMainQueue;
+        }
+
+        private void UnhookUpdate()
+        {
+            if (!_updateHooked)
+                return;
+            _updateHooked = false;
+            EditorApplication.update -= DrainMainQueue;
+        }
+
+        private void DrainMainQueue()
+        {
+            while (true)
+            {
+                Action action = null;
+                lock (_queueLock)
+                {
+                    if (_mainThreadQueue.Count == 0)
+                        break;
+                    action = _mainThreadQueue.Dequeue();
+                }
+                try
+                {
+                    action?.Invoke();
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
+                }
+            }
+
+            if (_backgroundOps == 0 && !_isDownloading)
+            {
+                bool empty;
+                lock (_queueLock)
+                {
+                    empty = _mainThreadQueue.Count == 0;
+                }
+                if (empty)
+                    UnhookUpdate();
+            }
+        }
+
+        /// <summary>在后台线程执行同步 HTTP 请求，完成后回到主线程回调（避免冻结编辑器）。</summary>
+        private void RunBackground<T>(Func<T> work, Action<T> onDone)
+        {
+            _backgroundOps++;
+            EnsureUpdateHook();
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+            {
+                T result = default;
+                Exception error = null;
+                try
+                {
+                    result = work();
+                }
+                catch (Exception e)
+                {
+                    error = e;
+                }
+
+                PostMain(() =>
+                {
+                    _backgroundOps = Math.Max(0, _backgroundOps - 1);
+                    try
+                    {
+                        if (error != null)
+                            Debug.LogException(error);
+                        else
+                            onDone?.Invoke(result);
+                    }
+                    finally
+                    {
+                        _repaint();
+                    }
+                });
+            });
+        }
+
+        private void LogDownload(string message)
+        {
+            if (string.IsNullOrEmpty(message))
+                return;
+            _downloadLog.Add(message);
+            if (_downloadLog.Count > MAX_DOWNLOAD_LOG)
+                _downloadLog.RemoveAt(0);
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -178,11 +301,14 @@ namespace Framework.XYEditor.ShaderLibrary
                     EditorStyles.foldout
                 );
                 GUILayout.FlexibleSpace();
-                if (
-                    IsLoggedIn
-                    && GUILayout.Button("注销", EditorStyles.miniButton, GUILayout.Width(40))
-                )
-                    DoLogout();
+                using (new EditorGUI.DisabledScope(IsBusy))
+                {
+                    if (
+                        IsLoggedIn
+                        && GUILayout.Button("注销", EditorStyles.miniButton, GUILayout.Width(40))
+                    )
+                        DoLogout();
+                }
                 GUILayout.EndHorizontal();
 
                 if (!_showLoginBlock)
@@ -192,8 +318,11 @@ namespace Framework.XYEditor.ShaderLibrary
                 GUILayout.BeginHorizontal();
                 GUILayout.Label("服务器", GUILayout.Width(50));
                 _baseUrl = EditorGUILayout.TextField(_baseUrl);
-                if (GUILayout.Button("测试", EditorStyles.miniButton, GUILayout.Width(36)))
-                    DoHealthCheck();
+                using (new EditorGUI.DisabledScope(IsBusy))
+                {
+                    if (GUILayout.Button("测试", EditorStyles.miniButton, GUILayout.Width(36)))
+                        DoHealthCheck();
+                }
                 GUILayout.EndHorizontal();
 
                 if (IsLoggedIn)
@@ -216,8 +345,11 @@ namespace Framework.XYEditor.ShaderLibrary
 
                 GUILayout.BeginHorizontal();
                 GUILayout.FlexibleSpace();
-                if (GUILayout.Button("登录", GUILayout.Width(64)))
-                    DoLogin();
+                using (new EditorGUI.DisabledScope(IsBusy))
+                {
+                    if (GUILayout.Button("登录", GUILayout.Width(64)))
+                        DoLogin();
+                }
                 GUILayout.EndHorizontal();
             });
         }
@@ -238,8 +370,12 @@ namespace Framework.XYEditor.ShaderLibrary
 
         private void DoHealthCheck()
         {
-            var r = ShaderLibraryApi.Health(_baseUrl);
-            SetStatus(r.Success ? "✅ 服务器连接正常" : $"❌ {r.Error}", !r.Success);
+            string baseUrl = _baseUrl;
+            SetStatus("正在测试连接...");
+            RunBackground(
+                () => ShaderLibraryApi.Health(baseUrl),
+                r => SetStatus(r.Success ? "✅ 服务器连接正常" : $"❌ {r.Error}", !r.Success)
+            );
         }
 
         private void DoLogin()
@@ -249,7 +385,20 @@ namespace Framework.XYEditor.ShaderLibrary
                 SetStatus("请输入用户名", true);
                 return;
             }
-            var r = ShaderLibraryApi.Login(_baseUrl, _username, _password);
+            if (IsBusy)
+                return;
+            string baseUrl = _baseUrl;
+            string username = _username;
+            string password = _password;
+            SetStatus("正在登录...");
+            RunBackground(
+                () => ShaderLibraryApi.Login(baseUrl, username, password),
+                r => ApplyLoginResult(r, username)
+            );
+        }
+
+        private void ApplyLoginResult(ShaderLibraryApi.ApiResult r, string username)
+        {
             if (!r.Success)
             {
                 SetStatus($"登录失败：{r.Error}", true);
@@ -272,7 +421,7 @@ namespace Framework.XYEditor.ShaderLibrary
                 return;
             }
             _token = token;
-            _currentUser = ShaderLibraryApi.ExtractString(r.Data, "username") ?? _username;
+            _currentUser = ShaderLibraryApi.ExtractString(r.Data, "username") ?? username;
             _currentRole = ShaderLibraryApi.ExtractString(r.Data, "role") ?? "";
 
             EditorPrefs.SetString(PREF_TOKEN, _token);
@@ -287,19 +436,37 @@ namespace Framework.XYEditor.ShaderLibrary
 
         private void DoLogout()
         {
-            ShaderLibraryApi.Logout(_baseUrl, _token);
+            if (_isDownloading)
+                return;
+            string baseUrl = _baseUrl;
+            string token = _token;
+            // 注销请求放后台，不阻塞界面
+            RunBackground(() => ShaderLibraryApi.Logout(baseUrl, token), _ => { });
             _token = _currentUser = _currentRole = "";
+            _password = "";
             EditorPrefs.DeleteKey(PREF_TOKEN);
             EditorPrefs.DeleteKey(PREF_USER);
             EditorPrefs.DeleteKey(PREF_ROLE);
             _allFilePaths.Clear();
+            _textFilePaths.Clear();
             _downloadGroups.Clear();
+            _downloadLog.Clear();
             SetStatus("已注销");
         }
 
         private void DoRefreshFilePaths()
         {
-            var r = ShaderLibraryApi.GetTree(_baseUrl, _token);
+            string baseUrl = _baseUrl;
+            string token = _token;
+            SetStatus("正在获取文件列表...");
+            RunBackground(
+                () => ShaderLibraryApi.GetTree(baseUrl, token),
+                ApplyTreeResult
+            );
+        }
+
+        private void ApplyTreeResult(ShaderLibraryApi.ApiResult r)
+        {
             if (!r.Success)
             {
                 SetStatus($"获取文件列表失败：{r.Error}", true);
@@ -367,8 +534,17 @@ namespace Framework.XYEditor.ShaderLibrary
             GUILayout.BeginHorizontal(EditorStyles.toolbar);
             GUILayout.Label("分组下载", EditorStyles.toolbarButton);
             GUILayout.FlexibleSpace();
-            if (GUILayout.Button("↻ 刷新分组", EditorStyles.toolbarButton, GUILayout.Width(72)))
-                DoLoadMetadata();
+            using (new EditorGUI.DisabledScope(IsBusy))
+            {
+                if (
+                    GUILayout.Button(
+                        "↻ 刷新分组",
+                        EditorStyles.toolbarButton,
+                        GUILayout.Width(72)
+                    )
+                )
+                    DoLoadMetadata();
+            }
             GUILayout.EndHorizontal();
 
             if (_downloadGroups.Count == 0)
@@ -441,7 +617,9 @@ namespace Framework.XYEditor.ShaderLibrary
                         if (!string.IsNullOrEmpty(chosen))
                         {
                             string dataPath = Application.dataPath;
-                            string projRoot = dataPath.Replace('\\', '/').Replace("/Assets", "");
+                            string projRoot = (Path.GetDirectoryName(dataPath) ?? "")
+                                .Replace('\\', '/')
+                                .TrimEnd('/');
                             string chosenFwd = chosen.Replace('\\', '/');
                             if (chosenFwd.StartsWith(projRoot))
                                 chosen = chosenFwd.Substring(projRoot.Length).TrimStart('/');
@@ -468,7 +646,10 @@ namespace Framework.XYEditor.ShaderLibrary
                     selectedFileCount += g.Files.Count;
 
             GUILayout.Space(4);
-            GUI.enabled = selectedFileCount > 0 && !string.IsNullOrWhiteSpace(_downloadTargetDir);
+            GUI.enabled =
+                selectedFileCount > 0
+                && !string.IsNullOrWhiteSpace(_downloadTargetDir)
+                && !IsBusy;
             if (
                 GUILayout.Button(
                     $"⬇  下载选中分组（{selectedFileCount} 个基础文件）",
@@ -501,7 +682,17 @@ namespace Framework.XYEditor.ShaderLibrary
         // ── 加载元数据（获取分组） ────────────────────────────────────────
         private void DoLoadMetadata()
         {
-            var r = ShaderLibraryApi.GetMetadata(_baseUrl, _token);
+            string baseUrl = _baseUrl;
+            string token = _token;
+            SetStatus("正在加载分组...");
+            RunBackground(
+                () => ShaderLibraryApi.GetMetadata(baseUrl, token),
+                ApplyMetadataResult
+            );
+        }
+
+        private void ApplyMetadataResult(ShaderLibraryApi.ApiResult r)
+        {
             if (!r.Success)
             {
                 SetStatus($"加载元数据失败：{r.Error}", true);
@@ -516,8 +707,19 @@ namespace Framework.XYEditor.ShaderLibrary
         }
 
         // ── 执行下载 ─────────────────────────────────────────────────────
+        private sealed class DownloadFetchResult
+        {
+            public Dictionary<string, byte[]> ContentCache = new Dictionary<string, byte[]>(
+                StringComparer.OrdinalIgnoreCase
+            );
+            public int Failed;
+        }
+
         private void DoDownloadGroup()
         {
+            if (_isDownloading)
+                return;
+
             _downloadLog.Clear();
 
             // 收集选中分组的基础文件
@@ -533,32 +735,93 @@ namespace Framework.XYEditor.ShaderLibrary
                 return;
             }
 
-            // BFS：所有资源按原始字节下载；文本资源可继续解析 #include 依赖。
-            var contentCache = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            // 计算绝对目标路径（主线程读取 Application.dataPath）
+            string absTarget = _downloadTargetDir;
+            if (!Path.IsPathRooted(absTarget))
+                absTarget = Path.Combine(
+                    Path.GetDirectoryName(Application.dataPath) ?? "",
+                    absTarget.Replace('/', Path.DirectorySeparatorChar)
+                );
+
+            string baseUrl = _baseUrl;
+            string token = _token;
+            bool resolveDependencies = _resolveDependencies;
+            bool preserveStructure = _preserveStructure;
+
+            _cancelDownload = false;
+            _isDownloading = true;
+            SetStatus("正在下载选中分组...");
+            LogDownload($"开始下载：{fileSet.Count} 个基础文件");
+            // 快照文件集合，后台线程只读快照，避免与主线程刷新并发修改
+            var allPathsSnapshot = new HashSet<string>(
+                _allFilePaths,
+                StringComparer.OrdinalIgnoreCase
+            );
+            var textPathsSnapshot = new HashSet<string>(
+                _textFilePaths,
+                StringComparer.OrdinalIgnoreCase
+            );
+            RunBackground(
+                () =>
+                    FetchGroupOnBackground(
+                        baseUrl,
+                        token,
+                        fileSet,
+                        resolveDependencies,
+                        allPathsSnapshot,
+                        textPathsSnapshot
+                    ),
+                result =>
+                {
+                    _isDownloading = false;
+                    ApplyDownloadedGroup(result, absTarget, preserveStructure);
+                }
+            );
+        }
+
+        /// <summary>后台线程：BFS 拉取选中分组及其依赖（只做网络与纯内存解析，不访问 Unity API）。</summary>
+        private DownloadFetchResult FetchGroupOnBackground(
+            string baseUrl,
+            string token,
+            HashSet<string> fileSet,
+            bool resolveDependencies,
+            HashSet<string> allPaths,
+            HashSet<string> textPaths
+        )
+        {
+            var result = new DownloadFetchResult();
+            var contentCache = result.ContentCache;
             var queue = new Queue<string>(fileSet);
             var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            while (queue.Count > 0)
+            while (queue.Count > 0 && !_cancelDownload)
             {
                 string path = queue.Dequeue();
                 if (visited.Contains(path))
                     continue;
                 visited.Add(path);
 
-                SetStatus($"正在获取：{path}");
-                var r = ShaderLibraryApi.GetRaw(_baseUrl, _token, path);
+                string currentPath = path;
+                PostMain(() => SetStatus($"正在获取：{currentPath}"));
+
+                var r = ShaderLibraryApi.GetRaw(baseUrl, token, path);
                 if (!r.Success)
                 {
                     // .meta 文件在服务器上不存在时静默跳过（非致命）
                     if (!path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
-                        _downloadLog.Add($"❌ 获取失败：{path}（{r.Error}）");
+                    {
+                        result.Failed++;
+                        string failMsg = $"❌ 获取失败：{path}（{r.Error}）";
+                        PostMain(() => LogDownload(failMsg));
+                    }
                     continue;
                 }
                 byte[] content = r.Data ?? Array.Empty<byte>();
                 contentCache[path] = content;
 
                 bool isBase = fileSet.Contains(path);
-                _downloadLog.Add(isBase ? $"📄 {path}" : $"   ↳ 📎 {path}（依赖）");
+                string logLine = isBase ? $"📄 {path}" : $"   ↳ 📎 {path}（依赖）";
+                PostMain(() => LogDownload(logLine));
 
                 // 非 .meta 文件：同时把对应的 .meta 加入下载队列（用于 GUID 映射）
                 if (!path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
@@ -568,24 +831,35 @@ namespace Framework.XYEditor.ShaderLibrary
                         queue.Enqueue(metaPath);
                 }
 
-                if (_resolveDependencies && TryDecodeText(path, content, out string text))
+                if (
+                    resolveDependencies
+                    && TryDecodeText(path, content, textPaths, out string text)
+                )
                     foreach (string inc in ExtractIncludes(text))
                     {
-                        string resolved = ResolveToKnownPath(path, inc);
+                        string resolved = ResolveToKnownPath(path, inc, allPaths);
                         if (resolved != null && !visited.Contains(resolved))
                             queue.Enqueue(resolved);
                     }
             }
+            return result;
+        }
 
-            // 计算绝对目标路径
-            string absTarget = _downloadTargetDir;
-            if (!Path.IsPathRooted(absTarget))
-                absTarget = Path.Combine(
-                    Application
-                        .dataPath.Replace("/Assets", "")
-                        .Replace('/', Path.DirectorySeparatorChar),
-                    absTarget.Replace('/', Path.DirectorySeparatorChar)
-                );
+        /// <summary>主线程：修正 GUID 引用、写入文件与 .meta，并触发 Unity 导入。</summary>
+        private void ApplyDownloadedGroup(
+            DownloadFetchResult result,
+            string absTarget,
+            bool preserveStructure
+        )
+        {
+            if (result == null)
+                return;
+            if (_cancelDownload)
+            {
+                SetStatus("下载已取消", true);
+                return;
+            }
+            var contentCache = result.ContentCache;
 
             // ── 阶段 1：为每个目标路径预先确定本地 GUID ───────────────────
             // 同一个 serverGuid 可能出现在多个库路径，不能用单值字典覆盖。
@@ -603,12 +877,12 @@ namespace Framework.XYEditor.ShaderLibrary
                     continue;
 
                 string serverPath = kvp.Key.Substring(0, kvp.Key.Length - 5);
-                string localRel = _preserveStructure
+                string localRel = preserveStructure
                     ? serverPath
                     : Path.GetFileName(serverPath);
                 if (!TryResolveInside(absTarget, localRel, out string localAbs))
                 {
-                    _downloadLog.Add($"⚠️ 跳过非法路径（超出目标目录）：{serverPath}");
+                    LogDownload($"⚠️ 跳过非法路径（超出目标目录）：{serverPath}");
                     continue;
                 }
                 string localMetaAbs = localAbs + ".meta";
@@ -633,7 +907,7 @@ namespace Framework.XYEditor.ShaderLibrary
                     )
                 )
                 {
-                    _downloadLog.Add(
+                    LogDownload(
                         $"⚠️ 目标 .meta 的 GUID 已属于其他资源，重新生成：{serverPath}"
                     );
                     localGuid = null;
@@ -663,10 +937,12 @@ namespace Framework.XYEditor.ShaderLibrary
             {
                 if (kvp.Key.EndsWith(".meta", StringComparison.OrdinalIgnoreCase))
                     continue;
-                string localRel = _preserveStructure ? kvp.Key : Path.GetFileName(kvp.Key);
+                string localRel = preserveStructure
+                    ? kvp.Key
+                    : Path.GetFileName(kvp.Key);
                 if (!TryResolveInside(absTarget, localRel, out string localAbs))
                 {
-                    _downloadLog.Add($"❌ 跳过非法路径（超出目标目录）：{kvp.Key}");
+                    LogDownload($"❌ 跳过非法路径（超出目标目录）：{kvp.Key}");
                     failed++;
                     continue;
                 }
@@ -690,7 +966,7 @@ namespace Framework.XYEditor.ShaderLibrary
                             patched++;
                         }
                         foreach (string ambiguousGuid in ambiguousGuids)
-                            _downloadLog.Add(
+                            LogDownload(
                                 $"⚠️ 重复服务器 GUID 已按最近目录映射：{kvp.Key} ({ambiguousGuid})"
                             );
                     }
@@ -731,7 +1007,7 @@ namespace Framework.XYEditor.ShaderLibrary
                                 out var metaAmbiguousGuids
                             );
                             foreach (string ambiguousGuid in metaAmbiguousGuids)
-                                _downloadLog.Add(
+                                LogDownload(
                                     $"⚠️ .meta 重复服务器 GUID 已按最近目录映射：{kvp.Key} ({ambiguousGuid})"
                                 );
                             string localMeta = ReplaceMetaGuid(
@@ -756,7 +1032,7 @@ namespace Framework.XYEditor.ShaderLibrary
                 }
                 catch (Exception ex)
                 {
-                    _downloadLog.Add($"❌ 写入失败：{kvp.Key}（{ex.Message}）");
+                    LogDownload($"❌ 写入失败：{kvp.Key}（{ex.Message}）");
                     failed++;
                 }
             }
@@ -764,17 +1040,21 @@ namespace Framework.XYEditor.ShaderLibrary
             // ── 阶段 3：文件与 .meta 全部准备完毕后再让 Unity 导入 ───────
             string targetFwd = absTarget.Replace('\\', '/');
             string dataFwd = Application.dataPath.Replace('\\', '/');
-            bool inAssets = targetFwd.StartsWith(dataFwd);
+            bool inAssets = targetFwd.StartsWith(
+                dataFwd,
+                StringComparison.OrdinalIgnoreCase
+            );
             if (inAssets && anyWritten)
                 AssetDatabase.Refresh();
 
             string summary =
                 $"✅ 完成：{success} 更新，{skipped} 无变化，{failed} 失败"
+                + (result.Failed > 0 ? $"，{result.Failed} 个获取失败" : "")
                 + (patched > 0 ? $"，{patched} 个文件 GUID 已修正" : "")
                 + (metaWritten > 0 ? $"，{metaWritten} 个 .meta 已本地化" : "")
                 + $"（共 {contentCache.Count} 个）";
-            _downloadLog.Add("─────────────────────────────");
-            _downloadLog.Add(summary);
+            LogDownload("─────────────────────────────");
+            LogDownload(summary);
             SetStatus(summary, failed > 0);
         }
 
@@ -782,9 +1062,19 @@ namespace Framework.XYEditor.ShaderLibrary
 
         private bool TryDecodeText(string path, byte[] bytes, out string text)
         {
+            return TryDecodeText(path, bytes, _textFilePaths, out text);
+        }
+
+        private static bool TryDecodeText(
+            string path,
+            byte[] bytes,
+            HashSet<string> textPaths,
+            out string text
+        )
+        {
             text = null;
             if (
-                !_textFilePaths.Contains(path)
+                !textPaths.Contains(path)
                 && !path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase)
             )
                 return false;
@@ -973,6 +1263,15 @@ namespace Framework.XYEditor.ShaderLibrary
         /// <summary>将 include 路径解析为已知文件树中的路径，优先精确匹配，次之文件名模糊匹配。</summary>
         private string ResolveToKnownPath(string containingPath, string includePath)
         {
+            return ResolveToKnownPath(containingPath, includePath, _allFilePaths);
+        }
+
+        private static string ResolveToKnownPath(
+            string containingPath,
+            string includePath,
+            HashSet<string> allPaths
+        )
+        {
             includePath = includePath.Replace('\\', '/');
             string dir = "";
             int slash = containingPath.Replace('\\', '/').LastIndexOf('/');
@@ -982,16 +1281,16 @@ namespace Framework.XYEditor.ShaderLibrary
             // 1. 相对路径归一化
             string combined = string.IsNullOrEmpty(dir) ? includePath : dir + "/" + includePath;
             combined = NormalizePath(combined);
-            if (_allFilePaths.Contains(combined))
+            if (allPaths.Contains(combined))
                 return combined;
 
             // 2. 直接路径
-            if (_allFilePaths.Contains(includePath))
+            if (allPaths.Contains(includePath))
                 return includePath;
 
             // 3. 按文件名模糊匹配
             string fileName = Path.GetFileName(includePath);
-            foreach (string p in _allFilePaths)
+            foreach (string p in allPaths)
                 if (
                     string.Equals(Path.GetFileName(p), fileName, StringComparison.OrdinalIgnoreCase)
                 )

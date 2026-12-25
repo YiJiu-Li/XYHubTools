@@ -79,6 +79,14 @@ namespace Framework.XYEditor.ShaderLibrary
                 {
                     return new ApiResult { Success = false, Error = ex.Message };
                 }
+                finally
+                {
+                    try
+                    {
+                        errResp.Dispose();
+                    }
+                    catch { }
+                }
             }
             catch (Exception e)
             {
@@ -108,7 +116,21 @@ namespace Framework.XYEditor.ShaderLibrary
                 using var resp = (HttpWebResponse)req.GetResponse();
                 using var stream = resp.GetResponseStream();
                 using var memory = new MemoryStream();
-                stream.CopyTo(memory);
+                const long MaxBytes = 256L * 1024 * 1024;
+                byte[] buffer = new byte[81920];
+                long total = 0;
+                int read;
+                while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    total += read;
+                    if (total > MaxBytes)
+                        return new BinaryApiResult
+                        {
+                            Success = false,
+                            Error = "文件超过 256MB 上限，已中止下载",
+                        };
+                    memory.Write(buffer, 0, read);
+                }
                 return new BinaryApiResult
                 {
                     Success = true,
@@ -130,6 +152,14 @@ namespace Framework.XYEditor.ShaderLibrary
                 catch
                 {
                     return new BinaryApiResult { Success = false, Error = ex.Message };
+                }
+                finally
+                {
+                    try
+                    {
+                        errResp.Dispose();
+                    }
+                    catch { }
                 }
             }
             catch (Exception e)
@@ -266,6 +296,20 @@ namespace Framework.XYEditor.ShaderLibrary
                         case 't':
                             sb.Append('\t');
                             break;
+                        case 'u':
+                            if (
+                                ki + 3 < json.Length
+                                && TryParseHex4(json, ki, out int code)
+                            )
+                            {
+                                sb.Append((char)code);
+                                ki += 4;
+                            }
+                            else
+                            {
+                                sb.Append('u');
+                            }
+                            break;
                         default:
                             sb.Append(esc);
                             break;
@@ -275,6 +319,28 @@ namespace Framework.XYEditor.ShaderLibrary
                     sb.Append(c);
             }
             return sb.ToString();
+        }
+
+        private static bool TryParseHex4(string s, int start, out int value)
+        {
+            value = 0;
+            if (start + 4 > s.Length)
+                return false;
+            for (int i = 0; i < 4; i++)
+            {
+                char c = s[start + i];
+                int digit;
+                if (c >= '0' && c <= '9')
+                    digit = c - '0';
+                else if (c >= 'a' && c <= 'f')
+                    digit = c - 'a' + 10;
+                else if (c >= 'A' && c <= 'F')
+                    digit = c - 'A' + 10;
+                else
+                    return false;
+                value = (value << 4) | digit;
+            }
+            return true;
         }
     }
 }

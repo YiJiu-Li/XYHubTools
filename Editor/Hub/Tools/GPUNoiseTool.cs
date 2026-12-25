@@ -13,7 +13,7 @@ namespace Framework.XYEditor.Tools
         public override string ToolName => "GPU 噪声生成器";
         public override string Category => "贴图工具";
         public override string Description => "使用 GPU 计算着色器生成各类噪声贴图";
-        public override string DocumentPath => "Assets/Editor/Apps/GPUNoise/README.md";
+        public override string DocumentPath => "Editor/Apps/GPUNoise/README.md";
         public override Texture2D Icon => EditorGUIUtility.FindTexture("Texture Icon");
 
         protected override GPUNoisePanel CreatePanel(Action repaint) => new GPUNoisePanel(repaint);

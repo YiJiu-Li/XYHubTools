@@ -12,7 +12,7 @@ namespace Framework.XYEditor.Tools
         public override string ToolName => "GUID 重新生成";
         public override string Category => "项目工具";
         public override string Description => "为选中的资源重新生成 GUID，并自动更新所有引用";
-        public override string DocumentPath => "Assets/Editor/Apps/AssetsGUID/README.md";
+        public override string DocumentPath => "Editor/Apps/AssetsGUID/README.md";
         public override Texture2D Icon => EditorGUIUtility.FindTexture("d_SceneAsset Icon");
 
         protected override AssetGUIDRegeneratorPanel CreatePanel(Action repaint) =>

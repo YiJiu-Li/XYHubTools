@@ -57,5 +57,18 @@ namespace Framework.XYEditor
             if (_recents.Count > RECENT_MAX)
                 _recents.RemoveAt(_recents.Count - 1);
         }
+
+        // -- 分类折叠状态 ----------------------------------------------------
+
+        private void LoadFoldedCats()
+        {
+            _foldedCats.Clear();
+            foreach (var c in EditorPrefs.GetString(PREF_FOLDED, "").Split('|'))
+                if (!string.IsNullOrEmpty(c))
+                    _foldedCats.Add(c);
+        }
+
+        private void SaveFoldedCats() =>
+            EditorPrefs.SetString(PREF_FOLDED, string.Join("|", _foldedCats));
     }
 }

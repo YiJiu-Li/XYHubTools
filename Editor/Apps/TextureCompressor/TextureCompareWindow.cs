@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 
@@ -136,13 +137,20 @@ namespace Framework.XYEditor.TextureCompressor
                 {
                     if (process == null)
                         return false;
-                    // 只重定向 stderr：ReadToEnd 阻塞到进程退出，不存在双管道死锁
-                    process.StandardError.ReadToEnd();
+                    // 异步读取 stderr，避免先 ReadToEnd 阻塞导致 WaitForExit 的超时失效
+                    var stderr = new StringBuilder();
+                    process.ErrorDataReceived += (s, e) =>
+                    {
+                        if (e.Data != null)
+                            stderr.AppendLine(e.Data);
+                    };
+                    process.BeginErrorReadLine();
                     if (!process.WaitForExit(15000))
                     {
-                        try { process.Kill(); } catch (InvalidOperationException) { }
+                        try { process.Kill(); } catch { }
                         return false;
                     }
+                    process.WaitForExit(); // 等待异步 stderr 读取结束
                     return process.ExitCode == 0 && File.Exists(outputPath);
                 }
             }

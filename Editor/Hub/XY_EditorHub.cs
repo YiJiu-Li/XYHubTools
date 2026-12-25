@@ -39,6 +39,7 @@ namespace Framework.XYEditor
         private const string PREF_LIST_W = "XYHub_ListWidth";
         private const string PREF_FAVS = "XYHub_Favorites";
         private const string PREF_RECENTS = "XYHub_Recents";
+        private const string PREF_FOLDED = "XYHub_FoldedCats";
 
         // -- 状态 ------------------------------------------------------------
         private List<IXYEditorTool> _allTools = new();
@@ -77,6 +78,7 @@ namespace Framework.XYEditor
             _listWidth = EditorPrefs.GetFloat(PREF_LIST_W, DEFAULT_LIST_W);
             LoadFavorites();
             LoadRecents();
+            LoadFoldedCats();
             DiscoverTools();
             if (_allTools.Count > 0)
                 SelectTool(_allTools[0]);
@@ -85,12 +87,14 @@ namespace Framework.XYEditor
         private void OnDisable()
         {
             _activeTool?.OnDisable();
+            _floatWindows.Clear();
             EditorPrefs.SetFloat(PREF_LIST_W, _listWidth);
             SaveFavorites();
             SaveRecents();
+            SaveFoldedCats();
         }
 
-        // -- 工具发现（反射 + XYToolAttribute 排序 + 属性缓存）--------------
+        // -- 工具发现（TypeCache + XYToolAttribute 排序 + 属性缓存）----------
         private void DiscoverTools()
         {
             _allTools.Clear();
@@ -98,35 +102,20 @@ namespace Framework.XYEditor
             _attrCache.Clear();
 
             var ifaceType = typeof(IXYEditorTool);
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            foreach (var t in TypeCache.GetTypesDerivedFrom<IXYEditorTool>())
             {
-                IEnumerable<Type> types;
+                if (t.IsAbstract || t.IsInterface || t.IsGenericTypeDefinition)
+                    continue;
                 try
                 {
-                    types = asm.GetTypes();
+                    var tool = (IXYEditorTool)Activator.CreateInstance(t);
+                    _allTools.Add(tool);
+                    // 缓存 Attribute，避免后续搜索/排序重复反射
+                    _attrCache[tool] =
+                        t.GetCustomAttributes(typeof(XYToolAttribute), false).FirstOrDefault()
+                        as XYToolAttribute;
                 }
-                catch
-                {
-                    continue;
-                }
-
-                foreach (var t in types)
-                {
-                    if (t.IsAbstract || t.IsInterface)
-                        continue;
-                    if (!ifaceType.IsAssignableFrom(t))
-                        continue;
-                    try
-                    {
-                        var tool = (IXYEditorTool)Activator.CreateInstance(t);
-                        _allTools.Add(tool);
-                        // 缓存 Attribute，避免后续搜索/排序重复反射
-                        _attrCache[tool] =
-                            t.GetCustomAttributes(typeof(XYToolAttribute), false).FirstOrDefault()
-                            as XYToolAttribute;
-                    }
-                    catch { }
-                }
+                catch { }
             }
 
             _allTools = _allTools
@@ -171,7 +160,23 @@ namespace Framework.XYEditor
         internal void OnFloatWindowClosed(IXYEditorTool tool)
         {
             _floatWindows.Remove(tool);
-            Repaint();
+            // 浮动窗口关闭后，把该工具的重绘宿主切回 Hub 窗口
+            BindRepaintHost(tool, this);
+            if (this != null)
+                Repaint();
+        }
+
+        /// <summary>把工具的重绘委托绑定到宿主窗口（Hub 或浮动窗口）。</summary>
+        private static void BindRepaintHost(IXYEditorTool tool, EditorWindow host)
+        {
+            if (tool is IXYRepaintHostAware aware)
+                aware.SetRepaintHost(
+                    () =>
+                    {
+                        if (host != null)
+                            host.Repaint();
+                    }
+                );
         }
 
         // -- 工具选择 --------------------------------------------------------
@@ -183,7 +188,11 @@ namespace Framework.XYEditor
             _lastErrorStack = null;
             _activeTool?.OnDisable();
             _activeTool = tool;
-            _activeTool?.OnEnable();
+            if (_activeTool != null)
+            {
+                BindRepaintHost(_activeTool, this);
+                _activeTool.OnEnable();
+            }
             PushRecent(tool);
             Repaint();
         }

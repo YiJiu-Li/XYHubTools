@@ -22,6 +22,15 @@ namespace Framework.XYEditor
                 tool.Icon ?? EditorGUIUtility.FindTexture("d_winbtn_win_restore")
             );
             win.minSize = new Vector2(400, 300);
+            // 浮动窗口成为该工具的重绘宿主
+            if (tool is IXYRepaintHostAware aware)
+                aware.SetRepaintHost(
+                    () =>
+                    {
+                        if (win != null)
+                            win.Repaint();
+                    }
+                );
             win.Show();
             return win;
         }

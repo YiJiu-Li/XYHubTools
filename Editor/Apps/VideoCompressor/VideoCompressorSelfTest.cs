@@ -12,15 +12,22 @@ namespace Framework.XYEditor.VideoCompressor
         public static void Run()
         {
             int passed = 0;
-            RunCase("输出路径与防覆盖", TestOutputPaths, ref passed);
-            RunCase("FFmpeg 参数", TestArguments, ref passed);
-            RunCase("进度解析", TestProgressParsing, ref passed);
-            RunCase("内置 FFmpeg", TestBundledFFmpeg, ref passed);
-            RunCase("压缩服务", TestCompressionService, ref passed);
-            RunCase("取消与清理", TestCancellation, ref passed);
-            RunCase("批量压缩", TestBatchRunner, ref passed);
-            RunCase("覆盖源文件", TestSourceOverwrite, ref passed);
-            UnityEngine.Debug.Log("[XY VideoCompressor] SelfTest passed: " + passed + "/8");
+            int failed = 0;
+            RunCase("输出路径与防覆盖", TestOutputPaths, ref passed, ref failed);
+            RunCase("FFmpeg 参数", TestArguments, ref passed, ref failed);
+            RunCase("进度解析", TestProgressParsing, ref passed, ref failed);
+            RunCase("内置 FFmpeg", TestBundledFFmpeg, ref passed, ref failed);
+            RunCase("压缩服务", TestCompressionService, ref passed, ref failed);
+            RunCase("取消与清理", TestCancellation, ref passed, ref failed);
+            RunCase("批量压缩", TestBatchRunner, ref passed, ref failed);
+            RunCase("覆盖源文件", TestSourceOverwrite, ref passed, ref failed);
+            if (failed > 0)
+                UnityEngine.Debug.LogError(
+                    "[XY VideoCompressor] SelfTest failed: " + failed + "/8"
+                );
+            UnityEngine.Debug.Log(
+                "[XY VideoCompressor] SelfTest passed: " + passed + "/8"
+            );
         }
 
         private static void TestOutputPaths()
@@ -422,11 +429,27 @@ namespace Framework.XYEditor.VideoCompressor
             public void Report(VideoCompressionProgress value) => _callback(value);
         }
 
-        private static void RunCase(string name, Action test, ref int passed)
+        private static void RunCase(
+            string name,
+            Action test,
+            ref int passed,
+            ref int failed
+        )
         {
-            test();
-            passed++;
-            UnityEngine.Debug.Log("[XY VideoCompressor] PASS " + name);
+            // 单个用例失败不应中断后续用例
+            try
+            {
+                test();
+                passed++;
+                UnityEngine.Debug.Log("[XY VideoCompressor] PASS " + name);
+            }
+            catch (Exception e)
+            {
+                failed++;
+                UnityEngine.Debug.LogError(
+                    "[XY VideoCompressor] FAIL " + name + ": " + e.Message
+                );
+            }
         }
 
         private static void Contains(string value, string expected)

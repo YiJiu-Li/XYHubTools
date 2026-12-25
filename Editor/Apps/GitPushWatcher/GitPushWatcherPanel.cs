@@ -29,6 +29,9 @@ namespace Framework.XYEditor.GitPushWatcher
 
         private readonly List<LogEntry> _logs = new List<LogEntry>(64);
         private const int MAX_LOGS = 100;
+        private const int HISTORY_PREVIEW = 10;
+        private bool _historyShowAll;
+        private Action _repaint = () => { };
 
         // ── 样式（懒加载）─────────────────────────────────────────────────
         private GUIStyle _statusOkStyle;
@@ -52,8 +55,9 @@ namespace Framework.XYEditor.GitPushWatcher
         //  IXYPanel
         // ═══════════════════════════════════════════════════════════════════
 
-        public void Init()
+        public void Init(Action repaint = null)
         {
+            _repaint = repaint ?? (() => { });
             if (!_initialized)
             {
                 _intervalText = GitPushWatcherSettings.IntervalSec.ToString();
@@ -480,17 +484,29 @@ namespace Framework.XYEditor.GitPushWatcher
                     GitPushWatcherService.ClearHistory();
                 EditorGUILayout.EndHorizontal();
 
-                int show = Math.Min(history.Count, 10);
+                int show = _historyShowAll
+                    ? history.Count
+                    : Math.Min(history.Count, HISTORY_PREVIEW);
                 for (int i = 0; i < show; i++)
                 {
                     var e = history[i];
                     DrawHistoryItem(e);
                 }
                 if (history.Count > show)
-                    EditorGUILayout.LabelField(
-                        $"... 还有 {history.Count - show} 条更早的记录",
-                        _metaStyle
-                    );
+                {
+                    if (
+                        GUILayout.Button(
+                            $"展开其余 {history.Count - show} 条",
+                            EditorStyles.miniButton
+                        )
+                    )
+                        _historyShowAll = true;
+                }
+                else if (_historyShowAll && history.Count > HISTORY_PREVIEW)
+                {
+                    if (GUILayout.Button("收起", EditorStyles.miniButton))
+                        _historyShowAll = false;
+                }
             }
             EditorGUILayout.EndVertical();
         }
@@ -578,8 +594,8 @@ namespace Framework.XYEditor.GitPushWatcher
 
         private void OnTick(GitStatusSnapshot snap)
         {
-            // 通过 SceneView.RepaintAll 触发面板重绘
-            try { SceneView.RepaintAll(); } catch { }
+            // 调用宿主窗口（Hub 或浮动窗口）注入的重绘委托
+            try { _repaint(); } catch { }
         }
 
         private void OnLogMsg(string msg, GitPushWatcherService.LogLevel level)
@@ -587,6 +603,7 @@ namespace Framework.XYEditor.GitPushWatcher
             _logs.Add(new LogEntry { Time = DateTime.Now, Message = msg, Level = level });
             if (_logs.Count > MAX_LOGS)
                 _logs.RemoveAt(0);
+            try { _repaint(); } catch { }
         }
 
         // ═══════════════════════════════════════════════════════════════════

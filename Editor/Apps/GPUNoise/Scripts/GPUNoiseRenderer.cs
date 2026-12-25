@@ -90,12 +90,20 @@ namespace Framework.GPUNoise
             if (currentTexture != null)
             {
                 currentTexture.Release();
-                DestroyImmediate(currentTexture);
+                if (Application.isPlaying)
+                    Destroy(currentTexture);
+                else
+                    DestroyImmediate(currentTexture);
+                currentTexture = null;
             }
 
             if (runtimeGenerator != null)
             {
-                DestroyImmediate(runtimeGenerator);
+                if (Application.isPlaying)
+                    Destroy(runtimeGenerator);
+                else
+                    DestroyImmediate(runtimeGenerator);
+                runtimeGenerator = null;
             }
         }
 
@@ -130,22 +138,65 @@ namespace Framework.GPUNoise
             // 更新生成器参数
             UpdateGeneratorSettings();
 
-            // 释放旧纹理
+            if (targetRenderer == null)
+                targetRenderer = GetComponent<Renderer>();
+            if (targetRenderer == null)
+                return;
+
+            // 复用 RenderTexture（动画模式每帧只重新计算，不重建 RT）
+            RenderTexture target = EnsureTexture();
+            RenderTexture result = runtimeGenerator.GenerateNoiseInto(target);
+            if (result == null)
+                return;
+
+            if (result != target)
+            {
+                // 后处理链路返回了新 RT，旧目标已被生成器释放
+                currentTexture = result;
+            }
+            else
+            {
+                currentTexture = target;
+            }
+
+            // 应用到材质
+            targetRenderer.GetPropertyBlock(propertyBlock);
+            propertyBlock.SetTexture(texturePropertyName, currentTexture);
+            targetRenderer.SetPropertyBlock(propertyBlock);
+        }
+
+        /// <summary>确保 currentTexture 存在且分辨率与设置一致。</summary>
+        private RenderTexture EnsureTexture()
+        {
+            if (
+                currentTexture != null
+                && currentTexture.width == resolution
+                && currentTexture.height == resolution
+            )
+                return currentTexture;
+
             if (currentTexture != null)
             {
                 currentTexture.Release();
+                if (Application.isPlaying)
+                    Destroy(currentTexture);
+                else
+                    DestroyImmediate(currentTexture);
+                currentTexture = null;
             }
 
-            // 生成新纹理
-            currentTexture = runtimeGenerator.GenerateNoise();
-
-            if (currentTexture != null)
+            currentTexture = new RenderTexture(
+                resolution,
+                resolution,
+                0,
+                RenderTextureFormat.ARGB32
+            )
             {
-                // 应用到材质
-                targetRenderer.GetPropertyBlock(propertyBlock);
-                propertyBlock.SetTexture(texturePropertyName, currentTexture);
-                targetRenderer.SetPropertyBlock(propertyBlock);
-            }
+                enableRandomWrite = true,
+                name = "GPUNoise_Runtime",
+            };
+            currentTexture.Create();
+            return currentTexture;
         }
 
         private void UpdateGeneratorSettings()
@@ -190,7 +241,7 @@ namespace Framework.GPUNoise
 #if UNITY_EDITOR
         private void OnValidate()
         {
-            if (Application.isPlaying && runtimeGenerator != null)
+            if (Application.isPlaying && runtimeGenerator != null && targetRenderer != null)
             {
                 GenerateAndApply();
             }

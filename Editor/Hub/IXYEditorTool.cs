@@ -1,3 +1,4 @@
+using System;
 using UnityEngine;
 
 namespace Framework.XYEditor
@@ -18,7 +19,8 @@ namespace Framework.XYEditor
         string Description { get; }
 
         /// <summary>
-        /// 工具说明文档路径（相对于 Assets 的路径，或绝对路径）
+        /// 工具说明文档路径。支持三种写法：
+        /// 绝对路径、工程相对路径（Assets/...）、相对包根目录的路径（Editor/Apps/...）。
         /// 返回 null 或空字符串表示无文档
         /// </summary>
         string DocumentPath { get; }
@@ -37,5 +39,14 @@ namespace Framework.XYEditor
         /// </summary>
         /// <param name="rect">右侧可用区域</param>
         void OnGUI(Rect rect);
+    }
+
+    /// <summary>
+    /// 可选接口：工具所在的宿主窗口（Hub 窗口或浮动窗口）变化时，
+    /// 由宿主注入真正需要重绘的委托，避免依赖 focusedWindow 导致不刷新。
+    /// </summary>
+    public interface IXYRepaintHostAware
+    {
+        void SetRepaintHost(Action repaint);
     }
 }

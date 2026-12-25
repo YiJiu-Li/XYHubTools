@@ -1,3 +1,4 @@
+using System;
 using UnityEditor;
 using UnityEngine;
 
@@ -12,6 +13,7 @@ namespace Framework.XYEditor
         where TPanel : class, IXYPanel
     {
         private TPanel _panel;
+        private Exception _lastError;
 
         /// <summary>
         /// 创建面板实例。基类会自动传入 <see cref="EditorWindow.Repaint"/>。
@@ -31,7 +33,30 @@ namespace Framework.XYEditor
 
         protected virtual void OnGUI()
         {
-            _panel?.Draw(position.width);
+            if (_lastError != null)
+            {
+                EditorGUILayout.HelpBox(
+                    $"工具渲染异常：{_lastError.Message}\n\n{_lastError.StackTrace}",
+                    MessageType.Error
+                );
+                if (GUILayout.Button("重 试"))
+                    _lastError = null;
+                return;
+            }
+
+            try
+            {
+                _panel?.Draw(position.width);
+            }
+            catch (Exception e) when (e is not ExitGUIException)
+            {
+                if (Event.current.type == EventType.Repaint)
+                {
+                    _lastError = e;
+                    Debug.LogException(e);
+                    Repaint();
+                }
+            }
         }
     }
 }

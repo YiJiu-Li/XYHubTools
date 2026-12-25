@@ -44,9 +44,18 @@ namespace YiJiu.UnityCopyApp
         private bool includeDependencies = true;
         private bool overwriteExisting = false;
 
-        // ── 重绘回调 / 主线程上下文 ───────────────────────────────────────
+        // ── 重绘回调 / 主线程队列 ─────────────────────────────────────────
         private readonly Action _repaint;
-        private SynchronizationContext _mainThreadContext;
+        private readonly Queue<Action> _mainThreadQueue = new Queue<Action>();
+        private readonly object _queueLock = new object();
+        private readonly object _progressLock = new object();
+        private bool _updateHooked;
+        private bool _progressDirty;
+        private float _pendingProgress;
+        private string _pendingStatus;
+        private volatile bool _wroteAnyFile;
+        private static UnityEditor.PackageManager.PackageInfo[] s_cachedPackages;
+        private static double s_packagesCacheTime;
 
         // ── 日志条目 ──────────────────────────────────────────────────────
         private class LogEntry
@@ -90,6 +99,13 @@ namespace YiJiu.UnityCopyApp
             includePackages = EditorPrefs.GetBool("UnityCopyApp_IncludePackages", false);
             includeDependencies = EditorPrefs.GetBool("UnityCopyApp_IncludeDependencies", true);
             overwriteExisting = EditorPrefs.GetBool("UnityCopyApp_OverwriteExisting", false);
+
+            // 主线程每帧消费后台线程投递的日志/进度（线程安全队列，替代 SynchronizationContext）
+            if (!_updateHooked)
+            {
+                _updateHooked = true;
+                EditorApplication.update += DrainMainThreadQueue;
+            }
         }
 
         /// <summary>停用时调用：保存 EditorPrefs 并取消任务</summary>
@@ -105,6 +121,12 @@ namespace YiJiu.UnityCopyApp
 
             cancellationTokenSource?.Cancel();
             cancellationTokenSource = null;
+
+            if (_updateHooked)
+            {
+                _updateHooked = false;
+                EditorApplication.update -= DrainMainThreadQueue;
+            }
         }
 
         /// <summary>
@@ -381,7 +403,7 @@ namespace YiJiu.UnityCopyApp
             isProcessing = true;
             progress = 0f;
             currentStatus = "正在分析目录与依赖...";
-            _mainThreadContext = SynchronizationContext.Current;
+            _wroteAnyFile = false;
             cancellationTokenSource = new CancellationTokenSource();
             CancellationToken token = cancellationTokenSource.Token;
 
@@ -443,7 +465,7 @@ namespace YiJiu.UnityCopyApp
             isProcessing = true;
             progress = 0f;
             currentStatus = "正在分析依赖...";
-            _mainThreadContext = SynchronizationContext.Current;
+            _wroteAnyFile = false;
             cancellationTokenSource = new CancellationTokenSource();
             CancellationToken token = cancellationTokenSource.Token;
 
@@ -498,12 +520,14 @@ namespace YiJiu.UnityCopyApp
 
         private void FinishOnMainThread()
         {
+            bool wrote = _wroteAnyFile;
             PostToMain(() =>
             {
                 isProcessing = false;
                 progress = 1.0f;
                 currentStatus = "完成";
-                AssetDatabase.Refresh();
+                if (wrote)
+                    AssetDatabase.Refresh();
                 _repaint();
             });
         }
@@ -781,6 +805,7 @@ namespace YiJiu.UnityCopyApp
                     if (!string.IsNullOrEmpty(destDir))
                         Directory.CreateDirectory(destDir);
                     File.Copy(entry.SourcePath, entry.DestPath, true);
+                    _wroteAnyFile = true;
                     copied.Add(entry);
                     if (entry.IsMeta)
                         copiedMeta++;
@@ -888,6 +913,7 @@ namespace YiJiu.UnityCopyApp
                     if (!string.Equals(updated, content, StringComparison.Ordinal))
                     {
                         File.WriteAllText(entry.DestPath, updated, new UTF8Encoding(hadBom));
+                        _wroteAnyFile = true;
                         remappedFiles++;
                         AddLog($"更新 GUID 引用: {Path.GetFileName(entry.DestPath)}");
                     }
@@ -980,7 +1006,9 @@ namespace YiJiu.UnityCopyApp
                         Debug.LogError(message);
                         break;
                     default:
-                        Debug.Log(message);
+                        // 逐文件明细日志在未勾选「显示详细日志」时不再刷 Unity Console
+                        if (showDetailedLogs || forceShow)
+                            Debug.Log(message);
                         break;
                 }
                 _repaint();
@@ -989,23 +1017,62 @@ namespace YiJiu.UnityCopyApp
 
         private void UpdateProgressAndStatus(float p, string s)
         {
-            PostToMain(() =>
+            // 后台线程只写 pending 值，由主线程每帧合并消费一次，避免逐文件刷队列/重绘
+            lock (_progressLock)
             {
-                progress = p;
-                currentStatus = s;
-                _repaint();
-            });
+                _pendingProgress = p;
+                _pendingStatus = s;
+                _progressDirty = true;
+            }
         }
 
         private void PostToMain(Action action)
         {
             if (action == null)
                 return;
-            SynchronizationContext context = _mainThreadContext;
-            if (context != null)
-                context.Post(_ => action(), null);
-            else
-                EditorApplication.delayCall += () => action();
+            lock (_queueLock)
+            {
+                _mainThreadQueue.Enqueue(action);
+            }
+        }
+
+        private void DrainMainThreadQueue()
+        {
+            while (true)
+            {
+                Action action = null;
+                lock (_queueLock)
+                {
+                    if (_mainThreadQueue.Count == 0)
+                        break;
+                    action = _mainThreadQueue.Dequeue();
+                }
+                try
+                {
+                    action?.Invoke();
+                }
+                catch (Exception e)
+                {
+                    Debug.LogException(e);
+                }
+            }
+
+            bool dirty;
+            float p;
+            string s;
+            lock (_progressLock)
+            {
+                dirty = _progressDirty;
+                _progressDirty = false;
+                p = _pendingProgress;
+                s = _pendingStatus;
+            }
+            if (dirty)
+            {
+                progress = p;
+                currentStatus = s;
+                _repaint();
+            }
         }
 
         // ═══════════════════════════════════════════════════════════════════
@@ -1131,7 +1198,7 @@ namespace YiJiu.UnityCopyApp
                 try
                 {
                     foreach (
-                        var package in UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages()
+                        var package in GetRegisteredPackagesCached()
                     )
                     {
                         if (
@@ -1162,6 +1229,31 @@ namespace YiJiu.UnityCopyApp
             return Path.GetFullPath(
                 Path.Combine(ProjectRoot, assetPath.Replace('/', Path.DirectorySeparatorChar))
             );
+        }
+
+        /// <summary>缓存已注册包列表（30 秒 TTL），避免为每个依赖都调用 GetAllRegisteredPackages()。</summary>
+        private static UnityEditor.PackageManager.PackageInfo[] GetRegisteredPackagesCached()
+        {
+            double now = EditorApplication.timeSinceStartup;
+            if (
+                s_cachedPackages == null
+                || now - s_packagesCacheTime > 30.0
+                || now < s_packagesCacheTime
+            )
+            {
+                try
+                {
+                    s_cachedPackages =
+                        UnityEditor.PackageManager.PackageInfo.GetAllRegisteredPackages()
+                        ?? Array.Empty<UnityEditor.PackageManager.PackageInfo>();
+                }
+                catch
+                {
+                    s_cachedPackages = Array.Empty<UnityEditor.PackageManager.PackageInfo>();
+                }
+                s_packagesCacheTime = now;
+            }
+            return s_cachedPackages;
         }
 
         /// <summary>

@@ -123,29 +123,47 @@ namespace D.Tools
              */
             var scanProgress = 0;
             var referencesCount = 0;
-            foreach (var guid in assetGUIDs)
+            try
             {
-                scanProgress++;
-                var path = AssetDatabase.GUIDToAssetPath(guid);
-                if (IsDirectory(path))
-                    continue;
-
-                var dependencies = AssetDatabase.GetDependencies(path);
-                foreach (var dependency in dependencies)
+                foreach (var guid in assetGUIDs)
                 {
+                    scanProgress++;
+                    var path = AssetDatabase.GUIDToAssetPath(guid);
+                    if (string.IsNullOrEmpty(path) || IsDirectory(path))
+                        continue;
+
+                    // 进度条按资产更新（不要放进依赖循环里逐条刷新，否则大工程会被 UI 刷新拖死）
                     EditorUtility.DisplayProgressBar(
-                        $"Scanning guid references on:",
+                        "扫描 GUID 引用...",
                         path,
-                        (float)scanProgress / assetGUIDs.Length
+                        (float)scanProgress / Mathf.Max(1, assetGUIDs.Length)
                     );
 
-                    var dependencyGUID = AssetDatabase.AssetPathToGUID(dependency);
-                    if (inverseReferenceMap.ContainsKey(dependencyGUID))
+                    string[] dependencies;
+                    try
                     {
-                        inverseReferenceMap[dependencyGUID].Add(path);
-                        referencesCount++;
+                        dependencies = AssetDatabase.GetDependencies(path);
+                    }
+                    catch (Exception e)
+                    {
+                        Debug.LogWarning($"GUID 重生成：读取依赖失败 {path}: {e.Message}");
+                        continue;
+                    }
+
+                    foreach (var dependency in dependencies)
+                    {
+                        var dependencyGUID = AssetDatabase.AssetPathToGUID(dependency);
+                        if (inverseReferenceMap.ContainsKey(dependencyGUID))
+                        {
+                            inverseReferenceMap[dependencyGUID].Add(path);
+                            referencesCount++;
+                        }
                     }
                 }
+            }
+            finally
+            {
+                EditorUtility.ClearProgressBar();
             }
 
             var countProgress = 0;
@@ -230,6 +248,15 @@ namespace D.Tools
 
                         if (IsDirectory(referencePath))
                             continue;
+
+                        // 二进制资源（.fbx / .png / 二进制 .asset 等）无法安全按文本改写，直接跳过
+                        if (IsBinaryFile(referencePath))
+                        {
+                            Debug.LogWarning(
+                                $"GUID 重生成：跳过二进制引用文件 {referencePath}"
+                            );
+                            continue;
+                        }
 
                         var contents = File.ReadAllText(referencePath);
 
@@ -320,8 +347,47 @@ namespace D.Tools
             File.SetAttributes(path, attributes);
         }
 
-        public static bool IsDirectory(string path) =>
-            File.GetAttributes(path).HasFlag(FileAttributes.Directory);
+        public static bool IsDirectory(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return false;
+            try
+            {
+                return (File.GetAttributes(path) & FileAttributes.Directory) != 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>粗判文件是否为二进制（读取前 8KB 检查是否含 NUL 字节），避免误改二进制资源。</summary>
+        private static bool IsBinaryFile(string path)
+        {
+            try
+            {
+                using (
+                    var fs = new FileStream(
+                        path,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite
+                    )
+                )
+                {
+                    byte[] buffer = new byte[8192];
+                    int read = fs.Read(buffer, 0, buffer.Length);
+                    for (int i = 0; i < read; i++)
+                        if (buffer[i] == 0)
+                            return true;
+                }
+            }
+            catch
+            {
+                return true; // 无法读取时按不可改处理
+            }
+            return false;
+        }
     }
 }
 

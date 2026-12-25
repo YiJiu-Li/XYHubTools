@@ -13,7 +13,7 @@ MonoBehaviour:
   m_Name: PBR_SGTemplate
   m_EditorClassIdentifier: 
   templateName: PBR_SG
-  targetShader: {fileID: 4800000, guid: bb809bfb606652748b652137cf60d12c, type: 3}
+  targetShader: {fileID: 0}
   texturePropertyMappings:
   - shaderPropertyName: _BaseMap
     textureSuffixes:

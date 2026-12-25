@@ -7,6 +7,22 @@
 
 ## [未发布]
 
+### 新增
+- Unity 智能体 1.7.0 与 MCP 2.5.0 增加工程检索、诊断、Roslyn 影响分析、重入比较、审核稿验收、复现、视觉检查和项目案例复测。poi 预设包含按变更选测的 unity_verify。
+- **AI 交互效率与 Bridge 性能优化**：
+  - **Roslyn 后台预热与片段缓存**：Bridge 启动及域重载后自动在后台预热程序集元数据，`SnippetCompiler` 按源码与编译符号指纹 LRU 缓存（64 条）已编译片段，减少冷启动与重复执行耗时。
+  - **一站式编辑器快照（`unity_editor_snapshot`）**：单次调用返回工程/场景/PlayMode/编译状态、Roslyn 就绪、选中对象及组件、根节点、去重错误摘要与结构化编译错误。
+  - **Console 过滤、刷屏折叠与编译错误**：`unity_get_console_logs` 支持 `levels`、`search`、`deduplicate`、`stack_lines` 与 `CompilationPipeline` 结构化编译错误返回。
+  - **场景树与组件精准过滤**：`unity_get_scene_graph` 支持 `root_path`、`name_filter`、`component_filter`、`active_only`；`unity_get_component` 支持 `properties` 白名单与 `prefab_overrides_only`。
+  - **SemanticBatch 安全原语扩充**：`unity_set_property` / `unity_batch` 新增 `GameObject` 级语义操作（`activeSelf`、`tag`、`layer`、`addComponent`、`removeMissingScripts`）。
+  - **MCP 工具档位选择**：`xy_mcp_server.py` 与 Bridge 面板支持切换「全量 / 点位精简 / 核心+场景 / Shader 专项」（`--groups=...`），按需缩减 Schema Token 开销。
+- **体检器扩展（Prefab 与 Rokid 点位专项）**：`unity_audit_module` 与 `AuditService` 新增 `scope: "prefab"` 和 `scope: "rokid"`；新增 `Agent~/rules/rokid-poi/rules.json` 规则包（检查 Prefab 丢失脚本、业务脚本误挂、跨点位引用、悬空 GUID、直接调用 Rokid/UXR SDK 缺少 Android 宏保护，以及事件订阅与解绑宏不一致）。
+- **工程与点位体检面板**：在 Hub **AI** 分类新增「工程与点位体检」，与 Python MCP 共用 `rules.json` 规则包，支持一键扫描 `scene / prefab / rokid / project`、点击「定位」跳转到对象或资产，以及勾选问题一键复制结构化 AI 修复上下文。
+- **资产预算与批处理联动**：在 Hub **资源** 分类新增「资产预算与批处理」，可配置贴图、视频体积/分辨率上限与模型材质提取检查，扫描超标资源后一键派发贴图压缩、视频压缩与模型材质提取批处理；附带非阻断导入提醒（可在面板内开关）。
+- **Rokid 点位工作台 & 模板一键导入**：在 Hub **Rokid** 分类新增「Rokid 点位工作台」，支持一键生成标准点位目录、不含业务脚本的预建交付 Prefab 与受控会话入口脚本，并整合规范体检 + 资产预算交付自检与报告导出；「功能模板」源码页新增一键导入到目标 `Assets/` 目录及可选命名空间替换。
+
+## [2.10.1 / 已提交基线] - 2026-12-25
+
 ### 修复
 - 文档查看器：`DocumentPath` 改为相对包根解析（同时兼容绝对路径、工程相对路径与包相对路径），修复多个工具 README 打开失败；Markdown 渲染改为预渲染行缓存（仅在内容或皮肤变化时重建），不再每帧重复解析与分配；标题与行内代码/粗体做富文本转义，避免 `<` 破坏排版；水平线识别修正；临时纹理在皮肤切换与窗口关闭时销毁。
 - 工具面板重绘：新增可选接口 `IXYRepaintHostAware`，由 Hub 或浮动窗口注入 `Repaint` 委托，后台操作完成后面板能正常刷新；`XYEditorToolBase` / `XYEditorWindowBase` 捕获面板绘制异常并显示错误与重试按钮，不再每帧刷屏报错。

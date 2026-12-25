@@ -1,0 +1,124 @@
+{
+  "pack": "rokid-poi",
+  "version": "1.0.0",
+  "title": "Rokid 点位与 Prefab 规范体检",
+  "description": "面向 Rokid 点位模块与交付 Prefab 的静态体检规则：检查丢失脚本、业务脚本误挂、跨点位引用、Prefab 悬空引用以及 Android 编译宏保护。",
+  "rules": [
+    {
+      "id": "rokid.prefab-missing-script",
+      "severity": "error",
+      "title": "Prefab 中存在丢失脚本组件",
+      "scope": "prefab",
+      "when": [
+        {
+          "fact": "missingScripts",
+          "gt": 0
+        }
+      ],
+      "evidence": [
+        "path",
+        "missingScripts",
+        "missingScriptNodes"
+      ],
+      "expected": "missingScripts == 0",
+      "fixHint": "恢复丢失脚本原 GUID，或清理对应节点上的 Missing (Mono Script) 组件；嵌套 Prefab 需在源 Prefab 中修正。"
+    },
+    {
+      "id": "rokid.prefab-business-script",
+      "severity": "warning",
+      "title": "交付 Prefab 上直接序列化挂载了业务脚本",
+      "scope": "prefab",
+      "when": [
+        {
+          "fact": "businessScriptCount",
+          "gt": 0
+        }
+      ],
+      "evidence": [
+        "path",
+        "modulePath",
+        "businessScriptCount",
+        "businessScripts"
+      ],
+      "expected": "businessScriptCount == 0",
+      "fixHint": "按 Rokid 点位工程规范，业务 MonoBehaviour 应由模块入口/PoiMgr 在运行时 AddComponent 并显式注入预建节点，不应直接挂在交付 Prefab 上。若为允许的公共组件，可移至 Framework/公共目录。"
+    },
+    {
+      "id": "rokid.prefab-cross-module-ref",
+      "severity": "error",
+      "title": "Prefab 引用了其他点位目录的资产",
+      "scope": "prefab",
+      "when": [
+        {
+          "fact": "crossModuleRefCount",
+          "gt": 0
+        }
+      ],
+      "evidence": [
+        "path",
+        "modulePath",
+        "crossModuleRefCount",
+        "crossModuleRefs"
+      ],
+      "expected": "crossModuleRefCount == 0",
+      "fixHint": "点位资源须独立闭包。将引用的资产及其依赖复制到本点位目录并重新生成 GUID 绑定，或由团队确认后提升到 Framework/公共目录。"
+    },
+    {
+      "id": "rokid.prefab-dangling-ref",
+      "severity": "error",
+      "title": "Prefab 内存在未解析的悬空 GUID 引用",
+      "scope": "prefab",
+      "when": [
+        {
+          "fact": "danglingRefCount",
+          "gt": 0
+        }
+      ],
+      "evidence": [
+        "path",
+        "danglingRefCount",
+        "danglingRefs"
+      ],
+      "expected": "danglingRefCount == 0",
+      "fixHint": "核对对应行号与组件字段，确认是否为已删除资源或缺失的包资源，并重新绑定有效资产。"
+    },
+    {
+      "id": "rokid.android-macro-missing",
+      "severity": "warning",
+      "title": "直接调用 Rokid/UXR SDK 缺少 Android 条件编译保护",
+      "scope": "rokidScript",
+      "when": [
+        {
+          "fact": "unguardedSdkCallCount",
+          "gt": 0
+        }
+      ],
+      "evidence": [
+        "path",
+        "unguardedSdkCallCount",
+        "unguardedSdkCalls"
+      ],
+      "expected": "unguardedSdkCallCount == 0",
+      "fixHint": "将直接调用 Rokid/UXR SDK 或手势接口的运行时代码放入 #if UNITY_ANDROID && !UNITY_EDITOR 块内，并为 Editor 模拟提供独立 #if UNITY_EDITOR 分支。"
+    },
+    {
+      "id": "rokid.android-macro-mismatch",
+      "severity": "error",
+      "title": "事件订阅与解绑所处的条件编译宏不一致",
+      "scope": "rokidScript",
+      "when": [
+        {
+          "fact": "macroMismatchCount",
+          "gt": 0
+        }
+      ],
+      "evidence": [
+        "path",
+        "macroMismatchCount",
+        "macroMismatches"
+      ],
+      "expected": "macroMismatchCount == 0",
+      "fixHint": "确保事件订阅（+= / AddListener）与解绑（-= / RemoveListener）位于完全一致的 #if 条件分支内，避免退出清理失效或二次进入重复触发。"
+    }
+  ]
+}

@@ -3,8 +3,10 @@
 // ═══════════════════════════════════════════════════════════════
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -34,24 +36,64 @@ namespace Framework.XYEditor.Bridge
         private static int _assemblyCounter;
         internal static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
+        private const int SnippetCacheCapacity = 64;
+        private static readonly object SnippetCacheLock = new object();
+        private static readonly Dictionary<string, CompiledAsyncSnippet> SnippetCache =
+            new Dictionary<string, CompiledAsyncSnippet>(StringComparer.Ordinal);
+        private static readonly LinkedList<string> SnippetCacheLru = new LinkedList<string>();
+
+        private static string ComputeSnippetCacheKey(string code, CSharpParseOptions parseOptions)
+        {
+            string defines = parseOptions != null
+                ? string.Join(",", parseOptions.PreprocessorSymbolNames)
+                : "";
+            using (var sha = SHA256.Create())
+            {
+                byte[] bytes = Utf8NoBom.GetBytes((code ?? "") + "\0" + defines);
+                byte[] hash = sha.ComputeHash(bytes);
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++)
+                    sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
         // ═══════════════════════════════════════════════════════════════
         //  公开编译入口
         // ═══════════════════════════════════════════════════════════════
 
         internal static CompiledAsyncSnippet Compile(string code)
         {
+            CSharpParseOptions parseOptions = ParseOptions;
+            string cacheKey = ComputeSnippetCacheKey(code, parseOptions);
+            lock (SnippetCacheLock)
+            {
+                if (SnippetCache.TryGetValue(cacheKey, out var cached))
+                {
+                    SnippetCacheLru.Remove(cacheKey);
+                    SnippetCacheLru.AddLast(cacheKey);
+                    return cached;
+                }
+            }
+
             string usings,
                 body;
             CompilationService.SplitUsings(code, out usings, out body);
 
             CompiledAsyncSnippet snippet;
             string primaryError;
-            if (TryCompile(body, usings, false, out snippet, out primaryError))
+            if (TryCompile(body, usings, false, parseOptions, out snippet, out primaryError))
+            {
+                CacheSnippet(cacheKey, snippet);
                 return snippet;
+            }
 
             string fallbackError;
-            if (TryCompile(body, usings, true, out snippet, out fallbackError))
+            if (TryCompile(body, usings, true, parseOptions, out snippet, out fallbackError))
+            {
+                CacheSnippet(cacheKey, snippet);
                 return snippet;
+            }
 
             var sb = new StringBuilder();
             if (!string.IsNullOrEmpty(primaryError))
@@ -70,10 +112,34 @@ namespace Framework.XYEditor.Bridge
             );
         }
 
+        private static void CacheSnippet(string key, CompiledAsyncSnippet snippet)
+        {
+            if (snippet == null) return;
+            lock (SnippetCacheLock)
+            {
+                if (SnippetCache.ContainsKey(key))
+                {
+                    SnippetCacheLru.Remove(key);
+                    SnippetCacheLru.AddLast(key);
+                    SnippetCache[key] = snippet;
+                    return;
+                }
+                while (SnippetCache.Count >= SnippetCacheCapacity && SnippetCacheLru.First != null)
+                {
+                    string oldest = SnippetCacheLru.First.Value;
+                    SnippetCacheLru.RemoveFirst();
+                    SnippetCache.Remove(oldest);
+                }
+                SnippetCache[key] = snippet;
+                SnippetCacheLru.AddLast(key);
+            }
+        }
+
         internal static bool TryCompile(
             string bodyCode,
             string leadingUsings,
             bool expressionMode,
+            CSharpParseOptions parseOptions,
             out CompiledAsyncSnippet snippet,
             out string error
         )
@@ -90,7 +156,7 @@ namespace Framework.XYEditor.Bridge
             {
                 syntaxTree = CSharpSyntaxTree.ParseText(
                     source,
-                    ParseOptions,
+                    parseOptions ?? ParseOptions,
                     path: "YZJRuntimeAsyncSnippet.cs",
                     encoding: Utf8NoBom
                 );

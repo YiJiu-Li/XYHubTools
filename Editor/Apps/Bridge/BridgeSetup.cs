@@ -102,7 +102,7 @@ namespace Framework.XYEditor.Bridge
                     if (ScriptHash(path) != ScriptHash(StableScript))
                         ScriptWarning = WouldDowngrade(sourceText, installedText)
                             ? "用户级 MCP 版本或工具数量更高。请先核对本工程插件，避免降级。"
-                            : "用户级 MCP 与包内脚本不同，单独重启无法同步。请先暂停共享写入、核对并备份差异，再使用下方「安装 / 更新 MCP」并重连客户端。";
+                            : "共享脚本与包内版本不同。使用工程独立 MCP 时以最近状态查询为准，无需覆盖共享脚本。";
                     return _scriptStatus = source + " / 用户级 " + installed + (ScriptWarning == null ? " / 哈希一致" : "");
                 }
                 catch (Exception ex)
@@ -520,6 +520,38 @@ namespace Framework.XYEditor.Bridge
         ///     python &lt;StableScript&gt; --install-config
         /// 该调用是幂等的：会清掉旧的 xybridge_&lt;工程名&gt; 条目，只保留一条 xybridge。
         /// </summary>
+        private const string PrefToolProfile = "XYBridge_ToolProfile";
+
+        internal static string ToolProfile
+        {
+            get => EditorPrefs.GetString(PrefToolProfile, "all");
+            set => EditorPrefs.SetString(PrefToolProfile, string.IsNullOrEmpty(value) ? "all" : value);
+        }
+
+        private static string GroupsArgSuffix =>
+            string.IsNullOrEmpty(ToolProfile) || ToolProfile == "all"
+                ? ""
+                : " --groups=" + ToolProfile;
+
+        private static string BuildInstallConfigArgs()
+        {
+            return "\"" + StableScript + "\" --install-config" + GroupsArgSuffix;
+        }
+
+        private static string BuildCodexArgsArray(string script)
+        {
+            return string.IsNullOrEmpty(ToolProfile) || ToolProfile == "all"
+                ? "[\"" + script + "\", \"--transport=stdio\"]"
+                : "[\"" + script + "\", \"--transport=stdio\", \"--groups=" + EscapeTomlString(ToolProfile) + "\"]";
+        }
+
+        private static string BuildJsonArgsArray(string script)
+        {
+            return string.IsNullOrEmpty(ToolProfile) || ToolProfile == "all"
+                ? "[\"" + script + "\", \"--transport=stdio\"]"
+                : "[\"" + script + "\", \"--transport=stdio\", \"--groups=" + EscapeJsonString(ToolProfile) + "\"]";
+        }
+
         private static bool EnsureWorkbuddyConfig()
         {
             try
@@ -535,7 +567,7 @@ namespace Framework.XYEditor.Bridge
                 var psi = new ProcessStartInfo
                 {
                     FileName = python,
-                    Arguments = "\"" + StableScript + "\" --install-config",
+                    Arguments = BuildInstallConfigArgs(),
                     UseShellExecute = false,
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
@@ -599,9 +631,8 @@ namespace Framework.XYEditor.Bridge
                 + python
                 + "\""
                 + Environment.NewLine
-                + "args = [\""
-                + script
-                + "\", \"--transport=stdio\"]"
+                + "args = "
+                + BuildCodexArgsArray(script)
                 + Environment.NewLine
                 + "startup_timeout_sec = 30"
                 + Environment.NewLine
@@ -646,7 +677,7 @@ namespace Framework.XYEditor.Bridge
                 + Environment.NewLine
                 + p1 + "\"type\": \"stdio\"," + Environment.NewLine
                 + p1 + "\"command\": \"" + python + "\"," + Environment.NewLine
-                + p1 + "\"args\": [\"" + script + "\", \"--transport=stdio\"]," + Environment.NewLine
+                + p1 + "\"args\": " + BuildJsonArgsArray(script) + "," + Environment.NewLine
                 + p1 + "\"env\": {" + Environment.NewLine
                 + p2 + "\"PYTHONIOENCODING\": \"utf-8\"," + Environment.NewLine
                 + p2 + "\"PYTHONUTF8\": \"1\"" + Environment.NewLine

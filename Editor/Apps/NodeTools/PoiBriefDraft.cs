@@ -51,7 +51,7 @@ namespace Framework.XYEditor.Tools
     internal sealed class PoiBriefDraft : ScriptableSingleton<PoiBriefDraft>
     {
         public string audioPaths, uiPaths, videoPaths, templateScriptPaths;
-        public string title, script, requirements;
+        public string title, script, requirements, resourceNotes;
         public BriefReference root = new BriefReference();
         public List<BriefResource> resources = new List<BriefResource>();
         public bool includeTree = true;
@@ -59,7 +59,25 @@ namespace Framework.XYEditor.Tools
 
         internal bool MigrateResources()
         {
-            if (resources.Count == 0) return false;
+            // Earlier releases appended a labelled list to the task. Preserve any later user text.
+            bool split = false;
+            if (!string.IsNullOrEmpty(requirements) && requirements.Contains("旧草稿资源备注"))
+            {
+                var lines = new List<string>(requirements.Replace("\r\n", "\n").Split('\n'));
+                int pos = lines.IndexOf("旧草稿资源备注");
+                if (pos >= 0 && pos + 1 < lines.Count && lines[pos + 1].StartsWith("- "))
+                {
+                    lines.RemoveAt(pos);
+                    while (pos < lines.Count && lines[pos].StartsWith("- "))
+                    {
+                        resourceNotes = AddLine(resourceNotes, lines[pos]);
+                        lines.RemoveAt(pos);
+                    }
+                    requirements = string.Join("\n", lines).TrimEnd();
+                    split = true;
+                }
+            }
+            if (resources.Count == 0) return split;
             var notes = new StringBuilder();
             foreach (var row in resources)
             {
@@ -82,7 +100,7 @@ namespace Framework.XYEditor.Tools
                 notes.Append("- ").Append(row.group).Append(" ").Append(row.role)
                     .Append(" ").Append(path).Append(" ").AppendLine(row.note);
             }
-            if (notes.Length > 0) requirements = AddLine(requirements, "旧草稿资源备注\n" + notes.ToString().TrimEnd());
+            if (notes.Length > 0) resourceNotes = AddLine(resourceNotes, notes.ToString().TrimEnd());
             resources.Clear();
             return true;
         }
@@ -126,6 +144,8 @@ namespace Framework.XYEditor.Tools
                 AppendPaths(text, "视频", videoPaths);
                 AppendPaths(text, "模板脚本", templateScriptPaths);
             }
+            if (!string.IsNullOrWhiteSpace(resourceNotes))
+                text.AppendLine("\n## 资源备注").AppendLine(resourceNotes);
             if (node && includeTree) text.AppendLine().Append(PoiContext.BuildContext(new[] { node }));
             return text.ToString();
         }

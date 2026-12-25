@@ -38,6 +38,7 @@ namespace Framework.XYEditor
         // ── 生命周期（自动管理）──────────────────────────────────────────
         public void OnEnable()
         {
+            if (_panel != null) return;
             _panel = CreatePanel(() => _repaintHost());
             _panel.Init();
         }

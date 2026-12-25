@@ -97,17 +97,22 @@ namespace Framework.XYEditor.Bridge
             }
         }
 
-        private static Texture2D CaptureSceneView(int width, int height)
+        internal static Texture2D CaptureSceneView(int width, int height)
         {
             var sceneView = SceneView.lastActiveSceneView;
             if (sceneView == null)
                 return null;
 
-            var camera = sceneView.camera;
+            return CaptureCamera(sceneView.camera,width,height);
+        }
+
+        internal static Texture2D CaptureCamera(Camera camera, int width, int height)
+        {
             if (camera == null)
                 return null;
 
             var oldTargetTexture = camera.targetTexture;
+            var oldActive = RenderTexture.active;
             RenderTexture rt = null;
             Texture2D tex = null;
             try
@@ -132,7 +137,7 @@ namespace Framework.XYEditor.Bridge
             }
             finally
             {
-                RenderTexture.active = null;
+                RenderTexture.active = oldActive;
                 camera.targetTexture = oldTargetTexture;
                 if (rt != null)
                     RenderTexture.ReleaseTemporary(rt);

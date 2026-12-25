@@ -27,7 +27,7 @@ from contextlib import contextmanager
 import urllib.request, urllib.error, urllib.parse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SERVER_VERSION = "2.4.0"
+SERVER_VERSION = "2.5.0"
 with open(__file__, "rb") as _script_file:
     RUNNING_SCRIPT_SHA256 = hashlib.sha256(_script_file.read()).hexdigest()
 
@@ -441,6 +441,7 @@ class UnitySocket:
             self._n += 1
             req_id = str(self._n)
             if not self._send({"id": req_id, "type": t, "message": m, "token": self._token,
+                               "client": "XY MCP " + SERVER_VERSION + " " + os.path.abspath(__file__),
                                "expectedProjectPath": self.project_path, "expectedEditorSessionId": self.editor_session}):
                 return {"ok": False, "error": "写入连接失败；执行结果未知，未自动重放请求", "outcomeUnknown": True, "retryable": False}
 
@@ -1047,8 +1048,14 @@ def cmd_use_project(keyword: str) -> str:
             UP.set_instance(inst)
             UP.binding_blocked = False
             if UP.connect():
-                return PipelineToolResult("已绑定并核验 TCP 工程：" + UP.project_path)
-            failure = UP._last_error
+                status = UP.call("status", timeout_s=5.0)
+                if (status.get("ok") and _same_project(UP.project_path, status.get("projectPath"))
+                        and status.get("processId") == inst.get("pid")):
+                    return PipelineToolResult("已绑定并核验 TCP 工程：" + UP.project_path)
+                failure = status.get("error") or "工程状态或进程不匹配，请重新绑定。"
+                UP.close()
+            else:
+                failure = UP._last_error
             UP.binding_blocked = True
             return PipelineToolResult("❌ " + str(failure), True)
         if not project or not os.path.isdir(project) or any(_same_project(project, i.get("projectPath")) for i in live):
@@ -1156,11 +1163,23 @@ ALL_TOOLS = [
         }}
     },
     {
+        "name": "unity_editor_snapshot",
+        "description": "一站式获取当前编辑器完整快照（工程/场景/PlayMode/编译状态、Roslyn就绪、选中对象及组件、根节点列表、去重错误摘要与编译错误），替代多次查询。",
+        "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+    },
+    {
         "name": "unity_get_console_logs",
-        "description": "读取最近 N 条 Unity Console 日志（默认 50）",
+        "description": "读取 Unity Console 日志（默认去重折叠、普通日志省堆栈，可选按级别/关键词过滤并附带结构化编译错误）。",
         "inputSchema": {
             "type": "object",
-            "properties": {"count": {"type": "number", "description": "日志条数"}},
+            "properties": {
+                "count": {"type": "integer", "minimum": 1, "maximum": 500, "description": "最大返回条数（默认 50）"},
+                "levels": {"type": "array", "items": {"type": "string"}, "description": "级别过滤，如 [\"Error\", \"Exception\", \"Warning\"]"},
+                "search": {"type": "string", "description": "关键词过滤（匹配消息或堆栈）"},
+                "deduplicate": {"type": "boolean", "default": True, "description": "是否按类型+消息折叠刷屏日志"},
+                "stack_lines": {"type": "integer", "minimum": 0, "maximum": 50, "default": 8, "description": "错误/警告保留的最大堆栈行数"},
+                "include_compiler_errors": {"type": "boolean", "default": True, "description": "是否附带最新结构化编译错误"}
+            },
             "required": [],
         },
     },
@@ -1185,10 +1204,17 @@ ALL_TOOLS = [
     },
     {
         "name": "unity_get_scene_graph",
-        "description": "获取场景层级结构（指定深度，0=无限）",
+        "description": "获取场景层级结构，支持按子树路径、名称或组件类型精准过滤以减少返回体积。",
         "inputSchema": {
             "type": "object",
-            "properties": {"depth": {"type": "number", "description": "层级深度"}},
+            "properties": {
+                "depth": {"type": "integer", "minimum": 0, "description": "层级深度（0=不限）"},
+                "root_path": {"type": "string", "description": "仅遍历指定层级子树，如 Canvas/Panel"},
+                "name_filter": {"type": "string", "description": "按节点名称子串过滤"},
+                "component_filter": {"type": "string", "description": "按组件类型过滤，如 VideoPlayer 或 Button"},
+                "active_only": {"type": "boolean", "description": "仅返回 activeInHierarchy 为 true 的节点"},
+                "max_objects": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "过滤模式最多返回节点数（默认 500）"}
+            },
             "required": [],
         },
     },
@@ -1215,16 +1241,21 @@ ALL_TOOLS = [
     },
     {
         "name": "unity_get_component",
-        "description": "读取 GameObject 组件属性。格式: 目标名称|组件类型(可选)。如 'Main Camera' 或 'Main Camera|UnityEngine.Camera'",
+        "description": "读取 GameObject 组件属性，支持按字段白名单或仅返回 Prefab 覆写属性。target 可写 '节点名' 或 '节点名|组件类型'。",
         "inputSchema": {
             "type": "object",
-            "properties": {"target": {"type": "string"}},
+            "properties": {
+                "target": {"type": "string", "description": "目标名称或 '目标|组件类型'"},
+                "component_type": {"type": "string", "description": "可选组件类型（若 target 未含 |）"},
+                "properties": {"type": "array", "items": {"type": "string"}, "description": "只返回指定属性名"},
+                "prefab_overrides_only": {"type": "boolean", "description": "仅返回 Prefab 实例的覆写属性"}
+            },
             "required": ["target"],
         },
     },
     {
         "name": "unity_set_property",
-        "description": "修改 GameObject 组件属性（走 Undo，可 Ctrl+Z 撤销）。格式: 目标名称|属性路径|值。属性路径支持友好名和序列化名，如 'Main Camera|Transform.localPosition|1,2,3' 或 'Cube|m_LocalScale.x|2'。拒绝选择歧义和无法证明的字段；支持 bool、Int32、float/double、string、非 Flags Int32 CLR 枚举、Vector2/3/4、Color、可证明类型的资源引用。显式 null 才可清空。目标限定编辑态场景，名称含禁用对象；可用 gid:、iid: 或 scene:Assets/X.unity::Root/Child。",
+        "description": "修改编辑态场景对象属性/操作（走 Undo）。格式 '目标|属性|值'：支持组件字段（如 'Main Camera|Transform.localPosition|1,2,3'）与 GameObject 原语（activeSelf、tag、layer、addComponent（已有该类型时跳过）、removeMissingScripts）。目标支持 gid:/iid:/scene:X::Root。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1450,18 +1481,19 @@ ALL_TOOLS.append({
 })
 ALL_TOOLS.append({
     "name": "unity_audit_module",
-    "description": "Unity 采集事实，按规则包（Agent~/rules/<pack>/rules.json）返回结构化发现。默认只读，只有明确指定 indexPersistence=readWrite 才会写 Library/XYBridge 下的索引缓存。scope=scene 检查当前场景（需要 Unity 开着）；scope=project 检查工程资产（GUID 重复 / asmdef 断裂 / 悬空引用），可离线运行。",
+    "description": "Unity 采集事实，按规则包（Agent~/rules/<pack>/rules.json）返回结构化发现。默认只读，只有明确指定 indexPersistence=readWrite 才会写 Library/XYBridge 下的索引缓存。scope=scene 检查当前场景；scope=project 检查工程资产（GUID 重复 / asmdef 断裂 / 悬空引用）；scope=prefab 检查 Prefab 丢失脚本/业务脚本误挂/跨点位引用；scope=rokid 同时检查 Prefab 与 C# Android 宏保护。",
     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
-        "scope": {"type": "string", "enum": ["scene", "project"], "default": "scene"},
-        "projectPath": {"type": "string", "description": "scope=project 时体检哪个工程（根目录）。不填则用当前绑定的 Unity 工程"},
-        "rulePack": {"type": "string", "description": "只跑某个规则包，如 unity-core"},
+        "scope": {"type": "string", "enum": ["scene", "project", "prefab", "rokid"], "default": "scene"},
+        "projectPath": {"type": "string", "description": "scope=project/prefab/rokid 时体检哪个工程（根目录）。不填则用当前绑定的 Unity 工程"},
+        "prefabPath": {"type": "string", "description": "scope=prefab/rokid 时可选指定单个 Assets/...prefab 文件"},
+        "rulePack": {"type": "string", "description": "只跑某个规则包，如 unity-core 或 rokid-poi"},
         "rulePackPath": {"type": "string", "description": "额外加载一个 rules.json（本地试验用）"},
         "ruleIds": {"type": "array", "items": {"type": "string"}, "maxItems": 50,
                     "description": "只跑指定规则 id"},
-        "offline": {"type": "boolean", "description": "project only: no Editor discovery, no global rule fallback; provide projectPath"},
+        "offline": {"type": "boolean", "description": "project/prefab/rokid only: no Editor discovery, no global rule fallback; provide projectPath"},
         "indexPersistence": {"type": "string", "enum": ["memory", "readOnly", "readWrite"], "default": "memory",
-            "description": "仅 project。memory 不访问磁盘索引，readOnly 只读取已有索引，readWrite 允许原子更新 Library/XYBridge/audit-index-v1.json。只缓存 .meta 的版本指纹和 GUID，续扫游标不跨进程。"},
-        "modulePath": {"type": "string", "description": "project-relative Assets folder; prioritize this module and discovered dependencies"},
+            "description": "仅 project/prefab/rokid。memory 不访问磁盘索引，readOnly 只读取已有索引，readWrite 允许原子更新 Library/XYBridge/audit-index-v1.json。只缓存 .meta 的版本指纹和 GUID，续扫游标不跨进程。"},
+        "modulePath": {"type": "string", "description": "project-relative Assets folder; prioritize/filter this module"},
         "dependencyPaths": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
         "optionalDependencyGuids": {"type": "array", "items": {"type": "string"}, "maxItems": 64,
             "description": "调用方明确声明可选的 32 位十六进制资源 GUID。仅标记影响依据，保留所有告警。续扫需保持一致。"},
@@ -1486,6 +1518,8 @@ def validate_arguments(value, schema, path="arguments"):
         "integer": type(value) is int,
         "number": type(value) in (int, float) and math.isfinite(value),
     }
+    if isinstance(value,str) and not schema.get("minLength",0)<=len(value)<=schema.get("maxLength",len(value)):
+        raise ValueError(path + " 长度超出范围")
     if kind and not valid.get(kind, False):
         raise ValueError(path + " 类型应为 " + kind)
     if "enum" in schema and value not in schema["enum"]:
@@ -2754,6 +2788,405 @@ def _resolve_project_root(args):
     return None
 
 
+_PREFAB_SHARED_SEGMENTS = (
+    "/plugins/", "/thirdparty/", "/textmesh pro/", "/tmpro/", "/framework/",
+    "/rokid/", "/uxr/", "/xyhubtools/", "/samples/", "/demos/", "/editor/",
+)
+_ROKID_SDK_IDENT = re.compile(
+    r"\b(?:RKCameraRig|RKHand|RKVirtualController|GesEventInput|GestureType|HandType|"
+    r"ARSession|NativeInterface|UPalm|UGrip|UScale|UThrow|UButton|UAccept|UGesWrist|Rokid\.\w+)\b"
+)
+_ROKID_SUB_RE = re.compile(r"\b([\w.]+)\s*(?:\+=|\.AddListener\s*\()")
+_ROKID_UNSUB_RE = re.compile(r"\b([\w.]+)\s*(?:-=|\.RemoveListener\s*\()")
+
+
+def _audit_discover_modules(by_guid, content):
+    modules = set()
+    for rel, _ in content:
+        if rel.endswith("/ModuleConfigAsset.asset"):
+            modules.add(rel.rsplit("/", 1)[0])
+    for rows in by_guid.values():
+        for row in rows:
+            if row.get("source") != "Assets":
+                continue
+            p = row.get("path", "")
+            if p.endswith("/ModuleConfigAsset.asset"):
+                modules.add(p.rsplit("/", 1)[0])
+            elif p.startswith("Assets/Modules/") and p.count("/") >= 3:
+                modules.add("/".join(p.split("/")[:3]))
+    return sorted(modules)
+
+
+def _audit_owning_module(rel, modules):
+    best = ""
+    for mod in modules:
+        if _ctx_under(rel, mod) and len(mod) > len(best):
+            best = mod
+    return best
+
+
+def _audit_is_business_script(script_path, source):
+    if source != "Assets" or not script_path or not script_path.lower().endswith(".cs"):
+        return False
+    low = "/" + script_path.lower()
+    return not any(seg in low for seg in _PREFAB_SHARED_SEGMENTS)
+
+
+def _audit_macro_has_android(stack):
+    for expr in stack:
+        if re.search(r"(?<![!\w])UNITY_ANDROID\b", expr):
+            return True
+    return False
+
+
+def _audit_macro_has_editor_or_android(stack):
+    for expr in stack:
+        if re.search(r"(?<![!\w])(?:UNITY_ANDROID|UNITY_EDITOR)\b", expr):
+            return True
+    return False
+
+
+def _audit_inspect_rokid_script(rel, text):
+    code = _ctx_mask_cs(text)
+    stack = []
+    unguarded = []
+    subs = {}
+    unsubs = {}
+    for line_no, raw_line in enumerate(code.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            m_if = re.match(r"^#\s*if\s+(.+)$", stripped)
+            if m_if:
+                stack.append(re.sub(r"\s+", " ", m_if.group(1).strip()))
+                continue
+            m_elif = re.match(r"^#\s*elif\s+(.+)$", stripped)
+            if m_elif and stack:
+                prev = stack.pop()
+                stack.append("!(%s) && (%s)" % (prev, re.sub(r"\s+", " ", m_elif.group(1).strip())))
+                continue
+            if re.match(r"^#\s*else\b", stripped) and stack:
+                prev = stack.pop()
+                stack.append("!(%s)" % prev)
+                continue
+            if re.match(r"^#\s*endif\b", stripped) and stack:
+                stack.pop()
+                continue
+            continue
+        if re.match(r"^(?:using|namespace)\b", stripped):
+            continue
+        sig = " && ".join(stack) if stack else "<none>"
+        if _ROKID_SDK_IDENT.search(stripped) and not _audit_macro_has_editor_or_android(stack):
+            m_sdk = _ROKID_SDK_IDENT.search(stripped)
+            unguarded.append({"line": line_no, "symbol": m_sdk.group(0), "macro": sig})
+        for m_sub in _ROKID_SUB_RE.finditer(stripped):
+            subs.setdefault(m_sub.group(1), []).append((line_no, sig))
+        for m_unsub in _ROKID_UNSUB_RE.finditer(stripped):
+            unsubs.setdefault(m_unsub.group(1), []).append((line_no, sig))
+    mismatches = []
+    for target, sub_rows in sorted(subs.items()):
+        unsub_rows = unsubs.get(target)
+        if not unsub_rows:
+            continue
+        sub_macros = sorted({sig for _, sig in sub_rows})
+        unsub_macros = sorted({sig for _, sig in unsub_rows})
+        if sub_macros != unsub_macros:
+            mismatches.append({
+                "event": target,
+                "subscribeLines": [ln for ln, _ in sub_rows][:8],
+                "subscribeMacros": sub_macros,
+                "unsubscribeLines": [ln for ln, _ in unsub_rows][:8],
+                "unsubscribeMacros": unsub_macros,
+            })
+    return {
+        "path": rel,
+        "unguardedSdkCallCount": len(unguarded),
+        "unguardedSdkCalls": unguarded[:20],
+        "macroMismatchCount": len(mismatches),
+        "macroMismatches": mismatches[:20],
+    }
+
+
+def _audit_inspect_prefab(root, rel, by_guid, modules, optional, edges):
+    full = _ctx_local(root, rel)
+    size = os.path.getsize(full)
+    if size == 0:
+        return None, "empty prefab: " + rel
+    if size > 16 * 1024 * 1024:
+        return None, "prefab exceeds 16 MiB limit: " + rel
+    with open(full, "rb") as stream:
+        raw = stream.read()
+    if b"\x00" in raw:
+        return None, "binary serialized prefab requires Editor: " + rel
+    lines = raw.decode("utf-8-sig").splitlines()
+    go_names = {}
+    doc_re = re.compile(r"^--- !u!(\d+) &(-?\d+)(?:\s+stripped)?[ \t]*$")
+    docs = []
+    for idx, line in enumerate(lines):
+        m = doc_re.match(line)
+        if m:
+            docs.append((idx, m.group(1), m.group(2)))
+    owning_module = _audit_owning_module(rel, modules)
+    nested_count = 0
+    missing_nodes = []
+    business_scripts = []
+    unresolved_scripts = []
+
+    for d_idx, (start, kind, fid) in enumerate(docs):
+        end = docs[d_idx + 1][0] if d_idx + 1 < len(docs) else len(lines)
+        if kind == "1001":
+            nested_count += 1
+        elif kind == "1":
+            for j in range(start + 1, end):
+                nm = re.match(r"^  m_Name:\s*(.*?)\s*$", lines[j])
+                if nm:
+                    go_names[fid] = nm.group(1)
+                    break
+    for d_idx, (start, kind, fid) in enumerate(docs):
+        if kind != "114":
+            continue
+        end = docs[d_idx + 1][0] if d_idx + 1 < len(docs) else len(lines)
+        go_fid, script_fid, script_guid, script_line = None, None, None, start + 1
+        for j in range(start + 1, end):
+            line = lines[j]
+            if go_fid is None:
+                mg = re.match(r"^  m_GameObject:\s*\{fileID:\s*(-?\d+)", line)
+                if mg:
+                    go_fid = mg.group(1)
+            if script_fid is None:
+                ms = re.match(r"^  m_Script:\s*\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]{32}))?", line)
+                if ms:
+                    script_fid = ms.group(1)
+                    script_guid = ms.group(2).lower() if ms.group(2) else None
+                    script_line = j + 1
+        node_name = go_names.get(go_fid, "(PrefabInstance/Root)")
+        if script_fid == "0" or (script_fid is not None and not script_guid):
+            missing_nodes.append(node_name)
+        elif script_guid and not _is_builtin_guid(script_guid):
+            if script_guid not in by_guid and script_guid not in optional:
+                unresolved_scripts.append((script_guid, node_name))
+            else:
+                targets = by_guid.get(script_guid, [])
+                for t in targets:
+                    if _audit_is_business_script(t.get("path", ""), t.get("source", "")):
+                        business_scripts.append({
+                            "node": node_name,
+                            "script": t["path"],
+                            "line": script_line,
+                        })
+                        break
+
+    edges[rel] = _asset_edges(lines, optional)
+    return {
+        "path": rel,
+        "modulePath": owning_module,
+        "nodeCount": len(go_names),
+        "nestedPrefabCount": nested_count,
+        "missingScripts": len(missing_nodes),
+        "missingScriptNodes": missing_nodes[:20],
+        "businessScriptCount": len(business_scripts),
+        "businessScripts": business_scripts[:20],
+        "_scripts": unresolved_scripts,
+    }, None
+
+
+def _asset_edges(lines, optional):
+    return [(g, n) for n, line in enumerate(lines, 1) for match in _GUID_REF.finditer(line)
+            for g in [match.group(1).lower()] if g not in optional and not _is_builtin_guid(g)]
+
+
+def _resolve_prefab_edges(root, prefabs, edges, by_guid, modules, optional, editor, warnings):
+    # Retain edges, not full documents. Load nested serialized dependencies once per scan.
+    pending = list(edges)
+    failed = set()
+    unknown = set()
+    while pending:
+        path = pending.pop()
+        for guid, _ in edges[path]:
+            rows = by_guid.get(guid, [])
+            if not rows:
+                unknown.add(guid)
+            if len(rows) != 1 or rows[0].get("source") != "Assets":
+                continue
+            dest = rows[0]["path"]
+            if dest in edges or os.path.splitext(dest)[1].lower() not in _AUDIT_EXTS:
+                continue
+            edges[dest] = []
+            try:
+                with open(_ctx_local(root, dest), "rb") as stream:
+                    raw = stream.read(16 * 1024 * 1024 + 1)
+                if len(raw) > 16 * 1024 * 1024 or b"\x00" in raw:
+                    raise ValueError("binary or oversized dependency")
+                edges[dest] = _asset_edges(raw.decode("utf-8").splitlines(), optional)
+                pending.append(dest)
+            except (OSError, ValueError) as ex:
+                failed.add(dest)
+                warnings.append("未能检查依赖 %s: %s" % (dest, ex))
+
+    verified = {}
+    if editor:
+        todo = sorted(unknown)
+        for i in range(0, len(todo), 60):
+            chunk = [{"guid": g, "status": "unknown"} for g in todo[i:i + 60]]
+            resolved, _ = _audit_verify_assets(root, editor, chunk)
+            verified.update(resolved)
+    for fact in prefabs:
+        for g, node in fact.pop("_scripts"):
+            if verified.get(g) == "":
+                fact["missingScripts"] += 1
+                if len(fact["missingScriptNodes"]) < 20:
+                    fact["missingScriptNodes"].append(node)
+        start, owner = fact["path"], fact["modulePath"]
+        stack, visited, cross, dangling, unresolved = [start], {start}, {}, [], 0
+        while stack:
+            path = stack.pop()
+            for guid, line in edges[path]:
+                rows = by_guid.get(guid, [])
+                if len(rows) != 1:
+                    if verified.get(guid) == "":
+                        dangling.append({"guid": guid, "line": line, "source": path})
+                    elif not verified.get(guid):
+                        unresolved += 1
+                    continue
+                if rows[0].get("source") != "Assets":
+                    continue
+                dest = rows[0]["path"]
+                other = _audit_owning_module(dest, modules)
+                if owner and other and owner != other:
+                    cross.setdefault(guid, dict(guid=guid, targetPath=dest, targetModule=other, line=line, source=path))
+                if dest in failed:
+                    unresolved += 1
+                elif dest in edges and dest not in visited:
+                    visited.add(dest)
+                    stack.append(dest)
+        fact.update(crossModuleRefCount=len(cross), crossModuleRefs=list(cross.values())[:20],
+                    danglingRefCount=len(dangling), danglingRefs=dangling[:20], unverifiedRefCount=unresolved)
+
+
+def _prefab_or_rokid_facts(args, warnings, scope):
+    root = _resolve_project_root(args)
+    if not root:
+        return None, (
+            "无法定位要体检的工程：请显式传 projectPath（工程根目录），"
+            "或先让 Unity 打开该工程"
+        )
+    if not os.path.isdir(os.path.join(root, "Assets")):
+        return None, "不是 Unity 工程（找不到 Assets 目录）: " + root
+    errors, stats = [], {"cacheHits": 0, "cacheMisses": 0}
+    optional = {g.lower() for g in args.get("optionalDependencyGuids", [])}
+    if any(not re.fullmatch(r"[a-f0-9]{32}", g) for g in optional):
+        raise ValueError("optionalDependencyGuids must contain 32 hexadecimal digits per GUID")
+    editor = _audit_editor(root, args)
+    owners, by_guid, _by_name, _sources, content, missing_packages, meta_count, _parsed_meta, _rev = _audit_collect_index(
+        root, editor, stats, errors, args.get("indexPersistence", "memory")
+    )
+    modules = _audit_discover_modules(by_guid, content)
+
+    mod_filter = (args.get("modulePath") or "").strip().rstrip("/")
+    if mod_filter:
+        if "\\" in mod_filter or not mod_filter.startswith("Assets") or any(p in ("", ".", "..") for p in mod_filter.split("/")):
+            raise ValueError("modulePath must be a clean Assets/... relative folder")
+        if not os.path.isdir(_ctx_local(root, mod_filter)):
+            raise ValueError("modulePath does not exist: " + mod_filter)
+    prefab_filter = (args.get("prefabPath") or "").strip()
+    if prefab_filter:
+        if "\\" in prefab_filter or not prefab_filter.startswith("Assets/") or not prefab_filter.lower().endswith(".prefab"):
+            raise ValueError("prefabPath must be an Assets/.../*.prefab path")
+        if not os.path.isfile(_ctx_local(root, prefab_filter)):
+            raise ValueError("prefabPath does not exist: " + prefab_filter)
+
+    max_items = int(args.get("maxObjects") or 2000)
+    prefab_paths = []
+    for rel, _state in content:
+        if not rel.lower().endswith(".prefab"):
+            continue
+        if prefab_filter and rel != prefab_filter:
+            continue
+        if mod_filter and not _ctx_under(rel, mod_filter):
+            continue
+        prefab_paths.append(rel)
+    prefab_paths.sort()
+    prefab_candidates = len(prefab_paths)
+    script_candidates = 0
+    truncated = len(prefab_paths) > max_items
+    prefab_paths = prefab_paths[:max_items]
+
+    edges, prefabs, skipped_prefabs = {}, [], []
+    for rel in prefab_paths:
+        try:
+            fact, err = _audit_inspect_prefab(root, rel, by_guid, modules, optional, edges)
+        except (OSError, ValueError) as ex:
+            err = rel + " " + str(ex)
+        if err:
+            skipped_prefabs.append(rel)
+            warnings.append(err)
+        else:
+            prefabs.append(fact)
+    _resolve_prefab_edges(root, prefabs, edges, by_guid, modules, optional, editor, warnings)
+    unverified = sum(p["unverifiedRefCount"] for p in prefabs)
+    if unverified:
+        warnings.append("未确认的引用共 %d 项。" % unverified)
+
+    rokid_scripts = []
+    if scope == "rokid":
+        cs_paths = []
+        for rows in by_guid.values():
+            for row in rows:
+                if row.get("source") != "Assets":
+                    continue
+                p = row.get("path", "")
+                if not p.lower().endswith(".cs"):
+                    continue
+                if mod_filter and not _ctx_under(p, mod_filter):
+                    continue
+                if not _audit_is_business_script(p, "Assets"):
+                    continue
+                cs_paths.append(p)
+        cs_paths = sorted(set(cs_paths))
+        script_candidates = len(cs_paths)
+        if len(cs_paths) > max_items:
+            truncated = True
+            cs_paths = cs_paths[:max_items]
+        for rel in cs_paths:
+            try:
+                full = _ctx_local(root, rel)
+                if os.path.getsize(full) > 2 * 1024 * 1024:
+                    continue
+                with open(full, "rb") as stream:
+                    raw = stream.read()
+                if b"\x00" in raw:
+                    continue
+                rokid_scripts.append(_audit_inspect_rokid_script(rel, raw.decode("utf-8-sig", errors="replace")))
+            except OSError as ex:
+                warnings.append("读取脚本失败 %s: %s" % (rel, ex))
+
+    if script_candidates > len(rokid_scripts):
+        warnings.append("未检查的脚本共 %d 个。" % (script_candidates - len(rokid_scripts)))
+    if not prefabs and not rokid_scripts:
+        warnings.append("没有可检查的目标。")
+    if skipped_prefabs:
+        warnings.append("部分 Prefab 未能文本解析（可能为二进制序列化或超大文件），共 %d 个。" % len(skipped_prefabs))
+    if errors:
+        warnings.append("部分索引不可读，共 %d 项。" % len(errors))
+    return {
+        "scope": scope,
+        "projectPath": root.replace("\\", "/"),
+        "modules": modules,
+        "prefabs": prefabs,
+        "rokidScripts": rokid_scripts,
+        "prefabCount": len(prefabs),
+        "prefabCandidates": prefab_candidates,
+        "scriptCandidates": script_candidates,
+        "unverifiedRefCount": unverified,
+        "indexIssueCount": len(errors),
+        "rokidScriptCount": len(rokid_scripts),
+        "truncated": truncated,
+        "rulePacks": _project_rule_packs(root, warnings, args),
+        "warnings": warnings,
+    }, None
+
+
 def _project_facts(args, warnings):
     root = _resolve_project_root(args)
     if not root:
@@ -2824,12 +3257,14 @@ def _load_rule_packs(facts, args, warnings):
 def run_audit(args):
     """默认只读。仅在显式允许后更新工程的 Library 索引缓存。"""
     scope = args.get("scope") or "scene"
-    if scope == "scene" and any(k in args for k in ("modulePath", "dependencyPaths", "optionalDependencyGuids",
+    if scope == "scene" and any(k in args for k in ("modulePath", "prefabPath", "dependencyPaths", "optionalDependencyGuids",
                                                    "scanBudgetBytes", "continuation", "offline", "indexPersistence",
                                                    "reviewReferences", "referenceContinuation")):
-        raise ValueError("project scan options require scope=project")
-    if scope == "project" and "sceneContinuation" in args:
+        raise ValueError("project/prefab scan options require scope=project, prefab, or rokid")
+    if scope != "scene" and "sceneContinuation" in args:
         raise ValueError("sceneContinuation requires scope=scene")
+    if scope not in ("prefab", "rokid") and "prefabPath" in args:
+        raise ValueError("prefabPath requires scope=prefab or rokid")
     if "referenceContinuation" in args:
         if ("continuation" in args or not args.get("reviewReferences", True) or
                 not re.fullmatch(r"[0-9a-f]{32}", args["referenceContinuation"])):
@@ -2841,8 +3276,10 @@ def run_audit(args):
         facts, error = _scene_facts(args)
     elif scope == "project":
         facts, error = _project_facts(args, [])
+    elif scope in ("prefab", "rokid"):
+        facts, error = _prefab_or_rokid_facts(args, [], scope)
     else:
-        facts, error = None, "audit scope 只支持 scene / project，收到: " + str(scope)
+        facts, error = None, "audit scope 只支持 scene / project / prefab / rokid，收到: " + str(scope)
     if error:
         return PipelineToolResult(
             json.dumps({"ok": False, "error": error}, ensure_ascii=False), True
@@ -2885,6 +3322,10 @@ def run_audit(args):
             pack_failed = True
             continue
         for rule in rules:
+            if not isinstance(rule, dict) or not isinstance(rule.get("id"), str):
+                pack_failed = True
+                warnings.append("无效的规则条目 " + str(pack.get("name")))
+                continue
             rid = rule.get("id")
             if only and rid not in only:
                 continue
@@ -2920,6 +3361,17 @@ def run_audit(args):
                              unknownCount=page["unverifiedOccurrencesThisPage"], ambiguousCount=page["ambiguousOccurrencesThisPage"])
                     incomplete = bool(page["hasMore"] or args.get("continuation") or page["skippedThroughPage"] or
                                       r["unknownCount"] or r["ambiguousCount"] or project["indexIssueCount"])
+            elif kind == "prefab" and scope in ("prefab", "rokid") and isinstance(facts.get("prefabs"), list):
+                targets = facts["prefabs"]
+                r.update(rangeUnit="prefabs", candidateCount=facts["prefabCandidates"], checkedCount=len(targets),
+                         skippedCount=facts["prefabCandidates"]-len(targets), unknownCount=facts["unverifiedRefCount"])
+                incomplete = bool(r["skippedCount"] or r["unknownCount"] or facts["indexIssueCount"] or
+                                  (not targets and not facts["rokidScripts"]))
+            elif kind == "rokidScript" and scope == "rokid" and isinstance(facts.get("rokidScripts"), list):
+                targets = facts["rokidScripts"]
+                r.update(rangeUnit="scripts", candidateCount=facts["scriptCandidates"], checkedCount=len(targets),
+                         skippedCount=facts["scriptCandidates"]-len(targets))
+                incomplete = bool(r["skippedCount"] or facts["indexIssueCount"] or (not targets and not facts["prefabs"]))
             else:
                 r["reason"] = "rule scope %s requires matching facts; requested scope=%s" % (kind, scope)
                 if rid in only:
@@ -2955,7 +3407,7 @@ def run_audit(args):
                                  "target": {"path": obj.get("path") or obj.get("projectPath") or "project"},
                                  "evidence": evidence, "expected": rule.get("expected"), "actual": actual,
                                  "fixHint": rule.get("fixHint")})
-            if kind == "object":
+            if kind in ("object", "prefab", "rokidScript"):
                 r["checkedCount"] = r["checkedTargets"]
     unknown_ids = only - {r["ruleId"] for r in reports}
     for rid in sorted(unknown_ids):
@@ -2976,10 +3428,20 @@ def run_audit(args):
                project.get("nextReferenceContinuation") or project.get("evidenceTruncated"))
     if hits > len(findings):
         warnings.append("命中数超过 maxFindings=%d；规则仍全部求值。" % max_findings)
+    if scope in ("rokid", "prefab") and not only:
+        expected = {"rokid.prefab-" + i for i in ("missing-script", "business-script", "cross-module-ref", "dangling-ref")}
+        if scope == "rokid":
+            expected.update(("rokid.android-macro-missing", "rokid.android-macro-mismatch"))
+        absent = expected - {r["ruleId"] for r in reports if r["evaluated"]}
+        if absent:
+            warnings.append("缺少规则 " + ", ".join(sorted(absent)))
+            pack_failed = True
     partial = bool(cut or pack_failed or not evaluated or unknown_ids or
                    any(r["status"] == "partial" or (r["ruleId"] in only and not r["evaluated"]) for r in reports))
     output = {"ok": True, "scope": facts.get("scope"), "scene": facts.get("scene"), "scenePath": facts.get("scenePath"),
-              "isPlaying": facts.get("isPlaying"), "objectCount": facts.get("objectCount"), "partial": partial, "truncated": cut,
+              "isPlaying": facts.get("isPlaying"), "objectCount": facts.get("objectCount"),
+              "prefabCount": facts.get("prefabCount"), "rokidScriptCount": facts.get("rokidScriptCount"),
+              "partial": partial, "truncated": cut,
               "nextContinuation": page.get("nextContinuation"), "nextSceneContinuation": facts.get("nextSceneContinuation") or None,
               "rulePacks": [p.get("name") for p in packs], "rulesEvaluated": evaluated, "ruleCoverage": reports,
               "findingCount": len(findings), "totalMatchingTargets": hits, "findings": findings, "warnings": warnings, "nextSteps": suggestions}
@@ -2987,7 +3449,7 @@ def run_audit(args):
                 "brokenAsmdefRefCount", "resolvedAsmdefRefCount", "ambiguousAsmdefRefCount", "unknownAsmdefRefCount",
                 "assemblyEvidence", "indexCache", "indexIssues", "indexIssueCount", "unavailablePackages", "unavailablePackageCount",
                 "scanProgress", "danglingRefCount", "referenceReview", "nextReferenceContinuation"):
-        output[key] = project.get(key)
+        output[key] = project.get(key, facts.get(key))
     return tool_result(json.dumps(output, ensure_ascii=False))
 
 
@@ -3691,20 +4153,692 @@ ALL_TOOLS.append(_CTX_SCHEMA)
 
 # ═══════════════ 工具分组（保留给 stdio 按需裁剪工具列表）═══════════════
 # Single-file MCP worker: uses the project's existing Pipeline request path + locked multi-transport binding.
+# AI workflows use the same single-file installation, identity checks and bounded file reader.
+_PROJECT_FIELD = {"type":"string","description":"Unity 工程绝对路径"}
+_TEXT_FIELD = {"type":"string","minLength":1,"maxLength":512}
+
+
+def _workflow_schema(fields, *required):
+    return {"type":"object","additionalProperties":False,
+            "properties":{"projectPath":_PROJECT_FIELD, **fields},
+            "required":["projectPath", *required]}
+
+
+def _workflow_root(args):
+    path = args["projectPath"]
+    if not os.path.isabs(path) or path.startswith(("//","\\\\")):
+        raise ValueError("absolute local Unity project required")
+    root = os.path.realpath(path)
+    if not os.path.isdir(_ctx_local(root,"Assets")) or not os.path.isfile(_ctx_local(root,"ProjectSettings/ProjectVersion.txt")):
+        raise ValueError("Unity project missing")
+    return root
+
+
+def _observe(root, read):
+    snapshot = binding_snapshot(require_tcp=True)
+    if not _same_project(root, snapshot.get("projectPath")) or not snapshot.get("editorSessionId"):
+        raise ValueError("bind this project and Editor first")
+    with binding_scope(snapshot):
+        data = read()
+        if binding_snapshot(require_tcp=True) != snapshot:
+            raise ValueError("Editor changed during observation")
+    return data
+
+
+def _editor_json(command, payload=None, timeout=10):
+    response = _unity_call(command, json.dumps(payload,ensure_ascii=False) if payload is not None else "", timeout_s=timeout)
+    data = json.loads(response["message"])
+    if not isinstance(data,dict) or data.get("error") or data.get("ok") is False:
+        raise ValueError(str(data)[:512])
+    return data
+
+
+def _source_frames(root, entries):
+    scan = _CtxScan(root)
+    locations = {}
+    for item in entries:
+        lines = [item.get("message",""), item.get("stackTrace","")]
+        if item.get("file") and item.get("line"):
+            lines.insert(0, str(item["file"])+":"+str(item["line"]))
+        for line in lines:
+            for match in re.finditer(r'\b((?:Assets|Packages)/[^\r\n():]{1,380}\.cs)[:(](\d{1,8})',
+                                     str(line)[:12000].replace("\\","/")):
+                path, number = match[1], int(match[2])
+                if not number or (path,number) in locations: continue
+                source = (scan.read(path) or "").splitlines()
+                frame = {"path":path,"line":number,"available":number<=len(source)}
+                if frame["available"]:
+                    start = max(number-3,0)
+                    frame.update(firstLine=start+1, lines=[s[:320] for s in source[start:number+2]])
+                locations[path,number] = frame
+                if len(locations)>=10: return list(locations.values())
+    return list(locations.values())
+
+
+def _diagnose(root, args):
+    def collect():
+        editor = _editor_json("editor_snapshot")
+        logs = _editor_json("get_console_logs",{"count":20,"levels":["Error","Exception","Assert"],
+            "stackLines":16,"deduplicate":True,"includeCompilerErrors":True,"search":args.get("search","")})
+        selection = editor.get("selection") or {}
+        target = args.get("target") or (str(selection["instanceId"]) if selection.get("hierarchyPath") else "")
+        data = {"editor":editor,"logs":logs,"target":target,"unknowns":[]}
+        if target:
+            try:
+                component = _editor_json("get_component",{"target":target})
+                if len(json.dumps(component)) > 32000:
+                    data["unknowns"].append("component details exceed budget; use unity_get_component with filters")
+                    component = {"types":[c.get("type") for c in component.get("components",[])]}
+                data["component"] = component
+            except (ValueError,RuntimeError) as exc:
+                data["unknowns"].append(str(exc))
+        else:
+            data["unknowns"].append("no scene target selected")
+        return data
+    data = _observe(root,collect)
+    errors = (data["editor"].get("compilerErrors") or []) + (data["logs"].get("entries") or [])
+    data["frames"] = _source_frames(root,errors)
+    module = args.get("module")
+    if not module:
+        for f in data["frames"]:
+            match = re.match(r"Assets/Modules/[^/]+/",f["path"])
+            if match:
+                module = match[0].rstrip("/")
+                break
+    if module:
+        data["resources"] = module_context_data({"projectPath":root,"module":module,"mode":"expand","limit":8,
+            "sections":["mounts","resources","loaders","dependencies","crossPointRisks"]})
+    else:
+        data["unknowns"].append("module resource scope unknown")
+    data["nextCheck"] = ("compiler" if data["editor"].get("compilerErrors") else
+                         "inspect_frames" if data["frames"] else "capture_reproduction")
+    return data
+
+
+def _capabilities(root, args):
+    terms = {s.casefold() for s in re.findall(r"\w+",args["query"]) if len(s)>1}
+    if not terms: raise ValueError("supply keywords separated by spaces")
+    for key, aliases in {"抛掷":"throw uthrow","手势":"gesture grip","射击":"shoot",
+                         "视频":"video","音频":"audio","资源":"asset","诊断":"audit","回归":"verify"}.items():
+        if key in args["query"]: terms.update(aliases.split())
+    scan = _CtxScan(root)
+    scan.walk()
+    hits = []
+    for path in sorted(scan.files):
+        if not path.endswith((".cs",".prefab",".unity",".asmdef",".md")): continue
+        lower = path.casefold()
+        is_code = lower.endswith(".cs")
+        best = 0
+        snippet = ""
+        number = 0
+        path_score = sum(5 for term in terms if term in lower)
+        if is_code or lower.endswith(".md"):
+            for i, line in enumerate((scan.read(path) or "").splitlines(),1):
+                content = line[:512].casefold()
+                score = sum(2 for term in terms if term in content)
+                if score and any(x in content for x in ("public ","internal ","class ","static ")): score += 2
+                if score>best: best, snippet, number = score, line.strip()[:240], i
+        if not path_score and not best: continue
+        kind = ("template" if "/template" in lower else "point" if "/modules/" in lower else
+                "editor" if "/editor/" in lower else "shared" if is_code else "asset")
+        hits.append({"kind":kind,"path":path,"line":number or None,"excerpt":snippet,"score":path_score+best})
+    hits.sort(key=lambda h:(-h["score"],h["path"]))
+    limit = args.get("limit",15)
+    return {"matches":hits[:limit],"count":len(hits),"truncated":len(hits)>limit,
+            "scope":"Assets keywords, candidate reuse only; keep point-local dependencies isolated",
+            "unknowns":sorted(scan.notes)+([] if scan.dir_complete else ["partial directory scan"])}
+
+
+ALL_TOOLS.extend([
+    {"name": "unity_diagnose","description":"只读采集当前工程编译、异常栈、源码片段、选中或指定组件和模块资源证据。",
+     "inputSchema":_workflow_schema({"module":_TEXT_FIELD,"target":_TEXT_FIELD,"search":_TEXT_FIELD})},
+    {"name": "unity_capabilities","description":"离线检索当前工程可复用函数、工具、模板和相似点位。以空格分隔关键词。",
+     "inputSchema":_workflow_schema({"query":_TEXT_FIELD,"limit":{"type":"integer","minimum":1,"maximum":40}},"query")},
+])
+_WORKFLOWS = {"unity_diagnose":_diagnose,"unity_capabilities":_capabilities}
+
+
+def _compare_flow(page, module):
+    events = [e for e in page["events"] if e["module"]==module and e["kind"]!="observed"]
+    sessions = [e["session"] for e in events if e["kind"]=="enter"]
+    gap = bool(page.get("gap") or page.get("hasMore") or
+               any(e["session"] not in sessions for e in events))
+    stale = [e for e in events if e["classification"]=="stale_write"]
+    first = stale[0] if stale else None
+    normal = next((e for e in reversed(events) if first and e["seq"]<first["seq"]
+                   and e["classification"]=="normal"),None)
+    reply = {"module":module,"sessions":sessions,"eventCount":len(events),"gap":gap,
+             "cursor":page.get("nextCursor"),"coverage":page.get("coverage"),
+             "lateReturns":sum(e["classification"]=="late_return" for e in events),
+             "staleWrites":len(stale),"firstAnomaly":first,"lastNormalBeforeAnomaly":normal,
+             "comparison":"incomplete" if gap else "need_two_entries"}
+    if len(sessions)<2 or gap: return reply
+    left,right = [[e for e in events if e["session"]==s] for s in (sessions[0],sessions[-1])]
+    def signature(event):
+        return [event.get(k) for k in ("kind","operation","key","target","value","classification")] if event else None
+    reply["comparison"]="same_observed_events"
+    for i in range(max(len(left),len(right))):
+        a,b = (rows[i] if i<len(rows) else None for rows in (left,right))
+        if signature(a)!=signature(b):
+            reply.update(comparison="diverged",firstDifference={"index":i,"first":a,"reentry":b},
+                         lastMatch=left[i-1] if i else None)
+            break
+    reply["bothExited"] = all(any(e["kind"]=="exit" for e in rows) for rows in (left,right))
+    return reply
+
+
+def _read_flow(module, cursor=""):
+    events = []
+    epoch = None
+    for _ in range(16):
+        page = _editor_json("trace_read",{"limit":256,"cursor":cursor})
+        if page.get("gap") or (epoch and epoch!=page["epoch"]):
+            page["gap"] = True
+            return _compare_flow(page,module)
+        events.extend(page["events"])
+        cursor,epoch = page["nextCursor"],page["epoch"]
+        if not page["hasMore"]: break
+    page["events"] = events
+    if page.get("dropped") and events and events[0]["seq"]==page.get("firstAvailable"):
+        page["gap"] = True
+    return _compare_flow(page,module)
+
+
+def _flow(root,args):
+    return _observe(root,lambda:_read_flow(args["module"],args.get("cursor","")))
+
+
+def _asset_impacts(root,paths):
+    scan = _CtxScan(root)
+    scan.walk()
+    ids, reverse, reached = {}, {}, set(paths)
+    for path in sorted(scan.files):
+        if path.endswith(".meta"):
+            match = re.search(r"^guid:\s*([a-fA-F0-9]{32})\s*$",scan.read(path,220,head=True) or "",re.M)
+            if match: ids[path[:-5]] = match[1].lower()
+        elif path.lower().endswith(_CTX_SERIAL):
+            body = scan.read(path) or ""
+            for i,line in enumerate(body.splitlines(),1):
+                for match in _CTX_GUID.finditer(line):
+                    reverse.setdefault(match[1].lower(),[]).append((path,i))
+    queue = sorted(paths)
+    edges = []
+    for source in queue:
+        for path,line in reverse.get(ids.get(source),[]):
+            if path in reached: continue
+            edges.append({"path":path,"line":line,"references":source})
+            reached.add(path)
+            queue.append(path)
+            if len(edges)>=200: break
+        if len(edges)>=200:
+            scan.notes.add("reference budget reached")
+            break
+    if not scan.dir_complete: scan.notes.add("partial directory scan")
+    if paths-ids.keys(): scan.notes.add("missing script GUIDs")
+    return {"references":edges,"prefabs":sorted(p for p in reached if p.endswith(".prefab")),
+            "modules":sorted({"/".join(p.split("/")[:3]) for p in reached if p.startswith("Assets/Modules/")}),
+            "limits":sorted(scan.notes)}
+
+
+def _impact(root,args):
+    path = args["path"]
+    if not path.startswith("Assets/") or not path.endswith(".cs") or not os.path.isfile(_ctx_local(root,path)):
+        raise ValueError("expected Assets script path")
+    query = {"path":path,"symbol":args["symbol"],"line":args.get("line",0)}
+    report = _observe(root,lambda:_editor_json("symbol_review",query,60))
+    paths = {path}|{e["path"] for e in report["edges"] if e["path"].startswith("Assets/")}
+    return {"semantic":report,"assets":_asset_impacts(root,paths),
+            "scope":"active Editor declarations and direct edges, transitive serialized GUID candidates; dynamic calls and device branches unknown"}
+
+
+ALL_TOOLS.extend([
+    {"name": "unity_flow_compare","description":"按探针模块实例键比较首次和最后一次进入，定位过期写入与首处分歧，区分漏采和延迟返回。",
+     "inputSchema":_workflow_schema({"module":_TEXT_FIELD,"cursor":_TEXT_FIELD},"module")},
+    {"name": "unity_impact","description":"Roslyn 分析声明、调用方、继承、事件和异步调用，追踪相关模块和 Prefab。line 可限定重载。",
+     "inputSchema":_workflow_schema({"path":_TEXT_FIELD,"symbol":_TEXT_FIELD,"line":{"type":"integer","minimum":1}},"path","symbol")},
+])
+_WORKFLOWS.update(unity_flow_compare=_flow,unity_impact=_impact)
+
+
+_VIEW = {"type":"string","enum":["game","scene"]}
+_CHECK = {"type":"object","additionalProperties":False,"required":["kind"],"properties":{
+    "kind":{"type":"string","enum":["compiler","component","flow","visual","console"]},
+    "module":_TEXT_FIELD,"target":_TEXT_FIELD,"property":_TEXT_FIELD,"expected":{},
+    "search":_TEXT_FIELD,"view":_VIEW,"step":_TEXT_FIELD,
+    "problem":{"type":"string","enum":["inactive","outside_view","partially_clipped","zero_size","behind_camera","transparent","not_interactable"]}}}
+_CHECKS = {"type":"array","items":_CHECK,"minItems":1,"maxItems":12}
+_RECEIPTS = {}
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(",",":")).encode()).hexdigest()
+
+
+def _remember(root,kind,data):
+    # Never deserialize a caller-supplied result as proof of an observed outcome.
+    now = time.monotonic()
+    for key, record in list(_RECEIPTS.items()):
+        if record[0]<now: _RECEIPTS.pop(key,None)
+    if len(_RECEIPTS)>=64: _RECEIPTS.pop(next(iter(_RECEIPTS)))
+    key = uuid.uuid4().hex
+    _RECEIPTS[key] = (now+7200,root,kind,data)
+    return key
+
+
+def _receipt(root,kind,key):
+    record = _RECEIPTS.get(key)
+    if not record or record[0]<time.monotonic() or record[1:3]!=(root,kind):
+        raise ValueError("missing, expired or wrong-project "+kind+" receipt")
+    return record[3]
+
+
+def _visual_data(args):
+    view = args.get("view","game")
+    if view=="scene" and args.get("target"): raise ValueError("UI target requires game view")
+    data = _editor_json("visual_review",{"view":view,"target":args.get("target","")})
+    data["captureComplete"] = bool(data.get("path") and data["view"]==view and not data["uniformSample"])
+    data["status"] = ("review" if data["findings"] else "incomplete" if
+        not data.get("path") or data["view"]!=view or data["uniformSample"] or
+        (view=="game" and (not data["matched"] or any("budget" in s for s in data["limits"])))
+        else "sampled")
+    return data
+
+
+def _visual(root,args):
+    return _observe(root,lambda:_visual_data(args))
+
+
+def _run_check(spec, cursor=""):
+    kind = spec["kind"]
+    status, details = "unknown", {}
+    if kind=="compiler":
+        data = _editor_json("editor_snapshot")
+        failed = _verify_object("script recompile_status")
+        details = {"errors":data["compilerErrors"][:8],"state":failed.get("status")}
+        if not data["isCompiling"] and not data["isUpdating"]:
+            if details["errors"] or failed.get("compilationFailed") or failed.get("failed"): status="failed"
+            elif (failed.get("compilationFailed") is False and failed.get("failed") is False and
+                  not failed.get("errors") and failed.get("status") in ("idle","completed","up_to_date")): status="passed"
+    elif kind=="component":
+        target = spec["target"]
+        if "|" not in target: raise ValueError("use object|Component")
+        data = _editor_json("get_component",{"target":target})
+        components = data["components"]
+        details = {"instanceId":data["instanceId"],"count":len(components)}
+        if len(components)==1:
+            status="passed"
+            if "property" in spec:
+                props = components[0]["properties"]
+                field = spec["property"]
+                if field not in props: status="unknown"
+                else:
+                    details["actual"] = props[field]
+                    status="passed" if json_equal(props[field],spec["expected"]) else "failed"
+    elif kind=="console":
+        if not spec["search"].strip(): raise ValueError("error text required")
+        logs = _editor_json("get_console_logs",{"levels":["Error","Exception","Assert"],"search":spec["search"],"count":10})
+        details = {"matched":len(logs["entries"])}
+        status="failed" if details["matched"] else "not_observed"
+    elif kind=="flow":
+        details = _read_flow(spec["module"],cursor)
+        if details["staleWrites"]: status="failed"
+        elif details.get("bothExited") and not details["gap"]:
+            status = "passed" if details["comparison"]=="same_observed_events" else "review"
+    elif kind=="visual":
+        details = _visual_data(spec)
+        status = "review" if details["status"]!="incomplete" else "unknown"
+        if spec.get("problem") and spec.get("target") and details.get("matched")==1:
+            # A geometry assertion is independent of screenshot content. Occlusion remains a candidate.
+            problems = {f["problem"] for f in details["findings"]}
+            if spec["problem"] in problems: status="failed"
+            elif spec["problem"]=="not_interactable" and not details.get("selectables"): status="unknown"
+            elif not problems and not any("budget" in s for s in details["limits"]): status="passed"
+            details["assertedLayoutOnly"] = spec["problem"]
+    return {"kind":kind,"status":status,"evidence":details}
+
+
+def _sample(root, specs, previous=None):
+    def collect():
+        editor = _editor_json("editor_snapshot")
+        context = {k:editor[k] for k in ("scenePath","isPlaying","unityVersion")}
+        results = []
+        for index,spec in enumerate(specs):
+            try:
+                cursor = previous[index].get("evidence",{}).get("cursor","") if previous and spec["kind"]=="flow" else ""
+                results.append(_run_check(spec,cursor))
+            except (KeyError,ValueError,RuntimeError,OSError) as exc:
+                results.append({"kind":spec["kind"],"status":"unknown","reason":str(exc)[:512]})
+        end = _editor_json("editor_snapshot")
+        if any(end[k]!=v for k,v in context.items()): raise ValueError("scene or mode changed")
+        return {"context":context,"checks":results}
+    return _observe(root,collect)
+
+
+def _recipe(args):
+    issue = args["issue"].strip()
+    if not issue: raise ValueError("issue required")
+    checks = args.get("checks",[])
+    if not checks:
+        checks = []
+        if args.get("module") and re.search("退出|重入|二次|第二次|回调|reentry|stale",issue,re.I):
+            checks.append({"kind":"flow","module":args["module"]})
+        if args.get("target"):
+            checks.append({"kind":"component","target":args["target"]})
+        if re.search("遮挡|界面|显示|按钮|布局|UI",issue,re.I):
+            checks.append({"kind":"visual"})
+        if re.search(r"编译|CS\d{4}|compiler",issue,re.I): checks.append({"kind":"compiler"})
+        if not checks: checks.append({"kind":"console","search":issue})
+    steps = []
+    for spec in checks:
+        kind = spec["kind"]
+        if kind=="component" and (not spec.get("target","").partition("|")[2] or
+                                 ("property" in spec)!=("expected" in spec)):
+            raise ValueError("component needs object|Type and paired property/expected")
+        if kind=="flow" and not spec.get("module"): raise ValueError("probe module key required")
+        if kind=="console" and not spec.get("search"): raise ValueError("error search required")
+        if spec.get("step"): steps.append(spec["step"])
+        steps.append({"compiler":"等待脚本编译完成并核对状态",
+            "component":"进入同一场景并读取 "+spec.get("target","")+" "+spec.get("property",""),
+            "flow":"对 "+spec.get("module","")+" 执行进入、触发、退出、再次进入、重复触发、退出，等待异步返回",
+            "console":"完成原操作后查找错误 "+spec.get("search",""),
+            "visual":"在同一分辨率停留于目标交互帧，检查截图和布局"}[kind])
+    return {"issue":issue,"steps":steps,"checks":checks}
+
+
+def _reproduce(root,args):
+    mode = args["mode"]
+    if mode=="after":
+        prior = _receipt(root,"before",args["baseline"])
+        recipe = prior["recipe"]
+        if set(args)-{"projectPath","mode","baseline","fixture","changes"}: raise ValueError("after replays the stored recipe only")
+    else:
+        recipe = _recipe(args)
+    result = {"recipe":recipe,"recipeDigest":_digest(recipe),"scope":"repeatable observations; user interaction and device input not synthesized"}
+    if mode=="plan": return result
+    fixture = args.get("fixture")
+    if mode=="after" and bool(fixture)!=("fixture" in prior):
+        raise ValueError("repeat the same fixture mode")
+    if fixture:
+        if fixture.get("isolatedFixture") is not True: raise ValueError("isolated Editor authorization required")
+        paths = sorted(c["path"] for c in fixture["changes"])
+        if mode=="after" and paths!=prior["fixture"]["paths"]: raise ValueError("fixture paths changed")
+        report = json.loads(run_verify(dict(fixture,projectPath=root,suite="auto")))
+        if report.get("outcomeUnknown"): raise ValueError("fixture outcome unknown; do not replay")
+        if not report["ok"]:
+            raise ValueError("fixture incomplete: "+report.get("error",""))
+        result["fixture"] = {"paths":paths,"tests":report["plan"]["expected"],"digest":report["sourceManifestSha256"],
+                             "negativeControl":report.get("negativeControlObservation")}
+        if mode=="after" and prior["fixture"]["tests"]!=result["fixture"]["tests"]:
+            raise ValueError("fixture suite changed")
+    changes = args.get("changes") or (fixture or {}).get("changes")
+    if changes:
+        if fixture and fixture["changes"]!=changes: raise ValueError("conflicting change manifests")
+        result.update(changes=changes,manifest=_verify_sources(root,changes))
+    sample = _sample(root,recipe["checks"],prior["sample"]["checks"] if mode=="after" else None)
+    if changes and _verify_sources(root,changes)!=result["manifest"]:
+        raise ValueError("sources changed while collecting evidence")
+    result.update(sample=sample)
+    if mode=="before":
+        result.update(reproduced=any(c["status"]=="failed" for c in sample["checks"]))
+        result["baseline"] = _remember(root,"before",dict(result))
+    else:
+        if prior["sample"]["context"]!=sample["context"]: raise ValueError("scene, mode or version differs")
+        result["comparison"] = [{"kind":a["kind"],"before":a["status"],"after":b["status"]}
+            for a,b in zip(prior["sample"]["checks"],sample["checks"])]
+        result["verified"] = prior["reproduced"] and all(c["status"]=="passed" for c in sample["checks"])
+        if result["verified"]: result["receipt"] = _remember(root,"verified",dict(result))
+    return result
+
+
+def _implementation(root,ref):
+    path,line = ref["path"],ref["line"]
+    if not path.startswith("Assets/") or not path.endswith((".cs",".prefab",".unity",".asset",".shader",".uxml",".uss")):
+        raise ValueError("unsupported implementation path")
+    text = _CtxScan(root).read(path)
+    if text is None: raise ValueError("implementation unreadable: "+path)
+    lines = text.splitlines()
+    if line>len(lines) or not lines[line-1].strip(): raise ValueError("implementation line missing")
+    return {"path":path,"line":line,"excerpt":lines[line-1][:220],"sourceDigest":_digest(text)}
+
+
+def _acceptance(root,args):
+    brief = args["brief"]
+    if len(json.dumps(brief))>262144: raise ValueError("brief too large")
+    digest = _digest(brief)
+    approved = bool(args.get("approvalRef","").strip() and args.get("approvedDigest")==digest)
+    cards = {}
+    for index,page in enumerate(brief["pages"],1):
+        ids = set()
+        if "nodes" in page:
+            if "rows" in page: raise ValueError("ambiguous page format")
+            rows = [page["nodes"]]
+            links = [(e["source"],e["target"]) for e in page.get("edges",[])]
+        else:
+            rows,links = page["rows"],page.get("links",[])
+        for row in rows:
+            for node in row:
+                key = node["id"]
+                if not isinstance(key,str) or not key.strip() or key in ids: raise ValueError("duplicate or missing id")
+                ids.add(key)
+                cards[str(index)+"/"+key] = node
+        if not ids or any(a not in ids or b not in ids for a,b in links):
+            raise ValueError("empty page or broken link")
+    if not cards or len(cards)>100: raise ValueError("expected 1..100 cards")
+    bindings = {}
+    for item in args.get("bindings",[]):
+        key = item["id"]
+        if key not in cards or key in bindings: raise ValueError("unknown or duplicate binding "+key)
+        bindings[key] = item
+    items,checks = [],[]
+    for key,node in cards.items():
+        binding = bindings.get(key,{})
+        item = {"id":key,"title":node["title"],"requirement":node["body"],"status":"approval_required"}
+        if approved:
+            item["status"]="unmapped"
+            if binding:
+                spec = binding["check"]
+                item.update(implementation=_implementation(root,binding),check=spec,status="pending")
+                checks.append(spec)
+        items.append(item)
+    if len(checks)>32 or sum(c["kind"]=="visual" for c in checks)>4: raise ValueError("split acceptance into smaller groups")
+    if approved and args.get("run") and checks:
+        sample = _sample(root,checks)
+        outcomes = iter(sample["checks"])
+        for item in items:
+            if "check" in item:
+                evidence = next(outcomes)
+                item.update(status=evidence["status"],result=evidence)
+                if item["implementation"]!=_implementation(root,bindings[item["id"]]):
+                    item["status"]="source_changed"
+    return {"digest":digest,"approvedInput":approved,"approvalRef":args.get("approvalRef",""),
+            "items":items,"allChecksPassed":all(i["status"]=="passed" for i in items),
+            "scope":"supplied approval reference must be verified in conversation; only mapped observations checked"}
+
+
+ALL_TOOLS.extend([
+    {"name": "unity_visual_qa","description":"自动截图到工程 TempScreenshots，检查 Game UI 布局、透明和射线遮挡候选。scene 仅取景。",
+     "inputSchema":_workflow_schema({"view":_VIEW,"target":_TEXT_FIELD})},
+    {"name": "unity_reproduce","description":"根据问题生成步骤，before 自动采样，after 按同一 baseline 重跑断言。不会触发业务交互。",
+     "inputSchema":_workflow_schema({"mode":{"type":"string","enum":["plan","before","after"]},
+        "issue":_TEXT_FIELD,"target":_TEXT_FIELD,"module":_TEXT_FIELD,"checks":_CHECKS,"baseline":_TEXT_FIELD},"mode")},
+    {"name": "unity_acceptance","description":"按审核稿 JSON 生成逐卡清单。得到用户明确批准后提供同版摘要和批准出处，绑定源码及断言。run 执行观测。",
+     "inputSchema":_workflow_schema({"brief":{"type":"object","required":["title","pages"]},"approvalRef":_TEXT_FIELD,
+        "approvedDigest":_TEXT_FIELD,"run":{"type":"boolean"},"bindings":{"type":"array","maxItems":100,
+        "items":{"type":"object","required":["id","path","line","check"],"additionalProperties":False,
+            "properties":{"id":_TEXT_FIELD,"path":_TEXT_FIELD,"line":{"type":"integer","minimum":1},"check":_CHECK}}}},"brief")},
+])
+_WORKFLOWS.update(unity_visual_qa=_visual,unity_reproduce=_reproduce,unity_acceptance=_acceptance)
+
+
+_CASE_DIR = "Library/XYBridge/Cases"
+
+
+def _case_path(root, key):
+    if not isinstance(key,str) or not re.fullmatch("[0-9a-f]{32}",key):
+        raise ValueError("invalid local case ID")
+    return _ctx_local(root,_CASE_DIR+"/"+key+".json")
+
+
+def _case_record(root,key):
+    path = _case_path(root,key)
+    if os.path.getsize(path)>65536: raise ValueError("oversized case")
+    with open(path,encoding="utf-8") as stream:
+        record = json.load(stream)
+    if record.get("schema")!=1 or record.get("id")!=key: raise ValueError("case format mismatch")
+    if record.get("project")!=_digest(os.path.normcase(root)): raise ValueError("case belongs to another project")
+    if record.pop("checksum",None)!=_digest(record): raise ValueError("case edited; review manually")
+    return record
+
+
+def _case_fresh(root,record):
+    if record["server"]!=SERVER_VERSION: return False
+    try:
+        return _verify_sources(root,record["changes"])==record["manifest"]
+    except (OSError,ValueError):
+        return False
+
+
+def _save_case(root,args):
+    proof = _receipt(root,"verified",args["receipt"])
+    if not proof.get("changes"): raise ValueError("repeat after with change fingerprints before saving")
+    if _verify_sources(root,proof["changes"])!=proof["manifest"]:
+        raise ValueError("source changed since reproduction")
+    key = uuid.uuid4().hex
+    record = {"schema":1,"id":key,"project":_digest(os.path.normcase(root)),"server":SERVER_VERSION,
+              "time":int(time.time()),"cause":args["cause"].strip(),"solution":args["solution"].strip(),
+              "recipe":proof["recipe"],"context":proof["sample"]["context"],"comparison":proof["comparison"],
+              "changes":proof["changes"],"manifest":proof["manifest"],
+              "fixtureTests":proof.get("fixture",{}).get("tests",[])}
+    if not record["cause"] or not record["solution"]: raise ValueError("supply cause and solution")
+    # Deliberately omit raw editor, log, stack, screenshot, and component dumps.
+    record["checksum"] = _digest(record)
+    raw = json.dumps(record,ensure_ascii=False)
+    if len(raw.encode())>65536 or re.search(r"(?i)(?:bearer\s+|password|api[_-]?key|access[_-]?token|secret|://|[a-z]:\\\\|/Users/|/home/)",raw):
+        raise ValueError("remove secrets, URLs, absolute paths or excessive content before saving")
+    directory = _ctx_local(root,_CASE_DIR)
+    os.makedirs(directory,exist_ok=True)
+    if len(os.listdir(directory))>=500: raise ValueError("case limit reached; review local cases")
+    with open(_case_path(root,key),"x",encoding="utf-8") as stream:
+        stream.write(raw)
+    _RECEIPTS.pop(args["receipt"],None)
+    return {"id":key,"stored":_CASE_DIR+"/"+key+".json","scope":"operator explanation, verified observation change"}
+
+
+def _case_search(root,query):
+    terms = query.casefold().split()
+    hits,unknown = [],[]
+    directory = _ctx_local(root,_CASE_DIR)
+    if os.path.isdir(directory):
+        with os.scandir(directory) as entries:
+            for i,entry in enumerate(entries):
+                if i>=500:
+                    unknown.append("scan budget reached")
+                    break
+                if not re.fullmatch(r"[0-9a-f]{32}\.json",entry.name): continue
+                try:
+                    row = _case_record(root,entry.name[:-5])
+                    summary = {k:row[k] for k in ("id","time","cause","solution","comparison")}
+                    summary["issue"] = row["recipe"]["issue"]
+                    if all(t in json.dumps(summary,ensure_ascii=False).casefold() for t in terms):
+                        hits.append(summary)
+                except (ValueError,OSError,TypeError,AttributeError,KeyError):
+                    unknown.append(entry.name)
+    hits.sort(key=lambda row:-row["time"])
+    for hit in hits[:10]:
+        hit["sameRecordedSources"] = _case_fresh(root,_case_record(root,hit["id"]))
+    builtins = []
+    path = _ctx_local(root,".agents/skills/xy-unity-agent/references/bridge-regressions.json")
+    if os.path.isfile(path) and os.path.getsize(path)<=262144:
+        with open(path,encoding="utf-8-sig") as stream:
+            for case in json.load(stream)["cases"]:
+                if all(t in json.dumps(case,ensure_ascii=False).casefold() for t in terms):
+                    builtins.append({k:case.get(k) for k in ("id","title","rule","regressions","notProven")})
+    return {"history":hits[:10],"builtins":builtins[:5],"count":len(hits),"unknowns":unknown[:10],
+            "scope":"historical evidence only; reuse assertions, never assume a current pass"}
+
+
+def _cases(root,args):
+    if args["mode"]=="save": return _save_case(root,args)
+    if args["mode"]=="search": return _case_search(root,args.get("query",""))
+    record = _case_record(root,args["id"])
+    data = {"id":record["id"],"recipe":record["recipe"],"previous":record["comparison"],
+            "sameRecordedSources":_case_fresh(root,record),"previousFixtureTests":record["fixtureTests"],
+            "scope":"prior case; fixture results are historical only"}
+    if args["mode"]=="rerun":
+        specs = record["recipe"]["checks"]
+        validate_arguments(specs,_CHECKS)
+        if any(c["kind"] not in ("compiler","flow","component","visual") for c in specs):
+            raise ValueError("only read-only regression checks may be reused")
+        if any(c["kind"]=="visual" for c in specs) and not args.get("capture"):
+            raise ValueError("rerun with capture=true to authorize new screenshots")
+        data["current"] = _sample(root,specs)
+        data["sameContext"] = data["current"]["context"]==record["context"]
+        data["observationsPassed"] = data["sameContext"] and all(
+            c["status"]=="passed" for c in data["current"]["checks"])
+    return data
+
+
+ALL_TOOLS.append({"name": "unity_cases","description":"按关键词检索历史与内置案例。save 由当前工程复测回执归档脱敏原因和方案。inspect 核对指纹，rerun 重跑观察断言。",
+    "inputSchema":_workflow_schema({"mode":{"type":"string","enum":["search","inspect","save","rerun"]},
+        "query":_TEXT_FIELD,"id":_TEXT_FIELD,"capture":{"type":"boolean"},"receipt":_TEXT_FIELD,"cause":_TEXT_FIELD,"solution":_TEXT_FIELD},"mode")})
+_WORKFLOWS["unity_cases"] = _cases
+
+
 _VERIFY_PREFIX = "Framework.XYEditor.Bridge.VerifyTests.XYLifecycleEditTests."
 _VERIFY_ASSEMBLY = "XY.Bridge.Verify.EditMode"
 _VERIFY_CASES = {"NormalEntryExit": "normal", "FastExitBeforeLoad": "fast",
                  "GuardedDelayedA": "guarded", "StaleWriteNegativeControl": "stale"}
+_FIXTURE_PREFIX = _VERIFY_PREFIX.rsplit(".",2)[0]+"."
+_REVIEW_NAMES = {
+    'BatchKeepsBothOutputsAndExistingFile',
+    'ComponentFilterConflictsAreExplicit',
+    'CoverageRequiresTargetsRulesAndNoWarnings',
+    'InvalidScopeCannotExpandToAllAssets("")',
+    'InvalidScopeCannotExpandToAllAssets("Assets/../Assets")',
+    'InvalidScopeCannotExpandToAllAssets("Assets/__XY_Missing_Budget_Directory__")',
+    'MalformedRulesStopAtOffset("[1e+]")',
+    'MalformedRulesStopAtOffset("{\\"rules\\":[/*note*/]}")',
+    'MalformedRulesStopAtOffset("{\\"rules\\":[\\"unterminated")',
+    'MalformedRulesStopAtOffset("{\\"rules\\":[oops]}")',
+    'MalformedRulesStopAtOffset("{\\"rules\\":[true false]}")',
+    'MalformedRulesStopAtOffset("{\\"rules\\":[true,]}")',
+    'MalformedRulesStopAtOffset("{key:2}")',
+    'MalformedRulesStopAtOffset("{}{}")',
+    'MissingShaderRejected'
+}
+
+
+def _test_plan(changes, suite):
+    if suite not in ("auto","lifecycle","all"):
+        raise ValueError("unsupported suite")
+    paths = [c["path"].lower() for c in changes]
+    extended = suite=="all" or (suite=="auto" and any(
+        "/editor/" in p or "/xyhubtools/" in p or p.endswith((".prefab",".asset",".asmdef",".json"))
+        for p in paths))
+    expected = {_VERIFY_PREFIX+k for k in _VERIFY_CASES}
+    if extended:
+        expected.add(_FIXTURE_PREFIX+"XYAssistantEditTests.SemanticLinks")
+        expected.add(_FIXTURE_PREFIX+"XYAssistantEditTests.LayoutBounds")
+        expected.add(_FIXTURE_PREFIX+"XYAssistantEditTests.InactiveUiEvidence")
+        expected.update(_FIXTURE_PREFIX+"XYReviewEditTests."+n for n in _REVIEW_NAMES)
+    return {"suite":"all" if extended else "lifecycle","filter":_FIXTURE_PREFIX if extended else _VERIFY_PREFIX,
+            "expected":sorted(expected),"additionalChecks":[label for label,needed in (
+                ("module enter/exit and reentry trace",any("/modules/" in p for p in paths)),
+                ("visual and serialized references",any(p.endswith((".unity",".prefab")) for p in paths)),
+                ("MCP Python tests",any(p.endswith(".py") for p in paths))) if needed]}
+
+
 _VERIFY_TOOL = {
     "name": "unity_verify",
-    "description": "按固定工程和源文件变更指纹核对编译；isolatedFixture=true 仅在已授权的隔离 Editor 用 Pipeline 测试/等待运行四个受控用例。不是业务场景、DLL、打包、播放或真机验收。",
+    "description": "按固定工程和源文件变更指纹核对编译；isolatedFixture=true 仅在已授权的隔离 Editor 用 Pipeline 测试/等待按 suite 运行受控用例。不是业务场景、DLL、打包、播放或真机验收。",
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["projectPath", "changeId", "changes"],
                     "properties": {"projectPath": {"type": "string"}, "changeId": {"type": "string", "minLength": 1, "maxLength": 128},
                         "changes": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "object",
                             "required": ["path", "sha256"], "additionalProperties": False,
                             "properties": {"path": {"type": "string", "description": "Assets/ 或 Packages/ 内相对文件"},
                                            "sha256": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"}}}},
-                        "isolatedFixture": {"type": "boolean", "default": False, "description": "调用者已确认此 Editor 是专用隔离测试实例，且允许执行本工具的四个 EditMode 测试。"}}}
+                        "suite":{"type":"string","enum":["lifecycle","auto","all"],"default":"lifecycle","description":"auto 按变更选择生命周期或完整编辑器回归。"},
+                        "isolatedFixture": {"type": "boolean", "default": False, "description": "调用者已确认此 Editor 是专用隔离测试实例，且允许执行本工具的所选 EditMode 测试。"}}}
 }
 
 
@@ -3769,6 +4903,8 @@ def _verify_ready(project):
 
 def _verify_evaluate(rows, report):
     expected = {_VERIFY_PREFIX + k: v for k, v in _VERIFY_CASES.items()}
+    for name in report.get("plan",{}).get("expected",[]):
+        expected.setdefault(name,None)
     rows = rows if isinstance(rows,list) else []
     seen = set()
     for row in rows:
@@ -3779,6 +4915,11 @@ def _verify_evaluate(rows, report):
         msg = row.get("message") or ""
         case = {"test":name,"testStatus":row.get("status"), "stackTrace":(row.get("stackTrace") or "")[:4096]}
         report["cases"].append(case)
+        if expected[name] is None:
+            if row.get("status") != "Passed":
+                case["diagnostic"] = str(msg)[:1500]
+                raise ValueError("editor regression failed: "+name)
+            continue
         if not isinstance(msg,str) or not msg.startswith("XYVERIFY1:") or len(msg) > 10000:
             case["diagnostic"] = str(msg)[:1500]
             raise ValueError("missing or incomplete fixture evidence: " + name)
@@ -3813,7 +4954,7 @@ def run_verify(args):
                                "package":"unverified","videoOrPlayback":"unverified","uninstrumentedSubscriptions":"unverified",
                                "realModuleOrDevice":"unverified","screenshot":"not_captured"}}
     try:
-        if not isinstance(args,dict) or set(args)-{"projectPath","changeId","changes","isolatedFixture"}:
+        if not isinstance(args,dict) or set(args)-{"projectPath","changeId","changes","isolatedFixture","suite"}:
             raise ValueError("unsupported verify arguments")
         project, change = args.get("projectPath"), args.get("changeId")
         execute = args.get("isolatedFixture",False)
@@ -3830,6 +4971,7 @@ def run_verify(args):
             report["stage"]="source_before"
             report["sourceManifestSha256"] = _verify_sources(project,changes)
             report["changes"] = changes
+            plan = report["plan"] = _test_plan(changes,args.get("suite","lifecycle"))
             report["stage"]="compile"
             editor = _verify_ready(project)
             report["editor"] = editor
@@ -3854,12 +4996,12 @@ def run_verify(args):
                     if not isinstance(item,dict): raise ValueError("invalid test listing")
                     name = item.get("fullName",item.get("FullName"))
                     if not isinstance(name,str): raise ValueError("test list has no reliable names")
-                    if _VERIFY_PREFIX.lower() not in name.lower(): continue
+                    if plan["filter"].lower() not in name.lower(): continue
                     if (item.get("assembly",item.get("Assembly"))!=_VERIFY_ASSEMBLY or
                             item.get("explicit",item.get("Explicit")) is not False or
                             item.get("mode",item.get("Mode"))!="EditMode"): raise ValueError("unsafe fixture discovery")
                     matches.append(name)
-                if sorted(matches)!=sorted(_VERIFY_PREFIX + k for k in _VERIFY_CASES):
+                if sorted(matches)!=plan["expected"]:
                     raise ValueError("fixture unavailable or partial name filter collides")
                 # Never start over an existing run. A previous legitimately failed run may report HTTP 400 + result.
                 statusOk, statusEnvelope = _verify_exec("test status",{"detail":"summary"})
@@ -3874,7 +5016,7 @@ def run_verify(args):
                 if not isinstance(scene, dict) or scene.get("ok") is not True or scene.get("ready") is not True:
                     raise ValueError(scene.get("error") if isinstance(scene, dict) and scene.get("error") else "Editor scene readiness unverified")
                 report["stage"]="test_run"; report["testSubmitted"]=True
-                ok, env = _verify_exec("test run",{"mode":"editor","filter":_VERIFY_PREFIX,"filter-type":"TestName","async-tests":False},60)
+                ok, env = _verify_exec("test run",{"mode":"editor","filter":plan["filter"],"filter-type":"TestName","async-tests":False},60)
                 if env.get("outcomeUnknown") or env.get("errorCode") == "TIMEOUT" or env.get("httpStatus")==504:
                     report["outcomeUnknown"]=True
                     raise ValueError("test result unknown; never replayed")
@@ -3883,7 +5025,7 @@ def run_verify(args):
                     report["pipelineError"] = str(env.get("errorDetails") or env.get("error") or "failed")[:1500]
                 _verify_evaluate(env.get("result"),report)
                 if not ok or env.get("success") is not True: raise ValueError("Pipeline reported failure")
-                report["evidenceScope"]["fixture"] = "four_controlled_EditMode_test_records"
+                report["evidenceScope"]["fixture"] = "four_controlled_EditMode_test_records" if plan["suite"]=="lifecycle" else "all_controlled_EditMode_test_records"
             report["stage"]="source_after"
             if _verify_ready(project)!=editor or binding_snapshot(require_tcp=True)!=snapshot or _verify_sources(project,changes)!=report["sourceManifestSha256"]:
                 raise ValueError("source/project/domain changed during verification")
@@ -3896,10 +5038,16 @@ def run_verify(args):
 
 
 
+_repro_schema = next(t for t in ALL_TOOLS if t["name"]=="unity_reproduce")["inputSchema"]
+_repro_schema["properties"]["changes"] = _VERIFY_TOOL["inputSchema"]["properties"]["changes"]
+_repro_schema["properties"]["fixture"] = {"type":"object","additionalProperties":False,
+    "required":["changeId","changes","isolatedFixture"],
+    "properties":{k:_VERIFY_TOOL["inputSchema"]["properties"][k] for k in ("changeId","changes","isolatedFixture")}}
 ALL_TOOLS.append(_VERIFY_TOOL)
 
 TOOL_GROUPS = {
     "core": [  # 基础通讯 & 多工程
+        "unity_editor_snapshot",
         "unity_ping",
         "unity_status",
         "unity_list_projects",
@@ -3920,6 +5068,7 @@ TOOL_GROUPS = {
         "unity_get_prefab_structure",
     ],
     "scene": [  # 场景 & 运行时，以及批量编辑验证
+        "unity_editor_snapshot",
         "unity_verify",
         "unity_batch",
         "unity_audit_module",
@@ -3935,7 +5084,7 @@ TOOL_GROUPS = {
     ],
     "shader": ["unity_shadergraph"],
     "inspect": ["unity_physics", "unity_profiler", "unity_asset_preview", "unity_frame_debugger"],
-    "events": [  # 事件订阅 & 截屏 — 5 tools
+    "events": [  # 事件订阅 & 截屏 — 6 tools
         "unity_trace",
         "unity_subscribe",
         "unity_subscribe_status",
@@ -3944,6 +5093,68 @@ TOOL_GROUPS = {
         "unity_screenshot",
     ],
 }
+
+TOOL_GROUPS["ai"] = list(_WORKFLOWS) + ["unity_verify"]
+TOOL_PRESETS = {
+    "poi": [
+        *TOOL_GROUPS["ai"],
+        "unity_editor_snapshot",
+        "unity_ping",
+        "unity_status",
+        "unity_list_projects",
+        "unity_use_project",
+        "unity_get_console_logs",
+        "unity_clear_console",
+        "unity_audit_module",
+        "unity_module_context",
+        "unity_batch",
+        "unity_execute_code",
+        "unity_get_scene_graph",
+        "unity_get_component",
+        "unity_set_property",
+        "unity_find_assets",
+        "unity_get_prefab_structure",
+        "unity_screenshot_to_file",
+        "unity_trace",
+    ],
+    "shader": [
+        "unity_editor_snapshot",
+        "unity_ping",
+        "unity_status",
+        "unity_list_projects",
+        "unity_use_project",
+        "unity_get_console_logs",
+        "unity_clear_console",
+        "unity_shadergraph",
+        "unity_get_scene_graph",
+        "unity_get_component",
+        "unity_set_property",
+        "unity_find_assets",
+        "unity_screenshot_to_file",
+        "unity_asset_preview",
+        "unity_frame_debugger",
+    ],
+}
+
+
+def resolve_tools_for_spec(spec: str):
+    """按 --group / --groups 解析工具子集；支持预设名或逗号分隔分组名。"""
+    s = (spec or "").strip()
+    if not s or s == "all":
+        return ALL_TOOLS, "xybridge"
+    if s in TOOL_PRESETS:
+        wanted = set(TOOL_PRESETS[s])
+        return [t for t in ALL_TOOLS if t["name"] in wanted], f"xybridge-{s}"
+    wanted = set()
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    for part in parts:
+        if part in TOOL_GROUPS:
+            wanted.update(TOOL_GROUPS[part])
+        elif part in TOOL_PRESETS:
+            wanted.update(TOOL_PRESETS[part])
+    if not wanted:
+        return ALL_TOOLS, "xybridge"
+    return [t for t in ALL_TOOLS if t["name"] in wanted], ("xybridge-" + parts[0] if len(parts) == 1 else "xybridge")
 
 # 默认：全部工具（兼容旧配置）
 TOOLS = ALL_TOOLS
@@ -3986,6 +5197,9 @@ def validate_registry():
     for group, members in TOOL_GROUPS.items():
         if not set(members) <= set(names):
             raise ValueError("分组引用未注册工具: " + group)
+    for preset, members in TOOL_PRESETS.items():
+        if not set(members) <= set(names):
+            raise ValueError("预设引用未注册工具: " + preset)
     if not set(ADVANCED_MESSAGES) <= set(names):
         raise ValueError("高级工具缺少 schema 注册")
 
@@ -4018,6 +5232,12 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
     # 避免每次工具调用都断开重连（重连要扫实例目录 + 暖场 ping，最多 5s）。
     # 需要强制本次调用后关闭连接时显式传 True。
     try:
+        if name in _WORKFLOWS:
+            try:
+                result = _WORKFLOWS[name](_workflow_root(args), args)
+                return PipelineToolResult(json.dumps({"ok":True, **result},ensure_ascii=False),result.get("ok") is False)
+            except (KeyError,ValueError,TypeError,RuntimeError,OSError,AttributeError,IndexError) as exc:
+                return PipelineToolResult(json.dumps({"ok":False,"error":str(exc)},ensure_ascii=False),True)
         if name == "unity_verify":
             return run_verify(args)
         if name == "unity_batch":
@@ -4062,9 +5282,23 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
         elif name == "unity_recompile_scripts":
             _unity_call("request_recompile")
             return "✅ 已触发"
+        elif name == "unity_editor_snapshot":
+            r = _unity_call("editor_snapshot")
+            return f"{r.get('message', r)}"
         elif name == "unity_get_console_logs":
-            c = str(args.get("count", 50))
-            r = _unity_call("get_console_logs", c)
+            has_filter = any(k in args for k in ("levels", "search", "deduplicate", "stack_lines", "include_compiler_errors"))
+            if has_filter:
+                payload = {
+                    "count": int(args.get("count", 50)),
+                    "levels": args.get("levels") or [],
+                    "search": args.get("search") or "",
+                    "deduplicate": bool(args.get("deduplicate", True)),
+                    "stackLines": int(args.get("stack_lines", 8)),
+                    "includeCompilerErrors": bool(args.get("include_compiler_errors", True)),
+                }
+                r = _unity_call("get_console_logs", json.dumps(payload, ensure_ascii=False))
+            else:
+                r = _unity_call("get_console_logs", str(args.get("count", 50)))
             return f"{r.get('message', r)}"
         elif name == "unity_clear_console":
             r = _unity_call("clear_console")
@@ -4076,8 +5310,19 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
             r = _unity_call("find_assets", args["filter"])
             return f"{r.get('message', r)}"
         elif name == "unity_get_scene_graph":
-            d = str(args.get("depth", 0))
-            r = _unity_call("get_scene_graph", d)
+            has_filter = any(k in args for k in ("root_path", "name_filter", "component_filter", "active_only", "max_objects"))
+            if has_filter:
+                payload = {
+                    "depth": int(args.get("depth", 0)),
+                    "rootPath": args.get("root_path") or "",
+                    "nameFilter": args.get("name_filter") or "",
+                    "componentFilter": args.get("component_filter") or "",
+                    "activeOnly": bool(args.get("active_only", False)),
+                    "maxObjects": int(args.get("max_objects", 500)),
+                }
+                r = _unity_call("get_scene_graph", json.dumps(payload, ensure_ascii=False))
+            else:
+                r = _unity_call("get_scene_graph", str(args.get("depth", 0)))
             return f"{r.get('message', r)}"
         elif name == "unity_get_scene_roots":
             r = _unity_call("get_scene_roots")
@@ -4115,7 +5360,21 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
         elif name in ("unity_cli", "unity_pipeline", "unity_pipeline_commands", "unity_pipeline_job"):
             return run_pipeline_tool(name, args)
         elif name == "unity_get_component":
-            r = _unity_call("get_component", args["target"])
+            has_filter = any(k in args for k in ("component_type", "properties", "prefab_overrides_only"))
+            if has_filter:
+                target, _, inline = args["target"].partition("|")
+                explicit = (args.get("component_type") or "").strip()
+                if inline.strip() and explicit and inline.strip() != explicit:
+                    return PipelineToolResult("目标内的组件类型与 component_type 冲突", True)
+                payload = {
+                    "target": target.strip(),
+                    "component_type": explicit or inline.strip(),
+                    "properties": args.get("properties") or [],
+                    "prefabOverridesOnly": bool(args.get("prefab_overrides_only", False)),
+                }
+                r = _unity_call("get_component", json.dumps(payload, ensure_ascii=False))
+            else:
+                r = _unity_call("get_component", args["target"])
             return f"{r.get('message', r)}"
         elif name == "unity_set_property":
             r = UP.call("set_property", args["spec"])
@@ -4135,7 +5394,7 @@ def _handle_impl(name: str, args: dict, close_after: bool = False) -> str:
 
 
 # ═══════════════ 配置安装（由 Unity 的 BridgeSetup 调用）═══════════════
-def install_workbuddy_config(stable_script: str, python_exe: str) -> str:
+def install_workbuddy_config(stable_script: str, python_exe: str, groups: str = "") -> str:
     """把一条稳定的 xybridge 条目合并进 ~/.workbuddy-ai/mcp.json（幂等）。
 
     会清掉此前按工程生成的 xybridge_<工程名> 条目，只保留这一条。
@@ -4173,9 +5432,13 @@ def install_workbuddy_config(stable_script: str, python_exe: str) -> str:
     for k in removed:
         del servers[k]
 
+    args_list = [stable_script, "--transport=stdio"]
+    if groups and groups != "all":
+        args_list.append("--groups=" + groups)
+
     servers["xybridge"] = {
         "command": python_exe,
-        "args": [stable_script, "--transport=stdio"],
+        "args": args_list,
         "env": {"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"},
         "disabled": False,
     }
@@ -4303,7 +5566,7 @@ if __name__ == "__main__":
     port = 3100
     install_config = False
     for a in sys.argv[1:]:
-        if a.startswith("--group="):
+        if a.startswith("--group=") or a.startswith("--groups="):
             group = a.split("=", 1)[1]
         elif a.startswith("--transport="):
             transport = a.split("=", 1)[1]
@@ -4317,17 +5580,9 @@ if __name__ == "__main__":
     if install_config:
         # 由 Unity 的 BridgeSetup 调用：把稳定条目写进 WorkBuddy 的 mcp.json
         exe = os.environ.get("XYBRIDGE_PYTHON") or sys.executable
-        print(install_workbuddy_config(os.path.abspath(__file__), exe))
+        print(install_workbuddy_config(os.path.abspath(__file__), exe, group if group != "all" else ""))
         sys.exit(0)
 
-    name_map = {
-        "core": "xybridge-core",
-        "assets": "xybridge-assets",
-        "scene": "xybridge-scene",
-        "events": "xybridge-events",
-        "shader": "xybridge-shader",
-        "inspect": "xybridge-inspect",
-    }
     if transport != "stdio":
         print(
             f"[YZJ-MCP] 不再支持 transport={transport}；请使用 --transport=stdio",
@@ -4335,15 +5590,12 @@ if __name__ == "__main__":
         )
         sys.exit(2)
 
-    if group in TOOL_GROUPS:
-        names = TOOL_GROUPS[group]
-        TOOLS = [t for t in ALL_TOOLS if t["name"] in names]
-        sname = name_map.get(group, "xybridge")
+    TOOLS, sname = resolve_tools_for_spec(group)
+    if group and group != "all":
         print(
-            f"[YZJ-MCP] 分组: {group} ({len(TOOLS)} tools), 传输: {transport}",
+            f"[YZJ-MCP] 分组/预设: {group} ({len(TOOLS)}/{len(ALL_TOOLS)} tools), 传输: {transport}",
             file=sys.stderr,
         )
-        main(sname)
     else:
-        print(f"[YZJ-MCP] 全量模式, 传输: {transport}", file=sys.stderr)
-        main("xybridge")
+        print(f"[YZJ-MCP] 全量模式 ({len(TOOLS)} tools), 传输: {transport}", file=sys.stderr)
+    main(sname)

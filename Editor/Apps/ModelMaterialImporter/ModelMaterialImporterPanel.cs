@@ -89,10 +89,11 @@ public class ModelMaterialImporterPanel : IXYPanel
                 if (_currentTemplate != null)
                 {
                     EditorGUILayout.LabelField("模板名称:", _currentTemplate.templateName);
+                    var shader = YZJ.ModelMaterialImporter.TemplateShader(_currentTemplate);
                     EditorGUILayout.LabelField(
                         "目标Shader:",
-                        _currentTemplate.targetShader != null
-                            ? _currentTemplate.targetShader.name
+                        shader != null
+                            ? shader.name
                             : "未设置"
                     );
                     EditorGUILayout.LabelField(
@@ -104,6 +105,7 @@ public class ModelMaterialImporterPanel : IXYPanel
                         _currentTemplate.floatParameters.Count.ToString()
                     );
 
+                    if (!shader) EditorGUILayout.HelpBox("缺少目标 Shader，请先关联正确的 Shader。", MessageType.Warning);
                     EditorGUILayout.Space(5);
                     if (GUILayout.Button("编辑模板", GUILayout.Height(25)))
                     {
@@ -127,6 +129,7 @@ public class ModelMaterialImporterPanel : IXYPanel
                         "URPLit_Template"
                     );
                 }
+                using (new EditorGUI.DisabledScope(!Shader.Find("Shader Graphs/PBR_SG")))
                 if (GUILayout.Button("创建PBR_SG模板", GUILayout.Height(25)))
                 {
                     CreateAndSaveTemplate(

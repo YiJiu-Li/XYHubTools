@@ -63,7 +63,9 @@ namespace Framework.XYEditor.Bridge
 
         public static void Start()
         {
-            if (!_quitting) BridgeServer.Start();
+            if (_quitting) return;
+            BridgeServer.Start();
+            CompilationService.WarmupInBackground(PostToMainThread);
         }
 
         private static void OnQuitting()

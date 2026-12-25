@@ -169,9 +169,7 @@ namespace Framework.XYEditor.Bridge
                     //  Console
                     case "get_console_logs":
                     {
-                        // 挂事件 + JsonUtility 都在主线程执行
-                        int count;
-                        int.TryParse(msg.message, out count);
+                        // 支持整数字符串（兼容旧版）或 JSON 过滤参数
                         var tcs = new TaskCompletionSource<BridgeEnvelope>();
                         YZJBridge.PostToMainThread(() =>
                         {
@@ -181,7 +179,7 @@ namespace Framework.XYEditor.Bridge
                                 tcs.SetResult(
                                     YZJBridge.Ok(
                                         reqId,
-                                        ConsoleService.GetRecent(count > 0 ? count : 50)
+                                        ConsoleService.GetFiltered(msg.message)
                                     )
                                 );
                             }
@@ -278,16 +276,31 @@ namespace Framework.XYEditor.Bridge
                     }
                     // ═══════════════════════════════════════════════════
                     //  Scene
-                    case "get_scene_graph":
+                    case "editor_snapshot":
                     {
                         var tcs = new TaskCompletionSource<string>();
-                        int depth;
-                        int.TryParse(msg.message, out depth);
                         YZJBridge.PostToMainThread(() =>
                         {
                             try
                             {
-                                tcs.SetResult(SceneService.GetGraph(depth));
+                                tcs.SetResult(SceneService.GetEditorSnapshot());
+                            }
+                            catch (Exception ex)
+                            {
+                                tcs.SetException(ex);
+                            }
+                        });
+                        return YZJBridge.Ok(reqId, await tcs.Task);
+                    }
+                    case "get_scene_graph":
+                    {
+                        var tcs = new TaskCompletionSource<string>();
+                        string query = msg.message ?? "";
+                        YZJBridge.PostToMainThread(() =>
+                        {
+                            try
+                            {
+                                tcs.SetResult(SceneService.GetGraphFiltered(query));
                             }
                             catch (Exception ex)
                             {
@@ -559,6 +572,10 @@ namespace Framework.XYEditor.Bridge
                         return await RunOnMain(reqId, () => ProfilerService.Execute(msg.message));
                     case "asset_preview":
                         return await RunOnMain(reqId, () => AssetPreviewService.Execute(msg.message));
+                    case "visual_review":
+                        return await RunOnMain(reqId, () => VisualReview.Capture(msg.message));
+                    case "symbol_review":
+                        return YZJBridge.Ok(reqId, await SymbolReview.Run(msg.message));
                     case "trace_read":
                         return await RunOnMain(reqId, () => XYTraceUnityHost.Execute(msg.message));
                     case "frame_debugger":

@@ -22,7 +22,7 @@
 
 - **context（scene）**：`unity_module_context` 提供 `projectPath`、`module`（可用 `Assets/...`），先读默认摘要，再用 `mode:"expand"`、`sections` 和分页取证。可选 `prefabSnapshot` 只查已绑定工程中的明确资产。模块配置和 SDK 命名是可选适配，源码/Prefab 静态解析不能代替真实挂载和回调。
 - **trace（events）**：`unity_trace({"limit":128})` 只读取当前已接线的探针；后续用本读者的 `nextCursor`。缓存满或跨域时出现 gap，不能证明区间完整。接线时实际进入保留入口，调度时捕获该请求；从回调闭包携带原请求，在实际 setter 成功后记录目标、值、来源。迟到返回 ≠ 实际污染；不从空列表推断“没有旧写”。
-- **verify（scene）**：`unity_verify` 需要精确 `projectPath`、`changeId` 和 `changes:[{"path":"Assets/...","sha256":"<64位>"}]`，校对本次源码并请求编译验证。只有在获准的专用隔离 Editor 才传 `isolatedFixture:true`，这会实际提交四个固定 EditMode 用例。默认不运行测试场景；不是设备、打包 DLL 或资源部署验证。
+- **verify（scene）**：`unity_verify` 需要精确 `projectPath`、`changeId` 和 `changes:[{"path":"Assets/...","sha256":"<64位>"}]`，校对本次源码并请求编译验证。只有在获准的专用隔离 Editor 才传 `isolatedFixture:true`，默认执行四个生命周期用例。指定 `suite=auto` 按改动选测，`suite=all` 执行完整受控 EditMode 用例。详见[从故障到复测](ai-workflows.md)。默认不运行测试场景；不是设备、打包 DLL 或资源部署验证。
 
 Pipeline 另有 `batch` 命令，可能支持事务 Undo 与结果引用；先查实时 schema 和允许命令，不混淆两种 batch 的保证。
 

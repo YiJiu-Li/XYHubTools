@@ -13,132 +13,107 @@ namespace YZJ
     /// </summary>
     public class ModelMaterialImporter
     {
-        // 获取当前选中的模板
-        private static ShaderMaterialTemplate CurrentTemplate =>
-            ModelMaterialImporterSettings.GetCurrentTemplate();
-
-        /// <summary>
-        /// 处理模型材质
-        /// </summary>
-        private static void ProcessModelMaterials(string modelPath, string modelName)
+        internal static Shader TemplateShader(ShaderMaterialTemplate template)
         {
+            if (!template) return null;
+            if (template.targetShader) return template.targetShader;
+            return template.templateName == "PBR_SG" ? Shader.Find("Shader Graphs/PBR_SG") : null;
+        }
+
+        internal static string ProcessModels(IEnumerable<string> paths) =>
+            ProcessModels(paths, ModelMaterialImporterSettings.GetCurrentTemplate());
+
+        internal static string ProcessModels(IEnumerable<string> paths, ShaderMaterialTemplate template)
+        {
+            var shader = TemplateShader(template);
+            if (!shader) throw new InvalidOperationException(!template ? "请先选择材质模板。" :
+                $"模板 {template.templateName} 缺少目标 Shader，请先关联正确的 Shader。");
+
+            var changed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var models = paths.Where(p => !string.IsNullOrEmpty(p) && IsModelFile(p))
+                              .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            int ok = 0, skipped = 0;
+            var errors = new List<string>();
             try
             {
-                string directory = Path.GetDirectoryName(modelPath).Replace("\\", "/");
-
-                // 使用模型同级的Materials文件夹
-                string materialsFolder = Path.Combine(directory, "Materials").Replace("\\", "/");
-
-                // 确保Materials文件夹存在
-                if (!AssetDatabase.IsValidFolder(materialsFolder))
+                foreach (string path in models)
                 {
-                    string parentFolder = Path.GetDirectoryName(materialsFolder).Replace("\\", "/");
-                    string folderName = Path.GetFileName(materialsFolder);
-                    AssetDatabase.CreateFolder(parentFolder, folderName);
-                }
-
-                // 获取模型资源
-                ModelImporter modelImporter = AssetImporter.GetAtPath(modelPath) as ModelImporter;
-                if (modelImporter == null)
-                    return;
-
-                // 设置材质 Location 模式
-                var tmpl = CurrentTemplate;
-                if (tmpl != null && tmpl.materialLocation != TemplateMaterialLocation.Ignore)
-                {
-                    var target = (ModelImporterMaterialLocation)(int)tmpl.materialLocation;
-                    if (modelImporter.materialLocation != target)
+                    EditorUtility.DisplayProgressBar("批量提取模型材质", path, (ok + skipped + errors.Count) / (float)models.Length);
+                    try
                     {
-                        modelImporter.materialLocation = target;
-                        modelImporter.SaveAndReimport();
+                        if (ProcessModelMaterials(path, template, shader, changed)) ok++;
+                        else { skipped++; Debug.LogWarning($"跳过 {path}，没有可处理的新材质。"); }
                     }
+                    catch (Exception ex) { errors.Add(path + " — " + ex.Message); }
                 }
-
-                // 提取材质
-                ExtractMaterials(modelPath, materialsFolder);
-
-                // 刷新资源
-                AssetDatabase.Refresh();
-
-                // 查找并处理所有提取的材质
-                string[] materialGuids = AssetDatabase.FindAssets(
-                    "t:Material",
-                    new[] { materialsFolder }
-                );
-                foreach (string guid in materialGuids)
-                {
-                    string materialPath = AssetDatabase.GUIDToAssetPath(guid);
-                    ProcessMaterial(materialPath, directory);
-                }
-
-                Debug.Log(
-                    $"<color=green>[ModelMaterialImporter]</color> 成功处理模型材质: {modelName}"
-                );
+                if (changed.Count > 0) AssetDatabase.SaveAssets();
             }
-            catch (Exception e)
-            {
-                Debug.LogError(
-                    $"[ModelMaterialImporter] 处理模型材质失败: {e.Message}\n{e.StackTrace}"
-                );
-            }
+            finally { EditorUtility.ClearProgressBar(); }
+            string summary = $"模型成功 {ok}，跳过 {skipped}，失败 {errors.Count}，处理材质 {changed.Count} 个。";
+            if (errors.Count > 0) throw new InvalidOperationException(summary + "\n" + string.Join("\n", errors));
+            return summary;
         }
 
-        /// <summary>
-        /// 提取材质到指定文件夹
-        /// </summary>
-        private static void ExtractMaterials(string modelPath, string destinationPath)
+        private static bool ProcessModelMaterials(string path, ShaderMaterialTemplate template, Shader shader,
+            HashSet<string> changed)
         {
-            var assetObj = AssetDatabase.LoadMainAssetAtPath(modelPath);
-            if (assetObj == null)
-                return;
-
-            var objects = AssetDatabase.LoadAllAssetsAtPath(modelPath);
-            foreach (var obj in objects)
+            var importer = AssetImporter.GetAtPath(path) as ModelImporter;
+            if (!importer || !path.StartsWith("Assets/", StringComparison.Ordinal))
+                throw new InvalidOperationException("无可用 ModelImporter 或路径不可编辑。");
+            if (template.materialLocation != TemplateMaterialLocation.Ignore &&
+                importer.materialLocation != (ModelImporterMaterialLocation)(int)template.materialLocation)
             {
-                if (obj is Material material)
-                {
-                    string materialPath = Path.Combine(destinationPath, material.name + ".mat")
-                        .Replace("\\", "/");
-
-                    // 如果材质已存在，跳过
-                    if (AssetDatabase.LoadAssetAtPath<Material>(materialPath) != null)
-                        continue;
-
-                    // 创建材质副本
-                    Material newMaterial = new Material(material);
-                    AssetDatabase.CreateAsset(newMaterial, materialPath);
-                }
+                importer.materialLocation = (ModelImporterMaterialLocation)(int)template.materialLocation;
+                importer.SaveAndReimport();
             }
+            string dir = Path.GetDirectoryName(path).Replace('\\', '/');
+            string folder = dir + "/Materials";
+            // Only touch this model's explicit bindings and its own extracted sub-assets.
+            var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var remaps = importer.GetExternalObjectMap();
+            foreach (var entry in remaps)
+                if (entry.Value is Material linked) targets.Add(AssetDatabase.GetAssetPath(linked));
+            var model = AssetDatabase.LoadAssetAtPath<GameObject>(path);
+            if (model)
+                foreach (var renderer in model.GetComponentsInChildren<Renderer>(true))
+                    foreach (Material mat in renderer.sharedMaterials)
+                        if (mat && AssetDatabase.IsMainAsset(mat)) targets.Add(AssetDatabase.GetAssetPath(mat));
+            bool remapped = false;
+            foreach (var mat in AssetDatabase.LoadAllAssetsAtPath(path).OfType<Material>())
+            {
+                var key = new AssetImporter.SourceAssetIdentifier(mat);
+                if (remaps.TryGetValue(key, out var existing) && existing) continue;
+                if (!AssetDatabase.IsValidFolder(folder) && string.IsNullOrEmpty(AssetDatabase.CreateFolder(dir, "Materials")))
+                    throw new IOException("无法创建 " + folder);
+                string name = string.Join("_", mat.name.Split(Path.GetInvalidFileNameChars()));
+                var target = AssetDatabase.GenerateUniqueAssetPath(folder + "/" + name + ".mat");
+                var copy = new Material(mat);
+                AssetDatabase.CreateAsset(copy, target);
+                if (!AssetDatabase.Contains(copy)) throw new IOException("创建材质失败 " + target);
+                importer.AddRemap(key, copy);
+                targets.Add(target);
+                remapped = true;
+            }
+            if (remapped) importer.SaveAndReimport();
+            int count = changed.Count;
+            foreach (var target in targets)
+            {
+                if (!target.StartsWith(folder + "/", StringComparison.OrdinalIgnoreCase) ||
+                    !target.EndsWith(".mat", StringComparison.OrdinalIgnoreCase)) continue;
+                var guid = AssetDatabase.AssetPathToGUID(target);
+                if (string.IsNullOrEmpty(guid) || changed.Contains(guid)) continue;
+                var material = AssetDatabase.LoadAssetAtPath<Material>(target);
+                if (!material) throw new IOException("不能读取材质 " + target);
+                Undo.RecordObject(material, "应用模型材质模板");
+                ProcessMaterial(material, target, dir, template, shader);
+                changed.Add(guid);
+            }
+            return count != changed.Count;
         }
 
-        /// <summary>
-        /// 处理单个材质 - 替换Shader并匹配贴图
-        /// </summary>
-        private static void ProcessMaterial(string materialPath, string modelDirectory)
+        private static void ProcessMaterial(Material material, string materialPath, string modelDirectory,
+            ShaderMaterialTemplate template, Shader targetShader)
         {
-            Material material = AssetDatabase.LoadAssetAtPath<Material>(materialPath);
-            if (material == null)
-                return;
-
-            var template = CurrentTemplate;
-            if (template == null)
-            {
-                Debug.LogError(
-                    "[ModelMaterialImporter] 未配置Shader模板，请在设置中选择或创建模板"
-                );
-                return;
-            }
-
-            // 获取目标Shader
-            Shader targetShader = template.targetShader;
-            if (targetShader == null)
-            {
-                Debug.LogError(
-                    $"[ModelMaterialImporter] 模板 {template.templateName} 的Shader未设置"
-                );
-                return;
-            }
-
             // 替换Shader
             material.shader = targetShader;
 
@@ -151,7 +126,6 @@ namespace YZJ
 
             // 保存更改
             EditorUtility.SetDirty(material);
-            AssetDatabase.SaveAssets();
         }
 
         /// <summary>
@@ -519,14 +493,8 @@ namespace YZJ
         [MenuItem("Assets/XY Hub Tools/Model Material Importer/处理模型材质", false, 100)]
         private static void ProcessSelectedModels()
         {
-            foreach (var obj in Selection.objects)
-            {
-                string path = AssetDatabase.GetAssetPath(obj);
-                if (IsModelFile(path))
-                {
-                    ProcessModelMaterials(path, obj.name);
-                }
-            }
+            try { Debug.Log(ProcessModels(Selection.objects.Select(o => AssetDatabase.GetAssetPath(o)))); }
+            catch (Exception ex) { Debug.LogError(ex.Message); }
         }
 
         [MenuItem("Assets/XY Hub Tools/Model Material Importer/处理模型材质", true)]

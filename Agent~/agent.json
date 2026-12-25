@@ -1,12 +1,13 @@
 {
   "id": "xy-unity-agent",
   "name": "XY Unity 智能体",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "additionalSkills": ["xy-unity-shader"],
   "description": "通过 Codex 与 XY MCP 完成 Unity 点位开发、诊断和验证。",
   "files": [
     "SKILL.md",
     "agents/openai.yaml",
+    "references/ai-workflows.md",
     "references/modules.md",
     "references/lifecycle-media.md",
     "references/lifecycle/PointSessionSlot.cs",

@@ -42,6 +42,44 @@ namespace Framework.XYEditor.Bridge
             // 重编译后变了的 DLL 会自动拿到新实例，没变的继续复用已解析的元数据。
         }
 
+        private static int _warmupStarted;
+
+        /// <summary>
+        /// 域重载 / Bridge 启动后后台预热 Roslyn MetadataReference，
+        /// 避免 AI 首次调用 unity_execute_code 时冷启动卡顿 15~30s。
+        /// </summary>
+        internal static void WarmupInBackground(Action<Action> postToMainThread)
+        {
+            if (postToMainThread == null)
+                return;
+            lock (CompileCacheLock)
+            {
+                if (ReferencesReady && CachedReferences != null)
+                    return;
+            }
+            if (Interlocked.Exchange(ref _warmupStarted, 1) == 1)
+                return;
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await EnsureReadyAsync(postToMainThread, null, ExecuteTimeoutMsFallback, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 预热失败静默吞掉，真正执行 execute_code 时会按正常路径报错/重试
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _warmupStarted, 0);
+                }
+            });
+        }
+
+        private const int ExecuteTimeoutMsFallback = 60000;
+
         /// <summary>
         /// 确保 MetadataReference 缓存就绪。
         ///

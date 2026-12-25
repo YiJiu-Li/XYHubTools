@@ -86,7 +86,10 @@ namespace Framework.XYEditor
 
         private void OnDisable()
         {
-            _activeTool?.OnDisable();
+            if (!IsPopped) _activeTool?.OnDisable();
+            _activeTool = null;
+            foreach (var window in _floatWindows.Values)
+                if (window != null) window.DetachHub();
             _floatWindows.Clear();
             EditorPrefs.SetFloat(PREF_LIST_W, _listWidth);
             SaveFavorites();
@@ -159,9 +162,9 @@ namespace Framework.XYEditor
 
         internal void OnFloatWindowClosed(IXYEditorTool tool)
         {
-            _floatWindows.Remove(tool);
-            // 浮动窗口关闭后，把该工具的重绘宿主切回 Hub 窗口
-            BindRepaintHost(tool, this);
+            if (tool == null || !_floatWindows.Remove(tool)) return;
+            if (_activeTool == tool) BindRepaintHost(tool, this);
+            else tool.OnDisable();
             if (this != null)
                 Repaint();
         }
@@ -186,9 +189,9 @@ namespace Framework.XYEditor
                 return;
             _lastError = null;
             _lastErrorStack = null;
-            _activeTool?.OnDisable();
+            if (!IsPopped) _activeTool?.OnDisable();
             _activeTool = tool;
-            if (_activeTool != null)
+            if (_activeTool != null && !IsPopped)
             {
                 BindRepaintHost(_activeTool, this);
                 _activeTool.OnEnable();

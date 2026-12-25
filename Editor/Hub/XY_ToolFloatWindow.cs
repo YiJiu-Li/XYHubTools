@@ -59,9 +59,13 @@ namespace Framework.XYEditor
             }
         }
 
+        internal void DetachHub() => _hub = null;
+
         private void OnDestroy()
         {
-            _hub?.OnFloatWindowClosed(_tool);
+            if (_hub != null) _hub.OnFloatWindowClosed(_tool);
+            else _tool?.OnDisable();
+            _tool = null;
         }
     }
 }

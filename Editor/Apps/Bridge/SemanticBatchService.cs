@@ -90,20 +90,25 @@ namespace Framework.XYEditor.Bridge
             }
             Require(match!=null,"Scene object not found");return match;
         }
-        static void EnsureTarget(GameObject go, Component c)
+        static void EnsureGameObjectTarget(GameObject go)
         {
             var sc=go.scene;
             Require(sc.IsValid() && sc.isLoaded && !EditorSceneManager.IsPreviewScene(sc) &&
-                PrefabStageUtility.GetPrefabStage(go)==null && !EditorUtility.IsPersistent(go) &&
-                !EditorUtility.IsPersistent(c),"Prefab assets, preview/stage and non-scene targets are unsupported");
-            Require((c.hideFlags & (HideFlags.NotEditable|HideFlags.DontSaveInEditor))==0,"Component not editable");
+                PrefabStageUtility.GetPrefabStage(go)==null && !EditorUtility.IsPersistent(go),
+                "Prefab assets, preview/stage and non-scene targets are unsupported");
             for(var tr=go.transform;tr!=null;tr=tr.parent)
                 Require((tr.gameObject.hideFlags & (HideFlags.NotEditable|HideFlags.DontSaveInEditor))==0,"Target hierarchy not editable");
-            Require(!PrefabUtility.IsPartOfImmutablePrefab(c),"Immutable prefab object");
             if(!string.IsNullOrEmpty(sc.path)){
                 Require(sc.path.StartsWith("Assets/",StringComparison.Ordinal) && AssetDatabase.IsOpenForEdit(sc.path,StatusQueryOptions.UseCachedIfPossible) &&
                     File.Exists(sc.path) && (File.GetAttributes(sc.path)&FileAttributes.ReadOnly)==0,"Scene not open for edit");
             }
+        }
+        static void EnsureTarget(GameObject go, Component c)
+        {
+            EnsureGameObjectTarget(go);
+            Require(!EditorUtility.IsPersistent(c),"Prefab assets, preview/stage and non-scene targets are unsupported");
+            Require((c.hideFlags & (HideFlags.NotEditable|HideFlags.DontSaveInEditor))==0,"Component not editable");
+            Require(!PrefabUtility.IsPartOfImmutablePrefab(c),"Immutable prefab object");
         }
         static SerializedProperty Lookup(SerializedObject so,string field)
         {
@@ -115,6 +120,63 @@ namespace Framework.XYEditor.Bridge
             "m_Script","m_GameObject","m_ObjectHideFlags","m_CorrespondingSourceObject","m_PrefabInstance",
             "m_PrefabAsset","m_Father","m_Children","m_RootOrder","m_Component"
         };
+        static string MapGameObjectOp(string path)
+        {
+            switch (path)
+            {
+                case "activeSelf":
+                case "m_IsActive":
+                case "GameObject.activeSelf":
+                case "GameObject.m_IsActive":
+                    return "m_IsActive";
+                case "tag":
+                case "m_TagString":
+                case "GameObject.tag":
+                case "GameObject.m_TagString":
+                    return "m_TagString";
+                case "layer":
+                case "m_Layer":
+                case "GameObject.layer":
+                case "GameObject.m_Layer":
+                    return "m_Layer";
+                case "addComponent":
+                case "GameObject.addComponent":
+                    return "__addComponent";
+                case "removeMissingScripts":
+                case "GameObject.removeMissingScripts":
+                    return "__removeMissingScripts";
+                default:
+                    return null;
+            }
+        }
+
+        static Type ResolveComponentType(string name)
+        {
+            string s = (name ?? "").Trim();
+            Require(s.Length > 0, "Expected component type name");
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var t = asm.GetType(s, false);
+                if (t != null && typeof(Component).IsAssignableFrom(t) && !typeof(Transform).IsAssignableFrom(t) && !t.IsAbstract) return t;
+            }
+            Type found = null;
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type[] types;
+                try { types = asm.GetTypes(); } catch { continue; }
+                foreach (var t in types)
+                {
+                    if (t.Name == s && typeof(Component).IsAssignableFrom(t) && !typeof(Transform).IsAssignableFrom(t) && !t.IsAbstract)
+                    {
+                        Require(found == null, "Ambiguous component type name; use full namespace");
+                        found = t;
+                    }
+                }
+            }
+            Require(found != null, "Component type not found: " + s);
+            return found;
+        }
+
         static Row Inspect(string spec)
         {
             EnvironmentGuard();
@@ -122,6 +184,75 @@ namespace Framework.XYEditor.Bridge
             var parts=spec.Split(new[]{'|'},3);Require(parts.Length==3,"Expected object|[Component.]property|value");
             var go=Find(parts[0].Trim());string path=parts[1].Trim();
             Require(path.Length>0 && !path.Contains("Array."),"Empty/array property unsupported");
+
+            string goOp = MapGameObjectOp(path);
+            if (goOp != null)
+            {
+                EnsureGameObjectTarget(go);
+                string oid = Identity(go);
+                string scope = oid.StartsWith("gid:") ? "scenePersistent" : "sceneSession";
+                if (goOp == "__addComponent")
+                {
+                    Type compType = ResolveComponentType(parts[2]);
+                    var existing = go.GetComponent(compType);
+                    return new Row
+                    {
+                        Spec = spec, Scope = scope, ObjectId = oid, ComponentId = oid + "#go",
+                        GoAnchor = go, ComponentAnchor = go, GoInstance = go.GetInstanceID(), ComponentInstance = go.GetInstanceID(),
+                        Scene = go.scene.path, SceneHandle = go.scene.handle, Path = XyGo.Path(go.transform),
+                        Property = goOp, Type = "GameObject:addComponent",
+                        // Unity can return a fresh missing-component wrapper that compares equal to null.
+                        OldLink = existing != null ? existing : null, Old = existing != null ? Q(compType.FullName) : Q("absent"),
+                        Next = Q(compType.FullName)
+                    };
+                }
+                if (goOp == "__removeMissingScripts")
+                {
+                    Require(bool.TryParse(parts[2].Trim(), out bool confirm) && confirm, "Expected true for removeMissingScripts");
+                    int missingCount = GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(go);
+                    return new Row
+                    {
+                        Spec = spec, Scope = scope, ObjectId = oid, ComponentId = oid + "#go",
+                        GoAnchor = go, ComponentAnchor = go, GoInstance = go.GetInstanceID(), ComponentInstance = go.GetInstanceID(),
+                        Scene = go.scene.path, SceneHandle = go.scene.handle, Path = XyGo.Path(go.transform),
+                        Property = goOp, Type = "GameObject:removeMissingScripts",
+                        Old = missingCount.ToString(Inv), Next = "0"
+                    };
+                }
+                if (goOp == "m_Layer")
+                {
+                    Require(int.TryParse(parts[2].Trim(), NumberStyles.Integer, Inv, out int layerVal) && layerVal >= 0 && layerVal <= 31,
+                        "Layer must be an integer in 0..31");
+                    return new Row
+                    {
+                        Spec = spec, Scope = scope, ObjectId = oid, ComponentId = oid + "#go",
+                        GoAnchor = go, ComponentAnchor = go, GoInstance = go.GetInstanceID(), ComponentInstance = go.GetInstanceID(),
+                        Scene = go.scene.path, SceneHandle = go.scene.handle, Path = XyGo.Path(go.transform),
+                        Property = goOp, Type = "GameObject:Layer",
+                        Old = go.layer.ToString(Inv), Next = layerVal.ToString(Inv)
+                    };
+                }
+                using (var so = new SerializedObject(go))
+                {
+                    var p = so.FindProperty(goOp);
+                    Require(p != null && p.editable, "GameObject property unavailable: " + goOp);
+                    if (goOp == "m_TagString")
+                    {
+                        string tagVal = parts[2].Trim();
+                        Require(Array.IndexOf(UnityEditorInternal.InternalEditorUtility.tags, tagVal) >= 0,
+                            "Unknown Unity tag: " + tagVal);
+                    }
+                    return new Row
+                    {
+                        Spec = spec, Scope = scope, ObjectId = oid, ComponentId = oid + "#go",
+                        GoAnchor = go, ComponentAnchor = go, GoInstance = go.GetInstanceID(), ComponentInstance = go.GetInstanceID(),
+                        Scene = go.scene.path, SceneHandle = go.scene.handle, Path = XyGo.Path(go.transform),
+                        Property = goOp, Type = "GameObject:" + p.propertyType,
+                        Old = ConvertValue(p, null, null, false, false),
+                        Next = ConvertValue(p, null, parts[2], true, false)
+                    };
+                }
+            }
             Component match=null;string actual=null;
             var components=go.GetComponents<Component>().Where(c=>c!=null).ToArray();
             // Deduce the longest explicit type prefix from this object; if no prefix, search all components.
@@ -237,6 +368,16 @@ namespace Framework.XYEditor.Bridge
                 default:throw new InvalidOperationException("Unsupported semantic property type: "+p.propertyType);
             }
         }
+        static GameObject ResolveGoRow(Row r)
+        {
+            EnvironmentGuard();
+            var go = EditorUtility.InstanceIDToObject(r.GoInstance) as GameObject;
+            Require(go != null && ReferenceEquals(go, r.GoAnchor) && Identity(go) == r.ObjectId &&
+                go.scene.handle == r.SceneHandle && go.scene.path == r.Scene &&
+                XyGo.Path(go.transform) == r.Path, "Resolved GameObject target changed");
+            EnsureGameObjectTarget(go);
+            return go;
+        }
         static Component ResolveRow(Row r)
         {
             EnvironmentGuard();var c=EditorUtility.InstanceIDToObject(r.ComponentInstance) as Component;
@@ -247,6 +388,44 @@ namespace Framework.XYEditor.Bridge
         }
         static void Write(Row r)
         {
+            if (r.Type.StartsWith("GameObject:", StringComparison.Ordinal))
+            {
+                var go = ResolveGoRow(r);
+                string raw = r.Spec.Split(new[] { '|' }, 3)[2];
+                if (r.Property == "__addComponent")
+                {
+                    Type compType = ResolveComponentType(raw);
+                    Require(go.GetComponent(compType) == null, "Component already present after preflight");
+                    var added = Undo.AddComponent(go, compType);
+                    Require(added != null && added.gameObject == go, "Component creation failed");
+                    r.AddedComponent = added;
+                    return;
+                }
+                if (r.Property == "__removeMissingScripts")
+                {
+                    Require(GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(go).ToString(Inv) == r.Old, "Baseline changed");
+                    Undo.RegisterCompleteObjectUndo(go, "Remove Missing Scripts");
+                    GameObjectUtility.RemoveMonoBehavioursWithMissingScript(go);
+                    return;
+                }
+                if (r.Property == "m_Layer")
+                {
+                    Require(int.TryParse(raw.Trim(), NumberStyles.Integer, Inv, out int layerVal) && layerVal >= 0 && layerVal <= 31, "Layer must be 0..31");
+                    Require(go.layer.ToString(Inv) == r.Old && layerVal.ToString(Inv) == r.Next, "Baseline or input changed");
+                    Undo.RecordObject(go, "Semantic Batch Layer");
+                    go.layer = layerVal;
+                    return;
+                }
+                using (var so = new SerializedObject(go))
+                {
+                    var p = so.FindProperty(r.Property);
+                    Require(p != null && p.editable, "Missing/read-only property");
+                    Require(ConvertValue(p, null, null, false, false) == r.Old && ConvertValue(p, null, raw, true, false) == r.Next, "Baseline or input changed");
+                    ConvertValue(p, null, raw, true, true);
+                    so.ApplyModifiedProperties();
+                }
+                return;
+            }
             var c=ResolveRow(r);
             using(var so=new SerializedObject(c)){
                 var p=so.FindProperty(r.Property);Require(p!=null && p.editable,"Missing/read-only property");
@@ -259,6 +438,28 @@ namespace Framework.XYEditor.Bridge
         }
         static string Read(Row r)
         {
+            if (r.Type.StartsWith("GameObject:", StringComparison.Ordinal))
+            {
+                var go = ResolveGoRow(r);
+                if (r.Property == "__addComponent")
+                {
+                    Type compType = ResolveComponentType(r.Spec.Split(new[] { '|' }, 3)[2]);
+                    var expected = (r.AddedComponent ?? r.OldLink) as Component;
+                    return expected && expected.gameObject == go && go.GetComponents(compType).Any(c => c == expected)
+                        ? Q(compType.FullName) : Q("absent");
+                }
+                if (r.Property == "__removeMissingScripts")
+                    return GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(go).ToString(Inv);
+                if (r.Property == "m_Layer")
+                    return go.layer.ToString(Inv);
+                using (var so = new SerializedObject(go))
+                {
+                    so.Update();
+                    var p = so.FindProperty(r.Property);
+                    Require(p != null, "Readback unavailable");
+                    return ConvertValue(p, null, null, false, false);
+                }
+            }
             var c=ResolveRow(r);
             using(var so=new SerializedObject(c)){so.Update();var p=so.FindProperty(r.Property);
                 Require(p!=null && r.Type==p.propertyType+":"+p.type,"Readback unavailable");return ConvertValue(p,c,null,false,false);}

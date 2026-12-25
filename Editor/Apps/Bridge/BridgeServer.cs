@@ -71,10 +71,12 @@ namespace Framework.XYEditor.Bridge
         private static string _assemblyPath;
         private static string _moduleId;
         private static string _mcpSource;
+        internal static volatile string LastMcpClient;
 
         // PackageManager and Application metadata must be sampled on the Unity main thread.
         private static void CapturePackageIdentity()
         {
+            LastMcpClient = null;
             _xyPackageRoot = _pipelinePackageRoot = _assemblyPath = _moduleId = null;
             _unityVersion = Application.unityVersion;
             try { _mcpSource = BridgeSetup.SourceDescription(); }
@@ -579,6 +581,9 @@ namespace Framework.XYEditor.Bridge
                 return;
             }
             BridgeEnvelope response;
+            if (!bootstrap && request.type == "status" && request.client != null &&
+                request.client.StartsWith("XY MCP ", StringComparison.Ordinal) && request.client.Length < 1024)
+                LastMcpClient = request.client;
             using (new BridgeSessionFence.Scope(acceptedSession))
             {
                 // Stop() can clear queued callbacks. Do not keep a detached request awaiting them forever.

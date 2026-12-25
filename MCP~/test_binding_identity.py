@@ -128,6 +128,15 @@ class IdentityTests(fixture.InstanceDirMixin, unittest.TestCase):
         self.assertEqual(b.types(), [])
         self.assertFalse(m.handle("unity_pipeline", {"command":"fixture"}).is_error)
 
+    def test_status_refusal_blocks_handshake_only_binding(self):
+        b, _ = self.tcp(self.b)
+        reply = b._reply
+        b._reply = lambda msg: (dict(reply(msg), ok=False, error="refused")
+                                if msg["type"] == "status" else reply(msg))
+        self.assertTrue(m.cmd_use_project(str(self.b)).is_error)
+        self.assertFalse(self.up.call("set_property", "fixture")["ok"])
+        self.assertEqual(b.types(), ["ping", "status"])
+
     def test_failed_rebind_never_keeps_old_target(self):
         b, _ = self.tcp(self.b)
         self.assertFalse(m.cmd_use_project(str(self.b)).is_error)
@@ -219,7 +228,7 @@ class IdentityTests(fixture.InstanceDirMixin, unittest.TestCase):
         self.assertTrue(r["outcomeUnknown"])
         self.assertFalse(r["retryable"])
         self.assertEqual(len(p.writes),1)
-        self.assertFalse([q for q in a.types() if q != "ping"])
+        self.assertEqual(a.types(), ["ping", "status"])  # binding probe only, no replay after POST
 
     def test_job_handle_cannot_survive_descriptor_token_change_with_same_start_time(self):
         p = self.pipe()

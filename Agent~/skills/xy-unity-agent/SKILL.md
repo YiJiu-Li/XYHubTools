@@ -2,7 +2,7 @@
 name: xy-unity-agent
 description: 使用 XY MCP 辅助 Unity 工程中的点位模块开发、故障诊断、音视频流程、Rokid 手势交互、资源引用检查、功能模板查阅（双手射击等）和批量编辑验证。适用于 ModuleBase、PoiMgr、Prefab、Framework/Template 与点位本地模板相关任务；不用于无关的网页、账户或网络管理。
 metadata:
-  version: "1.6.0"
+  version: "1.7.0"
 ---
 
 # XY Unity Agent
@@ -21,6 +21,7 @@ metadata:
 
 | 当前任务 | 参考 |
 |---|---|
+| 诊断、复现、能力检索、改动影响、需求对照、视觉验收和案例复用 | [从故障到复测](references/ai-workflows.md) |
 | 只做技术方案、梳理交互需求 | [方案整理](references/solution-design.md) |
 | 新建、迁移点位，模板与模块标识 | [模块开发](references/modules.md) |
 | 第二次不触发、退出后回调、音视频重复或 UI 时序 | [生命周期与媒体](references/lifecycle-media.md) |

@@ -10,7 +10,7 @@ namespace Framework.XYEditor.Bridge
         internal class Row
         {
             internal string Spec, Scope, ObjectId, ComponentId, Property, Type, Old, Next;
-            internal object GoAnchor, ComponentAnchor, OldLink;
+            internal object GoAnchor, ComponentAnchor, OldLink, AddedComponent;
             internal int GoInstance, ComponentInstance, SceneHandle;
             internal string Scene, Path;
             internal bool SameTarget(Row x) =>

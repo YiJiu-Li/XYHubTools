@@ -190,6 +190,7 @@ namespace Framework.XYEditor.Bridge
                 );
             }
 
+            EditorGUILayout.LabelField("最近状态查询", BridgeServer.LastMcpClient ?? "尚无配套 MCP 状态查询", BridgeStyles.MutedWrap);
             EditorGUILayout.LabelField("脚本检查", BridgeSetup.ScriptStatus, BridgeStyles.MutedWrap);
             if (!string.IsNullOrEmpty(BridgeSetup.ScriptWarning))
                 EditorGUILayout.HelpBox(BridgeSetup.ScriptWarning, MessageType.Warning);
@@ -278,12 +279,21 @@ namespace Framework.XYEditor.Bridge
 
                 GUILayout.FlexibleSpace();
 
+                string[] profileValues = { "all", "poi", "core,scene", "shader" };
+                string[] profileLabels = { "全量 (40)", "点位精简 (18)", "核心+场景", "Shader 专项" };
+                int curIdx = Array.IndexOf(profileValues, BridgeSetup.ToolProfile);
+                if (curIdx < 0) curIdx = 0;
+                EditorGUI.BeginChangeCheck();
+                int nextIdx = EditorGUILayout.Popup(curIdx, profileLabels, GUILayout.Width(105));
+                if (EditorGUI.EndChangeCheck())
+                    BridgeSetup.ToolProfile = profileValues[nextIdx];
+
                 if (
                     GUILayout.Button(
                         "安装 / 更新 MCP",
                         BridgeStyles.Button,
                         GUILayout.Height(BtnH),
-                        GUILayout.Width(150)
+                        GUILayout.Width(130)
                     )
                 )
                 {

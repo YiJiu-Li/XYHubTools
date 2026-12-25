@@ -83,6 +83,9 @@ namespace Framework.XYEditor.Tools
         private string _featuresDirectory = "";
         private bool _readingInstalledCopy;
         private float _panelWidth;
+        private string _importTargetDir = "Assets/Modules/MyPoi/Main/Scripts";
+        private string _importNamespace = "";
+        private bool _importOverwrite;
 
         public string ToolName => "功能模板";
         public string Category => "Rokid";
@@ -598,12 +601,37 @@ namespace Framework.XYEditor.Tools
             {
                 using (new EditorGUI.DisabledScope(!source.Readable))
                 {
-                    if (GUILayout.Button("复制当前源码", GUILayout.Width(110)))
+                    if (GUILayout.Button("复制当前源码", GUILayout.Width(105)))
                         CopyText(source.Content, "已复制源码：" + source.FileName);
                 }
-                if (GUILayout.Button("复制全部源码", GUILayout.Width(110)))
+                if (GUILayout.Button("复制全部源码", GUILayout.Width(105)))
                     CopyText(BuildAllSources(entry), "已复制全部源码：" + entry.Sources.Count + " 个文件");
                 GUILayout.FlexibleSpace();
+            }
+
+            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+            {
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    _importTargetDir = EditorGUILayout.TextField("导入到目录", _importTargetDir);
+                    if (GUILayout.Button("用当前选中", GUILayout.Width(86)))
+                        UseSelectedImportDirectory();
+                }
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    _importNamespace = EditorGUILayout.TextField("命名空间(可选)", _importNamespace);
+                    _importOverwrite = EditorGUILayout.ToggleLeft("覆盖已有文件", _importOverwrite, GUILayout.Width(100));
+                }
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    using (new EditorGUI.DisabledScope(!source.Readable))
+                    {
+                        if (GUILayout.Button("导入当前文件"))
+                            ImportSourcesToDirectory(new[] { source });
+                    }
+                    if (GUILayout.Button("一键导入全部 (" + entry.Sources.Count + " 个文件)"))
+                        ImportSourcesToDirectory(entry.Sources);
+                }
             }
 
             // 只展示相对目录并限制为两行，完整路径放在悬停提示里；避免窄窗口裁字。
@@ -630,6 +658,69 @@ namespace Framework.XYEditor.Tools
             // 复制入口由上方按钮负责。
             EditorGUILayout.LabelField(source.Content, _codeStyle, GUILayout.ExpandWidth(true));
             EditorGUILayout.EndScrollView();
+        }
+
+        private void UseSelectedImportDirectory()
+        {
+            var obj = Selection.activeObject;
+            if (obj == null)
+            {
+                _notice = "请先在 Project 窗口选中目标文件夹或文件。";
+                return;
+            }
+            string path = AssetDatabase.GetAssetPath(obj);
+            if (string.IsNullOrEmpty(path)) return;
+            _importTargetDir = AssetDatabase.IsValidFolder(path)
+                ? path
+                : (Path.GetDirectoryName(path)?.Replace('\\', '/') ?? _importTargetDir);
+            _notice = "已填入导入目录：" + _importTargetDir;
+        }
+
+        private void ImportSourcesToDirectory(IReadOnlyList<SourceFile> files)
+        {
+            string relDir = (_importTargetDir ?? "").Replace('\\', '/').Trim().TrimEnd('/');
+            if (string.IsNullOrEmpty(relDir) || !relDir.StartsWith("Assets/", StringComparison.Ordinal)
+                || relDir.Contains(".."))
+            {
+                _notice = "导入目录必须以 Assets/ 开头且不包含 ..";
+                return;
+            }
+
+            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            string diskDir = Path.Combine(projectRoot, relDir);
+            Directory.CreateDirectory(diskDir);
+
+            int written = 0;
+            int skipped = 0;
+            string ns = (_importNamespace ?? "").Trim();
+            foreach (SourceFile src in files)
+            {
+                src.EnsureLoaded();
+                if (!src.Readable) continue;
+                string targetFile = Path.Combine(diskDir, src.FileName);
+                if (File.Exists(targetFile) && !_importOverwrite)
+                {
+                    skipped++;
+                    continue;
+                }
+                string code = src.Content;
+                if (!string.IsNullOrEmpty(ns))
+                {
+                    code = System.Text.RegularExpressions.Regex.Replace(
+                        code,
+                        @"^([ \t]*namespace[ \t]+)[\w.]+",
+                        "$1" + ns,
+                        System.Text.RegularExpressions.RegexOptions.Multiline
+                    );
+                }
+                File.WriteAllText(targetFile, code, new UTF8Encoding(false));
+                written++;
+            }
+
+            if (written > 0)
+                AssetDatabase.Refresh();
+
+            _notice = $"导入完成：写入 {written} 个文件" + (skipped > 0 ? $"，跳过已存在 {skipped} 个" : "") + $" → {relDir}";
         }
 
         /// <summary>把该模板的全部源码按文件名顺序合并，复制后可直接落成多个文件。</summary>

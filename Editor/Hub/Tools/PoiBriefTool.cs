@@ -38,6 +38,11 @@ namespace Framework.XYEditor.Tools
             draft.uiPaths = DrawPaths("UI", draft.uiPaths);
             draft.videoPaths = DrawPaths("视频", draft.videoPaths);
             draft.templateScriptPaths = DrawPaths("模板脚本", draft.templateScriptPaths);
+            if (!string.IsNullOrEmpty(draft.resourceNotes))
+            {
+                EditorGUILayout.LabelField("旧草稿资源备注", EditorStyles.boldLabel);
+                draft.resourceNotes = EditorGUILayout.TextArea(draft.resourceNotes, EditorStyles.textArea, GUILayout.MinHeight(44));
+            }
             if (EditorGUI.EndChangeCheck())
             {
                 draft.Store();

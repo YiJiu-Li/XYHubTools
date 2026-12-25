@@ -16,6 +16,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
@@ -68,6 +69,75 @@ namespace Framework.XYEditor.Bridge
         }
 
         [Serializable]
+        internal class BusinessScriptFact
+        {
+            public string node;
+            public string script;
+            public int line;
+        }
+
+        [Serializable]
+        internal class CrossModuleRefFact
+        {
+            public string guid;
+            public string targetPath;
+            public string targetModule;
+            public int line;
+        }
+
+        [Serializable]
+        internal class DanglingRefFact
+        {
+            public string guid;
+            public int line;
+        }
+
+        [Serializable]
+        internal class PrefabFact
+        {
+            public string path;
+            public string modulePath;
+            public int nodeCount;
+            public int nestedPrefabCount;
+            public int missingScripts;
+            public string[] missingScriptNodes;
+            public int businessScriptCount;
+            public BusinessScriptFact[] businessScripts;
+            public int crossModuleRefCount;
+            public CrossModuleRefFact[] crossModuleRefs;
+            public int danglingRefCount;
+            public DanglingRefFact[] danglingRefs;
+        }
+
+        [Serializable]
+        internal class SdkCallFact
+        {
+            public int line;
+            public string symbol;
+            public string macro;
+        }
+
+        [Serializable]
+        internal class MacroMismatchFact
+        {
+            public string @event;
+            public int[] subscribeLines;
+            public string[] subscribeMacros;
+            public int[] unsubscribeLines;
+            public string[] unsubscribeMacros;
+        }
+
+        [Serializable]
+        internal class RokidScriptFact
+        {
+            public string path;
+            public int unguardedSdkCallCount;
+            public SdkCallFact[] unguardedSdkCalls;
+            public int macroMismatchCount;
+            public MacroMismatchFact[] macroMismatches;
+        }
+
+        [Serializable]
         internal class AuditFacts
         {
             public string scope;
@@ -77,10 +147,15 @@ namespace Framework.XYEditor.Bridge
             public bool dirty;
             public string unityVersion;
             public int objectCount;
+            public int candidateCount;
+            public int prefabCount;
+            public int rokidScriptCount;
             public int maxObjects;
             public bool truncated;
             public string nextSceneContinuation;
             public ObjectFact[] objects;
+            public PrefabFact[] prefabs;
+            public RokidScriptFact[] rokidScripts;
             public RulePackFact[] rulePacks;
             public string[] warnings;
         }
@@ -90,9 +165,8 @@ namespace Framework.XYEditor.Bridge
         // ═══════════════════════════════════════════════════════════════
 
         /// <summary>
-        /// 采集**场景**事实。参数为 JSON：{"scope":"scene","maxObjects":2000}
-        /// 工程资产事实（GUID 重复 / asmdef 断裂 / 悬空引用）不在这里做 ——
-        /// 那些是纯文件内容，MCP 侧直接读文件，不需要打开编辑器。
+        /// 采集场景、Prefab 或 Rokid 点位事实。
+        /// 参数示例：{"scope":"scene","maxObjects":2000} / {"scope":"prefab","modulePath":"Assets/Modules/1001"}
         /// </summary>
         public static string CollectFacts(string argsJson)
         {
@@ -112,6 +186,11 @@ namespace Framework.XYEditor.Bridge
             }
 
             if (scope == "assemblyIndex" || scope == "assetGuids") return CollectProjectIndex(request);
+            return JsonUtility.ToJson(CollectFactsObject(scope, maxObjects, request));
+        }
+
+        internal static AuditFacts CollectFactsObject(string scope, int maxObjects, AuditArgs request)
+        {
             var warnings = new List<string>();
             var facts = new AuditFacts
             {
@@ -121,18 +200,40 @@ namespace Framework.XYEditor.Bridge
                 maxObjects = maxObjects,
             };
 
-            if (scope != "scene")
+            if ((scope == "rokid" || scope == "prefab") && !string.IsNullOrEmpty(request?.modulePath))
+            {
+                var path = request.modulePath.TrimEnd('/');
+                if ((path != "Assets" && !path.StartsWith("Assets/", StringComparison.Ordinal)) ||
+                    !AssetDatabase.IsValidFolder(path))
+                    throw new ArgumentException("检查目录无效 " + request.modulePath);
+                if (!string.IsNullOrEmpty(request.prefabPath) &&
+                    !request.prefabPath.StartsWith(path + "/", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException("指定的 Prefab 不在检查目录内。");
+            }
+            if (scope == "scene")
+            {
+                CollectSceneFacts(facts, maxObjects, warnings, request?.sceneContinuation);
+            }
+            else if (scope == "prefab")
+            {
+                CollectPrefabFacts(facts, maxObjects, warnings, request?.modulePath, request?.prefabPath);
+            }
+            else if (scope == "rokid")
+            {
+                CollectPrefabFacts(facts, maxObjects, warnings, request?.modulePath, request?.prefabPath);
+                CollectRokidScriptFacts(facts, maxObjects, warnings, request?.modulePath);
+            }
+            else
             {
                 // 明确失败，不返回半份数据 —— 让调用方知道是没实现，而不是「工程很干净」
                 throw new NotSupportedException(
-                    "AuditService 只采集 scene 事实，收到: " + scope
+                    "AuditService 支持 scene / prefab / rokid / assemblyIndex / assetGuids，收到: " + scope
                 );
             }
-            CollectSceneFacts(facts, maxObjects, warnings, request?.sceneContinuation);
 
             facts.rulePacks = LoadRulePacks(warnings).ToArray();
             facts.warnings = warnings.ToArray();
-            return JsonUtility.ToJson(facts);
+            return facts;
         }
 
         [Serializable]
@@ -318,10 +419,437 @@ namespace Framework.XYEditor.Bridge
         [Serializable]
         internal class AuditArgs
         {
-            public string scope, projectPath, sceneContinuation;
+            public string scope, projectPath, sceneContinuation, modulePath, prefabPath;
             public string[] guids;
             public MaterialQuery[] materialProperties;
             public int maxObjects;
+        }
+
+        // ───────────────── Prefab / Rokid 静态事实采集 ─────────────────
+
+        private static readonly string[] SharedScriptSegments =
+        {
+            "/plugins/", "/thirdparty/", "/textmesh pro/", "/tmpro/", "/framework/",
+            "/rokid/", "/uxr/", "/xyhubtools/", "/samples/", "/demos/", "/editor/"
+        };
+        private static readonly Regex GuidRefRegex = new Regex(@"guid:\s*([0-9a-fA-F]{32})", RegexOptions.Compiled);
+        private static readonly Regex RokidSdkRegex = new Regex(
+            @"\b(?:RKCameraRig|RKHand|RKVirtualController|GesEventInput|GestureType|HandType|" +
+            @"ARSession|NativeInterface|UPalm|UGrip|UScale|UThrow|UButton|UAccept|UGesWrist|Rokid\.\w+)\b",
+            RegexOptions.Compiled);
+        private static readonly Regex SubRegex = new Regex(@"\b([\w.]+)\s*(?:\+=|\.AddListener\s*\()", RegexOptions.Compiled);
+        private static readonly Regex UnsubRegex = new Regex(@"\b([\w.]+)\s*(?:-=|\.RemoveListener\s*\()", RegexOptions.Compiled);
+        private static readonly Regex StringOrCommentRegex = new Regex(
+            @"//[^\n]*|/\*[\s\S]*?(?:\*/|$)|@""(?:""""|[^""])*""|""(?:\\.|[^""\\\n])*""|'(?:\\.|[^'\\\n])*'",
+            RegexOptions.Compiled);
+
+        internal static List<string> DiscoverModuleRoots()
+        {
+            var modules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string guid in AssetDatabase.FindAssets("ModuleConfigAsset", new[] { "Assets" }))
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guid);
+                if (!string.IsNullOrEmpty(path) && path.EndsWith("/ModuleConfigAsset.asset", StringComparison.OrdinalIgnoreCase))
+                    modules.Add(Path.GetDirectoryName(path).Replace('\\', '/'));
+            }
+            if (AssetDatabase.IsValidFolder("Assets/Modules"))
+            {
+                foreach (string sub in AssetDatabase.GetSubFolders("Assets/Modules"))
+                    modules.Add(sub.Replace('\\', '/'));
+            }
+            var sorted = new List<string>(modules);
+            sorted.Sort(StringComparer.OrdinalIgnoreCase);
+            return sorted;
+        }
+
+        private static string ResolveOwningModule(string assetPath, List<string> modules)
+        {
+            if (string.IsNullOrEmpty(assetPath)) return "";
+            string best = "";
+            foreach (string mod in modules)
+            {
+                if ((string.Equals(assetPath, mod, StringComparison.OrdinalIgnoreCase)
+                    || assetPath.StartsWith(mod + "/", StringComparison.OrdinalIgnoreCase))
+                    && mod.Length > best.Length)
+                {
+                    best = mod;
+                }
+            }
+            return best;
+        }
+
+        private static bool IsBusinessScriptPath(string scriptPath)
+        {
+            if (string.IsNullOrEmpty(scriptPath)
+                || !scriptPath.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                || !scriptPath.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                return false;
+            string low = "/" + scriptPath.ToLowerInvariant();
+            foreach (string seg in SharedScriptSegments)
+            {
+                if (low.Contains(seg)) return false;
+            }
+            return true;
+        }
+
+        private static void CollectPrefabFacts(AuditFacts facts, int maxObjects, List<string> warnings, string moduleFilter, string prefabFilter)
+        {
+            var modules = DiscoverModuleRoots();
+            var candidates = new List<string>();
+            if (!string.IsNullOrEmpty(prefabFilter))
+            {
+                string normalized = prefabFilter.Replace('\\', '/').Trim();
+                if (normalized.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+                    && !normalized.Contains("..")
+                    && normalized.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)
+                    && File.Exists(Path.Combine(Path.GetFullPath(Path.Combine(Application.dataPath, "..")), normalized)))
+                {
+                    candidates.Add(normalized);
+                }
+                else
+                {
+                    warnings.Add("指定的 Prefab 不存在或不在 Assets 下: " + prefabFilter);
+                }
+            }
+            else
+            {
+                string searchRoot = !string.IsNullOrEmpty(moduleFilter) && AssetDatabase.IsValidFolder(moduleFilter.TrimEnd('/'))
+                    ? moduleFilter.TrimEnd('/')
+                    : "Assets";
+                foreach (string guid in AssetDatabase.FindAssets("t:Prefab", new[] { searchRoot }))
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(guid);
+                    if (string.IsNullOrEmpty(path) || !path.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase)) continue;
+                    string low = "/" + path.ToLowerInvariant();
+                    if (searchRoot == "Assets" && (low.Contains("/xyhubtools/") || low.Contains("/plugins/") || low.Contains("/textmesh pro/")))
+                        continue;
+                    candidates.Add(path);
+                }
+                candidates.Sort(StringComparer.OrdinalIgnoreCase);
+            }
+
+            facts.candidateCount += candidates.Count;
+            if (candidates.Count > maxObjects)
+            {
+                facts.truncated = true;
+                candidates = candidates.GetRange(0, maxObjects);
+            }
+
+            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            var result = new List<PrefabFact>(candidates.Count);
+            foreach (string relPath in candidates)
+            {
+                string owningModule = ResolveOwningModule(relPath, modules);
+                var missingNodes = new List<string>();
+                var businessScripts = new List<BusinessScriptFact>();
+                var crossRefs = new List<CrossModuleRefFact>();
+                var danglingRefs = new List<DanglingRefFact>();
+                int nodeCount = 0;
+                int nestedCount = 0;
+
+                GameObject root = null;
+                try
+                {
+                    root = PrefabUtility.LoadPrefabContents(relPath);
+                    if (root == null) throw new IOException("无法加载 Prefab");
+                    {
+                        var transforms = root.GetComponentsInChildren<Transform>(true);
+                        nodeCount = transforms.Length;
+                        foreach (var tr in transforms)
+                        {
+                            var go = tr.gameObject;
+                            if (go != root && PrefabUtility.IsAnyPrefabInstanceRoot(go))
+                                nestedCount++;
+
+                            var comps = go.GetComponents<Component>();
+                            foreach (var comp in comps)
+                            {
+                                if (comp == null)
+                                {
+                                    if (missingNodes.Count < 20)
+                                        missingNodes.Add(GetRelativeNodePath(root.transform, tr));
+                                    continue;
+                                }
+                                var mb = comp as MonoBehaviour;
+                                if (mb == null) continue;
+                                var monoScript = MonoScript.FromMonoBehaviour(mb);
+                                string scriptPath = monoScript != null ? AssetDatabase.GetAssetPath(monoScript) : "";
+                                if (IsBusinessScriptPath(scriptPath) && businessScripts.Count < 20)
+                                {
+                                    businessScripts.Add(new BusinessScriptFact
+                                    {
+                                        node = GetRelativeNodePath(root.transform, tr),
+                                        script = scriptPath,
+                                        line = 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add("检查 Prefab 失败 " + relPath + ": " + ex.Message);
+                    continue;
+                }
+                finally
+                {
+                    if (root != null) PrefabUtility.UnloadPrefabContents(root);
+                }
+
+                // 检查跨点位依赖（使用 AssetDatabase 递归依赖）与文本中的悬空 GUID
+                if (!string.IsNullOrEmpty(owningModule))
+                {
+                    var seenCross = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string dep in AssetDatabase.GetDependencies(relPath, true))
+                    {
+                        if (string.IsNullOrEmpty(dep) || dep == relPath || !dep.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string depModule = ResolveOwningModule(dep, modules);
+                        if (!string.IsNullOrEmpty(depModule)
+                            && !string.Equals(depModule, owningModule, StringComparison.OrdinalIgnoreCase)
+                            && seenCross.Add(dep) && crossRefs.Count < 20)
+                        {
+                            crossRefs.Add(new CrossModuleRefFact
+                            {
+                                guid = AssetDatabase.AssetPathToGUID(dep) ?? "",
+                                targetPath = dep,
+                                targetModule = depModule,
+                                line = 0,
+                            });
+                        }
+                    }
+                }
+
+                try
+                {
+                    string diskPath = Path.Combine(projectRoot, relPath);
+                    if (File.Exists(diskPath) && new FileInfo(diskPath).Length <= 16 * 1024 * 1024)
+                    {
+                        string[] lines = File.ReadAllLines(diskPath);
+                        if (Array.Exists(lines, line => line.Contains("\0"))) throw new IOException("二进制 Prefab");
+                        var seenDangling = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        for (int i = 0; i < lines.Length; i++)
+                        {
+                            foreach (Match m in GuidRefRegex.Matches(lines[i]))
+                            {
+                                string g = m.Groups[1].Value.ToLowerInvariant();
+                                if (g.StartsWith("0000000000000000", StringComparison.Ordinal)) continue;
+                                string resolved = AssetDatabase.GUIDToAssetPath(g);
+                                if (string.IsNullOrEmpty(resolved) && seenDangling.Add(g) && danglingRefs.Count < 20)
+                                {
+                                    danglingRefs.Add(new DanglingRefFact { guid = g, line = i + 1 });
+                                }
+                            }
+                        }
+                    }
+                    else warnings.Add("无法扫描 GUID，Prefab 超过 16 MiB 或不存在 " + relPath);
+                }
+                catch (Exception ex) { warnings.Add("未完成 GUID 检查 " + relPath + " " + ex.Message); }
+
+                result.Add(new PrefabFact
+                {
+                    path = relPath,
+                    modulePath = owningModule,
+                    nodeCount = nodeCount,
+                    nestedPrefabCount = nestedCount,
+                    missingScripts = missingNodes.Count,
+                    missingScriptNodes = missingNodes.ToArray(),
+                    businessScriptCount = businessScripts.Count,
+                    businessScripts = businessScripts.ToArray(),
+                    crossModuleRefCount = crossRefs.Count,
+                    crossModuleRefs = crossRefs.ToArray(),
+                    danglingRefCount = danglingRefs.Count,
+                    danglingRefs = danglingRefs.ToArray(),
+                });
+            }
+
+            facts.prefabs = result.ToArray();
+            facts.prefabCount = result.Count;
+        }
+
+        private static string GetRelativeNodePath(Transform root, Transform node)
+        {
+            if (node == root) return root.name;
+            var stack = new Stack<string>();
+            for (var cur = node; cur != null && cur != root; cur = cur.parent)
+                stack.Push(cur.name);
+            return root.name + "/" + string.Join("/", stack);
+        }
+
+        private static void CollectRokidScriptFacts(AuditFacts facts, int maxObjects, List<string> warnings, string moduleFilter)
+        {
+            string searchRoot = !string.IsNullOrEmpty(moduleFilter) && AssetDatabase.IsValidFolder(moduleFilter.TrimEnd('/'))
+                ? moduleFilter.TrimEnd('/')
+                : "Assets";
+            var scripts = new List<string>();
+            foreach (string guid in AssetDatabase.FindAssets("t:MonoScript", new[] { searchRoot }))
+            {
+                string path = AssetDatabase.GUIDToAssetPath(guid);
+                if (IsBusinessScriptPath(path))
+                    scripts.Add(path);
+            }
+            scripts.Sort(StringComparer.OrdinalIgnoreCase);
+            facts.candidateCount += scripts.Count;
+            if (scripts.Count > maxObjects)
+            {
+                facts.truncated = true;
+                scripts = scripts.GetRange(0, maxObjects);
+            }
+
+            string projectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+            var result = new List<RokidScriptFact>(scripts.Count);
+            foreach (string rel in scripts)
+            {
+                try
+                {
+                    string diskPath = Path.Combine(projectRoot, rel);
+                    if (!File.Exists(diskPath) || new FileInfo(diskPath).Length > 2 * 1024 * 1024) throw new IOException("脚本不存在或超过 2 MiB");
+                    string raw = File.ReadAllText(diskPath, Encoding.UTF8);
+                    result.Add(InspectRokidScript(rel, raw));
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add("读取脚本失败 " + rel + ": " + ex.Message);
+                }
+            }
+            facts.rokidScripts = result.ToArray();
+            facts.rokidScriptCount = result.Count;
+        }
+
+        private static RokidScriptFact InspectRokidScript(string relPath, string sourceText)
+        {
+            string masked = StringOrCommentRegex.Replace(sourceText, m => Regex.Replace(m.Value, @"[^\n]", " "));
+            string[] lines = masked.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            var macroStack = new Stack<string>();
+            var unguarded = new List<SdkCallFact>();
+            var subs = new Dictionary<string, List<KeyValuePair<int, string>>>(StringComparer.Ordinal);
+            var unsubs = new Dictionary<string, List<KeyValuePair<int, string>>>(StringComparer.Ordinal);
+
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (string.IsNullOrEmpty(line)) continue;
+                int lineNo = i + 1;
+
+                if (line.StartsWith("#", StringComparison.Ordinal))
+                {
+                    var mIf = Regex.Match(line, @"^#\s*if\s+(.+)$");
+                    if (mIf.Success) { macroStack.Push(Regex.Replace(mIf.Groups[1].Value.Trim(), @"\s+", " ")); continue; }
+                    var mElif = Regex.Match(line, @"^#\s*elif\s+(.+)$");
+                    if (mElif.Success && macroStack.Count > 0)
+                    {
+                        string prev = macroStack.Pop();
+                        macroStack.Push("!(" + prev + ") && (" + Regex.Replace(mElif.Groups[1].Value.Trim(), @"\s+", " ") + ")");
+                        continue;
+                    }
+                    if (Regex.IsMatch(line, @"^#\s*else\b") && macroStack.Count > 0)
+                    {
+                        macroStack.Push("!(" + macroStack.Pop() + ")");
+                        continue;
+                    }
+                    if (Regex.IsMatch(line, @"^#\s*endif\b") && macroStack.Count > 0)
+                    {
+                        macroStack.Pop();
+                        continue;
+                    }
+                    continue;
+                }
+
+                if (line.StartsWith("using ", StringComparison.Ordinal) || line.StartsWith("namespace ", StringComparison.Ordinal))
+                    continue;
+
+                string sig = macroStack.Count > 0 ? string.Join(" && ", ReverseArray(macroStack)) : "<none>";
+                if (!HasAndroidOrEditorGuard(macroStack))
+                {
+                    var mSdk = RokidSdkRegex.Match(line);
+                    if (mSdk.Success && unguarded.Count < 20)
+                        unguarded.Add(new SdkCallFact { line = lineNo, symbol = mSdk.Value, macro = sig });
+                }
+
+                foreach (Match ms in SubRegex.Matches(line))
+                {
+                    string target = ms.Groups[1].Value;
+                    if (!subs.TryGetValue(target, out var list)) subs[target] = list = new List<KeyValuePair<int, string>>();
+                    list.Add(new KeyValuePair<int, string>(lineNo, sig));
+                }
+                foreach (Match mu in UnsubRegex.Matches(line))
+                {
+                    string target = mu.Groups[1].Value;
+                    if (!unsubs.TryGetValue(target, out var list)) unsubs[target] = list = new List<KeyValuePair<int, string>>();
+                    list.Add(new KeyValuePair<int, string>(lineNo, sig));
+                }
+            }
+
+            var mismatches = new List<MacroMismatchFact>();
+            foreach (var kv in subs)
+            {
+                if (!unsubs.TryGetValue(kv.Key, out var unsubList)) continue;
+                var subMacros = UniqueSortedMacros(kv.Value);
+                var unsubMacros = UniqueSortedMacros(unsubList);
+                if (!ArraysEqual(subMacros, unsubMacros) && mismatches.Count < 20)
+                {
+                    mismatches.Add(new MacroMismatchFact
+                    {
+                        @event = kv.Key,
+                        subscribeLines = ExtractLines(kv.Value, 8),
+                        subscribeMacros = subMacros,
+                        unsubscribeLines = ExtractLines(unsubList, 8),
+                        unsubscribeMacros = unsubMacros,
+                    });
+                }
+            }
+
+            return new RokidScriptFact
+            {
+                path = relPath,
+                unguardedSdkCallCount = unguarded.Count,
+                unguardedSdkCalls = unguarded.ToArray(),
+                macroMismatchCount = mismatches.Count,
+                macroMismatches = mismatches.ToArray(),
+            };
+        }
+
+        private static string[] ReverseArray(Stack<string> stack)
+        {
+            var arr = stack.ToArray();
+            Array.Reverse(arr);
+            return arr;
+        }
+
+        private static bool HasAndroidOrEditorGuard(Stack<string> stack)
+        {
+            foreach (string expr in stack)
+            {
+                if (Regex.IsMatch(expr, @"(?<![!\w])(?:UNITY_ANDROID|UNITY_EDITOR)\b"))
+                    return true;
+            }
+            return false;
+        }
+
+        private static string[] UniqueSortedMacros(List<KeyValuePair<int, string>> rows)
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var r in rows) set.Add(r.Value);
+            var arr = new List<string>(set);
+            arr.Sort(StringComparer.Ordinal);
+            return arr.ToArray();
+        }
+
+        private static int[] ExtractLines(List<KeyValuePair<int, string>> rows, int limit)
+        {
+            int count = Math.Min(rows.Count, limit);
+            var arr = new int[count];
+            for (int i = 0; i < count; i++) arr[i] = rows[i].Key;
+            return arr;
+        }
+
+        private static bool ArraysEqual(string[] a, string[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (!string.Equals(a[i], b[i], StringComparison.Ordinal)) return false;
+            return true;
         }
 
 
@@ -379,7 +907,7 @@ namespace Framework.XYEditor.Bridge
         //  规则包读取（只读原文，不解析）
         // ═══════════════════════════════════════════════════════════════
 
-        private static List<RulePackFact> LoadRulePacks(List<string> warnings)
+        internal static List<RulePackFact> LoadRulePacks(List<string> warnings)
         {
             var result = new List<RulePackFact>();
             string rulesRoot;

@@ -17,11 +17,59 @@ namespace Framework.XYEditor.Bridge
         //  message 格式: "目标名称|可选组件类型"
         // ═══════════════════════════════════════════════════════════
 
+        [Serializable]
+        private class ComponentQueryRequest
+        {
+            public string target;
+            public string component_type;
+            public string[] properties;
+            public bool prefabOverridesOnly;
+        }
+
         internal static string GetComponent(string targetAndType)
         {
-            var parts = (targetAndType ?? "").Split('|');
-            string targetName = parts.Length > 0 ? parts[0].Trim() : "";
-            string typeName = parts.Length > 1 ? parts[1].Trim() : "";
+            string targetName = "";
+            string typeName = "";
+            HashSet<string> propFilter = null;
+            bool prefabOverridesOnly = false;
+
+            string trimmed = (targetAndType ?? "").Trim();
+            if (trimmed.StartsWith("{", StringComparison.Ordinal))
+            {
+                var req = JsonUtility.FromJson<ComponentQueryRequest>(trimmed);
+                if (req != null)
+                {
+                    targetName = (req.target ?? "").Trim();
+                    typeName = (req.component_type ?? "").Trim();
+                    prefabOverridesOnly = req.prefabOverridesOnly;
+                    if (req.properties != null && req.properties.Length > 0)
+                    {
+                        propFilter = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (string p in req.properties)
+                        {
+                            if (string.IsNullOrWhiteSpace(p)) continue;
+                            string clean = p.Trim();
+                            propFilter.Add(clean);
+                            if (!clean.StartsWith("m_", StringComparison.Ordinal) && clean.Length > 0)
+                                propFilter.Add("m_" + char.ToUpperInvariant(clean[0]) + clean.Substring(1));
+                        }
+                    }
+                }
+            }
+            else
+            {
+                targetName = trimmed;
+            }
+
+            int separator = targetName.IndexOf('|');
+            if (separator >= 0)
+            {
+                string inline = targetName.Substring(separator + 1).Trim();
+                targetName = targetName.Substring(0, separator).Trim();
+                if (inline.Length != 0 && typeName.Length != 0 && inline != typeName)
+                    return XyJ.Fail("Conflicting component types");
+                if (typeName.Length == 0) typeName = inline;
+            }
 
             var go = FindGameObject(targetName);
             if (go == null)
@@ -62,15 +110,20 @@ namespace Framework.XYEditor.Bridge
                 if (!first)
                     result.Append(',');
                 first = false;
-                AppendComponentJson(result, c);
+                AppendComponentJson(result, c, propFilter, prefabOverridesOnly);
             }
             result.Append("]}");
             return result.ToString();
         }
 
-        private static void AppendComponentJson(StringBuilder sb, Component comp)
+        private static void AppendComponentJson(
+            StringBuilder sb,
+            Component comp,
+            HashSet<string> propFilter,
+            bool prefabOverridesOnly)
         {
-            var so = new SerializedObject(comp);
+            using var so = new SerializedObject(comp);
+            bool isPrefabInstance = prefabOverridesOnly && PrefabUtility.IsPartOfPrefabInstance(comp);
             sb.Append("{\"type\":\"");
             sb.Append(comp.GetType().FullName);
             sb.Append("\",\"properties\":{");
@@ -85,6 +138,10 @@ namespace Framework.XYEditor.Bridge
                 if (prop.name == "m_Script" || prop.name == "m_ObjectHideFlags")
                     continue;
                 if (prop.depth > 2)
+                    continue;
+                if (propFilter != null && !propFilter.Contains(prop.name))
+                    continue;
+                if (prefabOverridesOnly && (!isPrefabInstance || !prop.prefabOverride))
                     continue;
 
                 if (!firstProp)

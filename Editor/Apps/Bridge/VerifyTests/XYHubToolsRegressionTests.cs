@@ -72,6 +72,29 @@ namespace Framework.XYEditor.Bridge.VerifyTests
         }
 
         [Test]
+        public void AuditService_InspectRokidScript_FlagsElseAndNegatedMacroBranches()
+        {
+            string elseScript =
+                "public class ElsePoi {\n" +
+                "  void OnEnter() {\n" +
+                "#if UNITY_ANDROID && !UNITY_EDITOR\n" +
+                "    RKHand.UpdatePose();\n" +
+                "#else\n" +
+                "    RKHand.UpdatePose();\n" +
+                "#endif\n" +
+                "#if !UNITY_ANDROID\n" +
+                "    GesEventInput.OnGrab += Handle;\n" +
+                "#endif\n" +
+                "  }\n" +
+                "}\n";
+
+            var fact = AuditService.InspectRokidScript("Assets/Modules/9999/ElsePoi.cs", elseScript);
+            Assert.AreEqual(2, fact.unguardedSdkCallCount);
+            Assert.AreEqual(6, fact.unguardedSdkCalls[0].line);
+            Assert.AreEqual(9, fact.unguardedSdkCalls[1].line);
+        }
+
+        [Test]
         public void AuditRuleEvaluator_BuildAiRepairContext_IncludesOnlySelectedFindings()
         {
             var report = new AuditRunReport

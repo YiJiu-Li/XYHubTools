@@ -187,18 +187,16 @@ namespace Framework.XYEditor.Audit
                 }
             }
 
-            // 2. asmdef 引用断裂检查（使用 CompilationPipeline 与 AssetDatabase）
+            // 2. asmdef 引用断裂检查（两遍扫描：先收全量名称，避免字母序顺序依赖）
             var knownAsmNames = new HashSet<string>(StringComparer.Ordinal);
             foreach (var asm in CompilationPipeline.GetAssemblies())
                 knownAsmNames.Add(asm.name);
 
-            var brokenAsmdefs = new List<object>();
+            var parsedAsmdefs = new List<(string path, Dictionary<string, object> doc)>();
             foreach (string asmGuid in AssetDatabase.FindAssets("t:AssemblyDefinitionAsset", new[] { "Assets" }))
             {
                 string asmPath = AssetDatabase.GUIDToAssetPath(asmGuid);
                 if (string.IsNullOrEmpty(asmPath)) continue;
-                if (!string.IsNullOrEmpty(moduleFilter) && !asmPath.StartsWith(moduleFilter, StringComparison.OrdinalIgnoreCase))
-                    continue;
                 try
                 {
                     string raw = File.ReadAllText(Path.Combine(projectRoot, asmPath), Encoding.UTF8);
@@ -206,40 +204,51 @@ namespace Framework.XYEditor.Audit
                     if (doc == null) continue;
                     if (doc.TryGetValue("name", out var nm) && nm is string sName && !string.IsNullOrEmpty(sName))
                         knownAsmNames.Add(sName);
-                    var refs = GetList(doc, "references");
-                    for (int idx = 0; idx < refs.Count; idx++)
+                    if (string.IsNullOrEmpty(moduleFilter) || asmPath.StartsWith(moduleFilter, StringComparison.OrdinalIgnoreCase))
+                        parsedAsmdefs.Add((asmPath, doc));
+                }
+                catch (Exception ex)
+                {
+                    if (string.IsNullOrEmpty(moduleFilter) || asmPath.StartsWith(moduleFilter, StringComparison.OrdinalIgnoreCase))
+                        report.Warnings.Add(asmPath + " " + ex.Message);
+                }
+            }
+
+            var brokenAsmdefs = new List<object>();
+            foreach (var (asmPath, doc) in parsedAsmdefs)
+            {
+                var refs = GetList(doc, "references");
+                for (int idx = 0; idx < refs.Count; idx++)
+                {
+                    string r = refs[idx] as string ?? "";
+                    if (r.StartsWith("GUID:", StringComparison.OrdinalIgnoreCase))
                     {
-                        string r = refs[idx] as string ?? "";
-                        if (r.StartsWith("GUID:", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string refGuid = r.Substring(5).Trim();
-                            string resolved = AssetDatabase.GUIDToAssetPath(refGuid);
-                            if (string.IsNullOrEmpty(resolved) || !resolved.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
-                            {
-                                brokenAsmdefs.Add(new Dictionary<string, object>
-                                {
-                                    { "file", asmPath },
-                                    { "referenceIndex", (double)idx },
-                                    { "reference", r },
-                                    { "reason", string.IsNullOrEmpty(resolved) ? "GUID not found in AssetDatabase" : "Target is not an .asmdef: " + resolved },
-                                    { "candidates", new List<object>() },
-                                });
-                            }
-                        }
-                        else if (!string.IsNullOrEmpty(r) && !knownAsmNames.Contains(r))
+                        string refGuid = r.Substring(5).Trim();
+                        string resolved = AssetDatabase.GUIDToAssetPath(refGuid);
+                        if (string.IsNullOrEmpty(resolved) || !resolved.EndsWith(".asmdef", StringComparison.OrdinalIgnoreCase))
                         {
                             brokenAsmdefs.Add(new Dictionary<string, object>
                             {
                                 { "file", asmPath },
                                 { "referenceIndex", (double)idx },
                                 { "reference", r },
-                                { "reason", "Assembly name not found in CompilationPipeline" },
+                                { "reason", string.IsNullOrEmpty(resolved) ? "GUID not found in AssetDatabase" : "Target is not an .asmdef: " + resolved },
                                 { "candidates", new List<object>() },
                             });
                         }
                     }
+                    else if (!string.IsNullOrEmpty(r) && !knownAsmNames.Contains(r))
+                    {
+                        brokenAsmdefs.Add(new Dictionary<string, object>
+                        {
+                            { "file", asmPath },
+                            { "referenceIndex", (double)idx },
+                            { "reference", r },
+                            { "reason", "Assembly name not found in CompilationPipeline" },
+                            { "candidates", new List<object>() },
+                        });
+                    }
                 }
-                catch (Exception ex) { report.Warnings.Add(asmPath + " " + ex.Message); }
             }
 
             report.CandidateCount = report.TargetCount = metaCount;

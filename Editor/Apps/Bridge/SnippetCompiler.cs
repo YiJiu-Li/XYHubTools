@@ -88,8 +88,9 @@ namespace Framework.XYEditor.Bridge
                 return snippet;
             }
 
-            string fallbackError;
-            if (TryCompile(body, usings, true, parseOptions, out snippet, out fallbackError))
+            string fallbackError = null;
+            if (LooksLikeExpression(body, parseOptions)
+                && TryCompile(body, usings, true, parseOptions, out snippet, out fallbackError))
             {
                 CacheSnippet(cacheKey, snippet);
                 return snippet;
@@ -110,6 +111,21 @@ namespace Framework.XYEditor.Bridge
             throw new Exception(
                 sb.Length > 0 ? sb.ToString() : "unknown async compilation failure"
             );
+        }
+
+        private static bool LooksLikeExpression(string body, CSharpParseOptions parseOptions)
+        {
+            if (string.IsNullOrWhiteSpace(body))
+                return false;
+            try
+            {
+                var expr = SyntaxFactory.ParseExpression(body, options: parseOptions);
+                return !expr.ContainsDiagnostics;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static void CacheSnippet(string key, CompiledAsyncSnippet snippet)

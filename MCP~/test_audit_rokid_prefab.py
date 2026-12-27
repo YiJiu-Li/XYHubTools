@@ -203,6 +203,29 @@ class AuditRokidPrefabTests(unittest.TestCase):
         self.assertEqual(by_id["rokid.android-macro-missing"]["target"]["path"], "Assets/Modules/1001/Scripts/Bad.cs")
         self.assertEqual(by_id["rokid.android-macro-mismatch"]["evidence"]["macroMismatches"][0]["event"], "GesEventInput.OnGrab")
 
+    def test_rokid_script_flags_else_and_or_branches(self):
+        self.write("Assets/Modules/1001/Scripts/ElseBad.cs", (
+            "public class ElseBad {\n"
+            "  void OnEnter() {\n"
+            "#if UNITY_ANDROID && !UNITY_EDITOR\n"
+            "    RKHand.UpdatePose();\n"
+            "#else\n"
+            "    RKHand.UpdatePose();\n"
+            "#endif\n"
+            "#if UNITY_ANDROID || SOME_OTHER\n"
+            "    GesEventInput.OnGrab += Handle;\n"
+            "#endif\n"
+            "  }\n"
+            "}\n"
+        ))
+        self.write("Assets/Modules/1001/Scripts/ElseBad.cs.meta", "guid: " + "3" * 32 + "\n")
+        res = self.audit(scope="rokid", modulePath="Assets/Modules/1001")
+        self.assertTrue(res["ok"])
+        by_id = {f["ruleId"]: f for f in res["findings"]}
+        self.assertIn("rokid.android-macro-missing", by_id)
+        calls = by_id["rokid.android-macro-missing"]["evidence"]["unguardedSdkCalls"]
+        self.assertEqual([c["line"] for c in calls], [6, 9])
+
 
 if __name__ == "__main__":
     unittest.main()

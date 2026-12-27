@@ -270,6 +270,17 @@ class ServerContractTests(InstanceDirMixin, unittest.TestCase):
             m.main()
         response = json.loads(output.getvalue())
         self.assertEqual(response["result"]["serverInfo"]["version"], m.SERVER_VERSION)
+        self.assertEqual(response["result"]["protocolVersion"], "2024-11-05")
+
+    def test_stdio_initialize_negotiates_supported_protocol_version(self):
+        request = {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        output = io.StringIO()
+        with patch.object(m.sys, "stdin", io.StringIO(json.dumps(request) + "\n")), \
+             patch.object(m.sys, "stdout", output), patch.object(m.sys, "stderr", io.StringIO()), \
+             patch.object(m, "list_instances", return_value=[]), patch.object(m.UP, "close"):
+            m.main()
+        response = json.loads(output.getvalue())
+        self.assertEqual(response["result"]["protocolVersion"], "2025-06-18")
 
     def test_legacy_writes_do_not_claim_success_after_transport_failure(self):
         with patch.object(m.UP, "call", return_value={"ok": False, "error": "disconnected"}):

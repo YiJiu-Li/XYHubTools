@@ -35,6 +35,10 @@ jobs:
           git remote remove mirror 2>/dev/null || true
           git remote add mirror "$MIRROR_REPO_URL"
 
-          git -c "http.extraHeader=Authorization: Basic $AUTH_B64" push mirror HEAD:refs/heads/main --force
-          git -c "http.extraHeader=Authorization: Basic $AUTH_B64" push mirror --tags --force
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            git -c "http.extraHeader=Authorization: Basic $AUTH_B64" push mirror "refs/tags/${GITHUB_REF_NAME}" --force
+          else
+            git -c "http.extraHeader=Authorization: Basic $AUTH_B64" push mirror HEAD:refs/heads/main --force
+            git -c "http.extraHeader=Authorization: Basic $AUTH_B64" push mirror --tags --force
+          fi
           echo "Mirror sync completed."

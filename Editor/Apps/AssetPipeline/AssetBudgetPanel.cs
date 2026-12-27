@@ -36,6 +36,9 @@ namespace Framework.XYEditor.AssetPipeline
         private CancellationTokenSource _cts;
         private readonly Queue<Action> _mainThreadQueue = new Queue<Action>();
         private readonly Action _repaint;
+        private bool _ffmpegChecked;
+        private bool _ffmpegAvailable;
+        private double _nextFfmpegCheck;
 
         public AssetBudgetPanel(Action repaint)
         {
@@ -201,7 +204,7 @@ namespace Framework.XYEditor.AssetPipeline
                 using (new EditorGUI.DisabledScope(_isRunning))
                 {
                     if (GUILayout.Button("扫描超标资产", GUILayout.Height(28)))
-                        RunScan(_status, _statusIsError);
+                        RunScan();
                 }
             }
         }
@@ -222,6 +225,28 @@ namespace Framework.XYEditor.AssetPipeline
                 if (GUILayout.Toggle(_filterKind == AssetBudgetKind.ModelMaterial, "模型材质", EditorStyles.toolbarButton)) _filterKind = AssetBudgetKind.ModelMaterial;
             }
 
+            bool ffmpegAvailable = true;
+            if (vidCount > 0)
+            {
+                double now = EditorApplication.timeSinceStartup;
+                if (!_ffmpegChecked || now >= _nextFfmpegCheck)
+                {
+                    _ffmpegChecked = true;
+                    _nextFfmpegCheck = now + 2.0;
+                    string ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
+                    _ffmpegAvailable = !string.IsNullOrEmpty(ffmpegPath) && File.Exists(ffmpegPath);
+                }
+                ffmpegAvailable = _ffmpegAvailable;
+                if (!ffmpegAvailable)
+                {
+                    FFmpegDownloader.DrawStatusOrDownloadBox(() =>
+                    {
+                        _ffmpegChecked = false;
+                        _repaint?.Invoke();
+                    }, _repaint);
+                }
+            }
+
             using (new EditorGUI.DisabledScope(_isRunning))
             using (new EditorGUILayout.HorizontalScope())
             {
@@ -230,7 +255,7 @@ namespace Framework.XYEditor.AssetPipeline
                     if (GUILayout.Button($"批量压缩贴图 ({texCount})", GUILayout.Height(26)))
                         RunTextureBatch();
                 }
-                using (new EditorGUI.DisabledScope(vidCount == 0))
+                using (new EditorGUI.DisabledScope(vidCount == 0 || !ffmpegAvailable))
                 {
                     if (GUILayout.Button($"批量转码视频 ({vidCount})", GUILayout.Height(26)))
                         RunVideoBatch();
@@ -430,7 +455,7 @@ namespace Framework.XYEditor.AssetPipeline
                         AssetDatabase.Refresh();
                         _status = $"视频批处理完成：成功 {res.SucceededCount}，失败 {res.FailedCount}" + (res.Canceled ? "（已取消）" : "");
                         _statusIsError = res.FailedCount > 0;
-                        RunScan();
+                        RunScan(_status, _statusIsError);
                     });
                 }
                 catch (Exception ex)

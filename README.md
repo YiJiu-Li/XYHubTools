@@ -12,9 +12,9 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 > 不再需要 pywin32。** 升级说明见 [CHANGELOG](CHANGELOG.md)。
 
 
-## Bridge 2.11.0 使用说明
+## Bridge 2.12.0 使用说明
 
-配套使用 XY Hub Tools 2.11.0、Python MCP 2.6.0、Editor TCP 2.2.0 和 XY Unity Agent 1.8.0。重连后用 `unity_status` 查看工程、脚本来源和运行进程。工程独立脚本已匹配时，无需为消除信息提示覆盖共享安装。旧端缺少会话字段时会被拒绝。单步或批量属性写入限于编辑态场景对象。Git 或 TGZ 安装如需运行专用测试，在测试工程 `Packages/manifest.json` 顶层 `testables` 数组中加入 `com.yzj.xyhubtools`，保留其他项。
+配套使用 XY Hub Tools 2.12.0、Python MCP 2.6.0、Editor TCP 2.2.0 和 XY Unity Agent 1.8.0。重连后用 `unity_status` 查看工程、脚本来源和运行进程。工程独立脚本已匹配时，无需为消除信息提示覆盖共享安装。旧端缺少会话字段时会被拒绝。单步或批量属性写入限于编辑态场景对象。Git 或 TGZ 安装如需运行专用测试，在测试工程 `Packages/manifest.json` 顶层 `testables` 数组中加入 `com.yzj.xyhubtools`，保留其他项。
 
 同一工程身份贯穿 TCP 与 Pipeline；连接或域变化后旧计划失效，断线后结果未知不会自动重放。以下入口由同一个 `MCP~/xy_mcp_server.py` 提供，无新增 Python 模块依赖。
 
@@ -34,7 +34,7 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 
 ### 🎞️ 视频压缩
 - 选择项目内的 VideoClip，按可配置的视频/音频参数输出 MP4，默认 720p、24 fps、AAC
-- 内置 Windows FFmpeg，支持多选批量、进度显示、取消、覆盖已有输出或覆盖源文件
+- 按需自动下载并校验 Windows FFmpeg（跨工程缓存共用），支持多选批量、进度显示、取消、覆盖已有输出或覆盖源文件
 - 使用说明见 [视频压缩工具](Editor/Apps/VideoCompressor/README.md)
 
 ### 🖼️ 贴图压缩
@@ -149,7 +149,7 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 ### 方法 3: 指定版本安装
 
 ```json
-"com.yzj.xyhubtools": "https://github.com/YiJiu-Li/XYHubTools.git#v2.11.0"
+"com.yzj.xyhubtools": "https://github.com/YiJiu-Li/XYHubTools.git#v2.12.0"
 ```
 
 ## 🚀 快速开始

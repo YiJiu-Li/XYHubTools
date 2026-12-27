@@ -201,9 +201,7 @@ namespace Framework.XYEditor.TextureCompressor
                         _ffmpegPath = TextureCompressionService.ResolveFfmpegPath();
                         _service = new TextureCompressionService(_oxipngPath, _pngquantPath, _jpegoptimPath, _ffmpegPath);
                         _repaint?.Invoke();
-                    });
-                    if (Framework.XYEditor.VideoCompressor.FFmpegDownloader.IsDownloading)
-                        _repaint?.Invoke();
+                    }, _repaint);
                 }
             }
 

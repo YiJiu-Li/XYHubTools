@@ -5,15 +5,21 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [2.12.0] - 2026-12-28
 
 ### 变更
-- **FFmpeg 按需下载（包体积减负）**：将 `FFmpeg~/`（约 234 MB 二进制文件）从仓库剥离，改为在「视频压缩」与「贴图压缩」面板按需从国内 CNB Release（GitHub Release 兜底）一键下载、校验 SHA256 并缓存至 `~/.xybridge/tools/ffmpeg/Windows/`，一次下载全工程共用。
-- **全工程 Prefab 体检性能优化**：`AuditService` 跨点位依赖排查改为缓存非递归直接依赖的广度优先遍历，避免重复展开全图。
+- **FFmpeg 按需下载（包体积减负）**：将 `FFmpeg~/`（约 234 MB 二进制文件）从仓库与 Git 历史中剥离，改为在「视频压缩」「贴图压缩」与「资产预算」面板按需从国内 CNB Release（GitHub Release 兜底）一键下载、校验 SHA256 并缓存至 `~/.xybridge/tools/ffmpeg/Windows/`，一次下载全工程共用；下载器改为纯主线程 `EditorApplication.update` 回调、25 秒空闲超时快速切源与备份回滚式目录替换，进度条以 10 Hz 节流刷新。
+- **全工程 Prefab 体检与 Bridge 性能优化**：`AuditService` 跨点位依赖排查改为缓存非递归直接依赖的广度优先遍历，预编译体检正则；`ConsoleService` 改用定长环形数组消除 `List.RemoveAt(0)`；`EventBus.Poll` 改为 `Monitor.Wait/PulseAll` 唤醒并修复 `_sub` 锁外读取；`SnippetCompiler` 仅在语法校验像表达式时才回退表达式编译。
+- **MCP 协议与工作流加固**：`xy_mcp_server.py` 支持 `initialize` 协商 `protocolVersion`（`2025-06-18` / `2025-03-26` / `2024-11-05`），常规协议帧 stderr 日志改为 `--verbose` / `XYBRIDGE_DEBUG` 开关；移除失效随包模板 `PBR_SGTemplate.asset`。
+
+### 修复
+- **Rokid 宏守卫检测**：C# (`AuditService`) 与 Python (`xy_mcp_server.py`) 同步改用三值布尔求值，修复 `#if UNITY_ANDROID ... #else`、`#if !UNITY_ANDROID` 与 `UNITY_ANDROID || OTHER` 分支裸调漏报。
+- **工程体检与资产预算面板**：`XYAuditRuleEvaluator` 改为两遍扫描 `.asmdef` 消除按字母序误报；修复 `AssetBudgetPanel` 视频批处理结果被无参 `RunScan()` 覆盖及手动扫描叠加旧状态的问题。
+- **测试与镜像工作流**：修复 `Agent~/tests` 受 `__pycache__/*.pyc` 干扰；修复 `mirror.yml` 打 Tag 触发时强推覆盖镜像 `main` 的隐患。
 
 ### 新增
 - **Project 窗口右键快捷入口**：在 `Assets/` 任意目录或 Prefab 上右键新增 `XY Tools / 体检此目录或 Prefab (Rokid)` 与 `XY Tools / 扫描此目录超标资产`。
-- **C# EditMode 回归测试 & 自动发版工作流**：新增 `XYHubToolsRegressionTests`（覆盖 Console 过滤、Rokid 宏检测、AI 修复上下文、资产预算格式化与 FFmpeg 路径解析）与 `.github/workflows/release.yml`（推送 `v*` 标签自动打包 `.tgz` 并发布 GitHub Release）。
+- **C# EditMode 回归测试 & CI / 发版工作流**：新增 `XYHubToolsRegressionTests`、`.github/workflows/ci.yml` 与加固后的 `.github/workflows/release.yml`（发版前校验版本号、`.meta` 完整性与全量 Python 单测，打包排除 `__pycache__`/`*.pyc` 并附带 `SHA256SUMS`）。
 
 ## [2.11.0] - 2026-12-25
 

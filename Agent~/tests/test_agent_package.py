@@ -77,7 +77,11 @@ class PackageTests(unittest.TestCase):
             for relative in profile["files"]:
                 self.assertTrue((skill / relative).is_file(), relative)
                 self.assertNotIn("..", Path(relative).parts)
-            actual = {p.relative_to(skill).as_posix() for p in skill.rglob("*") if p.is_file()}
+            actual = {
+                p.relative_to(skill).as_posix()
+                for p in skill.rglob("*")
+                if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+            }
             self.assertEqual(actual, set(profile["files"]))
             for markdown in skill.rglob("*.md"):
                 import re

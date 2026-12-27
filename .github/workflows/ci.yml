@@ -1,0 +1,51 @@
+name: CI Checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Check Unity .meta integrity
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          missing, orphan = [], []
+          for dirpath, dirnames, filenames in os.walk("."):
+              dirnames[:] = [d for d in dirnames if not d.endswith("~") and not d.startswith(".")]
+              for d in dirnames:
+                  p = os.path.join(dirpath, d)
+                  if not os.path.exists(p + ".meta"):
+                      missing.append(p)
+              for f in filenames:
+                  if f.startswith("."):
+                      continue
+                  p = os.path.join(dirpath, f)
+                  if f.endswith(".meta"):
+                      if not os.path.exists(p[:-5]):
+                          orphan.append(p)
+                  elif not os.path.exists(p + ".meta"):
+                      missing.append(p)
+          if missing or orphan:
+              sys.exit(f"Meta check failed: missing={missing[:10]}, orphan={orphan[:10]}")
+          print("Meta integrity check passed.")
+          PY
+
+      - name: Run Python unit tests
+        run: |
+          python3 -B -m unittest discover -s MCP~ -p "test_*.py"
+          python3 -B -m unittest discover -s Agent~/tests -p "test_*.py"

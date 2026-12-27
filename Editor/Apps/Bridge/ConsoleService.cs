@@ -14,7 +14,9 @@ namespace Framework.XYEditor.Bridge
     {
         private const int MaxLogEntries = 500;
 
-        private static readonly List<LogEntry> _entries = new List<LogEntry>(256);
+        private static readonly LogEntry[] _entries = new LogEntry[MaxLogEntries];
+        private static int _entryHead;
+        private static int _entryCount;
         private static readonly List<CompilerErrorEntry> _compilerErrors = new List<CompilerErrorEntry>(32);
         private static readonly object _lock = new object();
         private static bool _hooked;
@@ -135,13 +137,30 @@ namespace Framework.XYEditor.Bridge
             }
         }
 
+        private static void AddEntryLocked(LogEntry e)
+        {
+            if (_entryCount < MaxLogEntries)
+            {
+                _entries[(_entryHead + _entryCount) % MaxLogEntries] = e;
+                _entryCount++;
+            }
+            else
+            {
+                _entries[_entryHead] = e;
+                _entryHead = (_entryHead + 1) % MaxLogEntries;
+            }
+        }
+
+        private static LogEntry GetEntryLocked(int index)
+        {
+            return _entries[(_entryHead + index) % MaxLogEntries];
+        }
+
         private static void OnLogMessageReceived(string condition, string stackTrace, LogType type)
         {
             LogEntry e;
             lock (_lock)
             {
-                if (_entries.Count >= MaxLogEntries)
-                    _entries.RemoveAt(0);
                 e = new LogEntry
                 {
                     type = type.ToString(),
@@ -149,7 +168,7 @@ namespace Framework.XYEditor.Bridge
                     stackTrace = string.IsNullOrEmpty(stackTrace) ? null : stackTrace,
                     timestamp = DateTime.Now.ToString("HH:mm:ss.fff"),
                 };
-                _entries.Add(e);
+                AddEntryLocked(e);
             }
             // 事件回调在锁外触发，避免订阅者内部再回调 ConsoleService 死锁
             try
@@ -167,16 +186,16 @@ namespace Framework.XYEditor.Bridge
                 count = 50;
             lock (_lock)
             {
-                int start = Math.Max(0, _entries.Count - count);
-                int actual = Math.Min(count, _entries.Count);
+                int start = Math.Max(0, _entryCount - count);
+                int actual = Math.Min(count, _entryCount);
                 var result = new LogsResult
                 {
-                    total = _entries.Count,
+                    total = _entryCount,
                     returned = actual,
                     entries = new LogEntry[actual],
                 };
                 for (int i = 0; i < actual; i++)
-                    result.entries[i] = _entries[start + i];
+                    result.entries[i] = GetEntryLocked(start + i);
                 return JsonUtility.ToJson(result);
             }
         }
@@ -208,9 +227,9 @@ namespace Framework.XYEditor.Bridge
             lock (_lock)
             {
                 var matched = new List<LogEntry>();
-                for (int i = 0; i < _entries.Count; i++)
+                for (int i = 0; i < _entryCount; i++)
                 {
-                    var e = _entries[i];
+                    var e = GetEntryLocked(i);
                     if (levelFilter != null && !levelFilter.Contains(e.type ?? ""))
                         continue;
                     if (search != null)
@@ -272,7 +291,7 @@ namespace Framework.XYEditor.Bridge
 
                 var res = new FilteredLogsResult
                 {
-                    total = _entries.Count,
+                    total = _entryCount,
                     matched = totalMatched,
                     returned = output.Count,
                     deduplicated = req.deduplicate,
@@ -294,9 +313,9 @@ namespace Framework.XYEditor.Bridge
             {
                 var byKey = new Dictionary<string, FilteredLogEntry>(StringComparer.Ordinal);
                 var list = new List<FilteredLogEntry>();
-                for (int i = 0; i < _entries.Count; i++)
+                for (int i = 0; i < _entryCount; i++)
                 {
-                    var e = _entries[i];
+                    var e = GetEntryLocked(i);
                     if (e.type != "Error" && e.type != "Exception" && e.type != "Assert")
                         continue;
                     string key = (e.type ?? "") + "\0" + (e.message ?? "");
@@ -353,8 +372,10 @@ namespace Framework.XYEditor.Bridge
         {
             lock (_lock)
             {
-                int cleared = _entries.Count;
-                _entries.Clear();
+                int cleared = _entryCount;
+                Array.Clear(_entries, 0, _entries.Length);
+                _entryHead = 0;
+                _entryCount = 0;
                 _compilerErrors.Clear();
                 return JsonUtility.ToJson(new ClearResult { cleared = cleared });
             }

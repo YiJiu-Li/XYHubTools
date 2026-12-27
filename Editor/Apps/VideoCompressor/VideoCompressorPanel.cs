@@ -190,9 +190,7 @@ namespace Framework.XYEditor.VideoCompressor
                     _ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
                     _service = new VideoCompressionService(_ffmpegPath);
                     _repaint?.Invoke();
-                });
-                if (FFmpegDownloader.IsDownloading)
-                    _repaint?.Invoke();
+                }, _repaint);
             }
 
             DrawSourceList();

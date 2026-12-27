@@ -442,6 +442,16 @@ namespace Framework.XYEditor.Bridge
         private static readonly Regex StringOrCommentRegex = new Regex(
             @"//[^\n]*|/\*[\s\S]*?(?:\*/|$)|@""(?:""""|[^""])*""|""(?:\\.|[^""\\\n])*""|'(?:\\.|[^'\\\n])*'",
             RegexOptions.Compiled);
+        private static readonly Regex NonNewlineRegex = new Regex(@"[^\n]", RegexOptions.Compiled);
+        private static readonly Regex DocHeaderRegex = new Regex(@"^--- !u!(\d+) &(-?\d+)(?:\s+stripped)?[ \t]*$", RegexOptions.Compiled);
+        private static readonly Regex GoNameRegex = new Regex(@"^  m_Name:\s*(.*?)\s*$", RegexOptions.Compiled);
+        private static readonly Regex MbGoRegex = new Regex(@"^  m_GameObject:\s*\{fileID:\s*(-?\d+)", RegexOptions.Compiled);
+        private static readonly Regex MbScriptRegex = new Regex(@"^  m_Script:\s*\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]{32}))?", RegexOptions.Compiled);
+        private static readonly Regex HashIfRegex = new Regex(@"^#\s*if\s+(.+)$", RegexOptions.Compiled);
+        private static readonly Regex HashElifRegex = new Regex(@"^#\s*elif\s+(.+)$", RegexOptions.Compiled);
+        private static readonly Regex HashElseRegex = new Regex(@"^#\s*else\b", RegexOptions.Compiled);
+        private static readonly Regex HashEndifRegex = new Regex(@"^#\s*endif\b", RegexOptions.Compiled);
+        private static readonly Regex WhitespaceCollapseRegex = new Regex(@"\s+", RegexOptions.Compiled);
 
         internal static List<string> DiscoverModuleRoots()
         {
@@ -559,11 +569,6 @@ namespace Framework.XYEditor.Bridge
                 return deps;
             };
 
-            var docHeaderRegex = new Regex(@"^--- !u!(\d+) &(-?\d+)(?:\s+stripped)?[ \t]*$", RegexOptions.Compiled);
-            var goNameRegex = new Regex(@"^  m_Name:\s*(.*?)\s*$", RegexOptions.Compiled);
-            var mbGoRegex = new Regex(@"^  m_GameObject:\s*\{fileID:\s*(-?\d+)", RegexOptions.Compiled);
-            var mbScriptRegex = new Regex(@"^  m_Script:\s*\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]{32}))?", RegexOptions.Compiled);
-
             var result = new List<PrefabFact>(candidates.Count);
             foreach (string relPath in candidates)
             {
@@ -593,7 +598,7 @@ namespace Framework.XYEditor.Bridge
                             for (int i = 0; i < lines.Length; i++)
                             {
                                 string line = lines[i];
-                                var hm = docHeaderRegex.Match(line);
+                                var hm = DocHeaderRegex.Match(line);
                                 if (hm.Success)
                                     docs.Add((i, hm.Groups[1].Value, hm.Groups[2].Value));
 
@@ -619,7 +624,7 @@ namespace Framework.XYEditor.Bridge
                                     nodeCount++;
                                     for (int j = docs[d].start + 1; j < end; j++)
                                     {
-                                        var nm = goNameRegex.Match(lines[j]);
+                                        var nm = GoNameRegex.Match(lines[j]);
                                         if (nm.Success) { goNames[docs[d].fid] = nm.Groups[1].Value; break; }
                                     }
                                 }
@@ -635,12 +640,12 @@ namespace Framework.XYEditor.Bridge
                                 {
                                     if (goFid == null)
                                     {
-                                        var mg = mbGoRegex.Match(lines[j]);
+                                        var mg = MbGoRegex.Match(lines[j]);
                                         if (mg.Success) goFid = mg.Groups[1].Value;
                                     }
                                     if (scriptFid == null)
                                     {
-                                        var ms = mbScriptRegex.Match(lines[j]);
+                                        var ms = MbScriptRegex.Match(lines[j]);
                                         if (ms.Success)
                                         {
                                             scriptFid = ms.Groups[1].Value;
@@ -849,7 +854,7 @@ namespace Framework.XYEditor.Bridge
 
         internal static RokidScriptFact InspectRokidScript(string relPath, string sourceText)
         {
-            string masked = StringOrCommentRegex.Replace(sourceText, m => Regex.Replace(m.Value, @"[^\n]", " "));
+            string masked = StringOrCommentRegex.Replace(sourceText, m => NonNewlineRegex.Replace(m.Value, " "));
             string[] lines = masked.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
             var macroStack = new Stack<string>();
             var unguarded = new List<SdkCallFact>();
@@ -864,21 +869,21 @@ namespace Framework.XYEditor.Bridge
 
                 if (line.StartsWith("#", StringComparison.Ordinal))
                 {
-                    var mIf = Regex.Match(line, @"^#\s*if\s+(.+)$");
-                    if (mIf.Success) { macroStack.Push(Regex.Replace(mIf.Groups[1].Value.Trim(), @"\s+", " ")); continue; }
-                    var mElif = Regex.Match(line, @"^#\s*elif\s+(.+)$");
+                    var mIf = HashIfRegex.Match(line);
+                    if (mIf.Success) { macroStack.Push(WhitespaceCollapseRegex.Replace(mIf.Groups[1].Value.Trim(), " ")); continue; }
+                    var mElif = HashElifRegex.Match(line);
                     if (mElif.Success && macroStack.Count > 0)
                     {
                         string prev = macroStack.Pop();
-                        macroStack.Push("!(" + prev + ") && (" + Regex.Replace(mElif.Groups[1].Value.Trim(), @"\s+", " ") + ")");
+                        macroStack.Push("!(" + prev + ") && (" + WhitespaceCollapseRegex.Replace(mElif.Groups[1].Value.Trim(), " ") + ")");
                         continue;
                     }
-                    if (Regex.IsMatch(line, @"^#\s*else\b") && macroStack.Count > 0)
+                    if (HashElseRegex.IsMatch(line) && macroStack.Count > 0)
                     {
                         macroStack.Push("!(" + macroStack.Pop() + ")");
                         continue;
                     }
-                    if (Regex.IsMatch(line, @"^#\s*endif\b") && macroStack.Count > 0)
+                    if (HashEndifRegex.IsMatch(line) && macroStack.Count > 0)
                     {
                         macroStack.Pop();
                         continue;
@@ -949,12 +954,133 @@ namespace Framework.XYEditor.Bridge
 
         private static bool HasAndroidOrEditorGuard(Stack<string> stack)
         {
+            // 若当前任意外层 #if 条件在 UNITY_ANDROID=false 且 UNITY_EDITOR=false 时严格求值为 False，
+            // 说明此代码块绝不会在非 Android 且非 Editor 目标下被编译。
             foreach (string expr in stack)
             {
-                if (Regex.IsMatch(expr, @"(?<![!\w])(?:UNITY_ANDROID|UNITY_EDITOR)\b"))
+                if (MacroParser.EvalWhenNoAndroidOrEditor(expr) == MacroParser.TriBool.False)
                     return true;
             }
             return false;
+        }
+
+        private static class MacroParser
+        {
+            internal enum TriBool { False, True, Unknown }
+
+            internal static TriBool EvalWhenNoAndroidOrEditor(string expr)
+            {
+                if (string.IsNullOrWhiteSpace(expr)) return TriBool.Unknown;
+                try
+                {
+                    int pos = 0;
+                    TriBool result = ParseOr(expr, ref pos);
+                    SkipWs(expr, ref pos);
+                    return pos == expr.Length ? result : TriBool.Unknown;
+                }
+                catch
+                {
+                    return TriBool.Unknown;
+                }
+            }
+
+            private static TriBool ParseOr(string s, ref int pos)
+            {
+                TriBool left = ParseAnd(s, ref pos);
+                while (MatchOp(s, ref pos, "||"))
+                {
+                    TriBool right = ParseAnd(s, ref pos);
+                    if (left == TriBool.True || right == TriBool.True) left = TriBool.True;
+                    else if (left == TriBool.False && right == TriBool.False) left = TriBool.False;
+                    else left = TriBool.Unknown;
+                }
+                return left;
+            }
+
+            private static TriBool ParseAnd(string s, ref int pos)
+            {
+                TriBool left = ParseEq(s, ref pos);
+                while (MatchOp(s, ref pos, "&&"))
+                {
+                    TriBool right = ParseEq(s, ref pos);
+                    if (left == TriBool.False || right == TriBool.False) left = TriBool.False;
+                    else if (left == TriBool.True && right == TriBool.True) left = TriBool.True;
+                    else left = TriBool.Unknown;
+                }
+                return left;
+            }
+
+            private static TriBool ParseEq(string s, ref int pos)
+            {
+                TriBool left = ParseUnary(s, ref pos);
+                while (true)
+                {
+                    bool eq = MatchOp(s, ref pos, "==");
+                    bool ne = !eq && MatchOp(s, ref pos, "!=");
+                    if (!eq && !ne) break;
+                    TriBool right = ParseUnary(s, ref pos);
+                    if (left == TriBool.Unknown || right == TriBool.Unknown) left = TriBool.Unknown;
+                    else
+                    {
+                        bool same = left == right;
+                        left = (eq ? same : !same) ? TriBool.True : TriBool.False;
+                    }
+                }
+                return left;
+            }
+
+            private static TriBool ParseUnary(string s, ref int pos)
+            {
+                SkipWs(s, ref pos);
+                if (pos < s.Length && s[pos] == '!' && (pos + 1 >= s.Length || s[pos + 1] != '='))
+                {
+                    pos++;
+                    TriBool v = ParseUnary(s, ref pos);
+                    if (v == TriBool.False) return TriBool.True;
+                    if (v == TriBool.True) return TriBool.False;
+                    return TriBool.Unknown;
+                }
+                return ParsePrimary(s, ref pos);
+            }
+
+            private static TriBool ParsePrimary(string s, ref int pos)
+            {
+                SkipWs(s, ref pos);
+                if (pos >= s.Length) throw new FormatException();
+                if (s[pos] == '(')
+                {
+                    pos++;
+                    TriBool inner = ParseOr(s, ref pos);
+                    SkipWs(s, ref pos);
+                    if (pos >= s.Length || s[pos] != ')') throw new FormatException();
+                    pos++;
+                    return inner;
+                }
+                int start = pos;
+                while (pos < s.Length && (char.IsLetterOrDigit(s[pos]) || s[pos] == '_')) pos++;
+                if (pos == start) throw new FormatException();
+                string ident = s.Substring(start, pos - start);
+                if (ident == "UNITY_ANDROID" || ident == "UNITY_EDITOR" || ident == "false")
+                    return TriBool.False;
+                if (ident == "true") return TriBool.True;
+                return TriBool.Unknown;
+            }
+
+            private static bool MatchOp(string s, ref int pos, string op)
+            {
+                SkipWs(s, ref pos);
+                if (pos + op.Length <= s.Length && string.CompareOrdinal(s, pos, op, 0, op.Length) == 0)
+                {
+                    pos += op.Length;
+                    return true;
+                }
+                return false;
+            }
+
+            private static void SkipWs(string s, ref int pos)
+            {
+                while (pos < s.Length && char.IsWhiteSpace(s[pos])) pos++;
+            }
         }
 
         private static string[] UniqueSortedMacros(List<KeyValuePair<int, string>> rows)

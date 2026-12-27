@@ -2842,16 +2842,95 @@ def _audit_is_business_script(script_path, source):
     return not any(seg in low for seg in _PREFAB_SHARED_SEGMENTS)
 
 
-def _audit_macro_has_android(stack):
-    for expr in stack:
-        if re.search(r"(?<![!\w])UNITY_ANDROID\b", expr):
-            return True
-    return False
+_MACRO_TOKEN_RE = re.compile(r"\|\||&&|==|!=|[()!]|[A-Za-z0-9_]+|\S")
+
+
+def _eval_macro_no_android_or_editor(expr: str):
+    """Tri-value evaluation ('F', 'T', 'U') assuming UNITY_ANDROID=False and UNITY_EDITOR=False."""
+    tokens = _MACRO_TOKEN_RE.findall(expr or "")
+    if not tokens:
+        return "U"
+    idx = [0]
+
+    def peek():
+        return tokens[idx[0]] if idx[0] < len(tokens) else None
+
+    def parse_or():
+        left = parse_and()
+        while peek() == "||":
+            idx[0] += 1
+            right = parse_and()
+            if left == "T" or right == "T":
+                left = "T"
+            elif left == "F" and right == "F":
+                left = "F"
+            else:
+                left = "U"
+        return left
+
+    def parse_and():
+        left = parse_eq()
+        while peek() == "&&":
+            idx[0] += 1
+            right = parse_eq()
+            if left == "F" or right == "F":
+                left = "F"
+            elif left == "T" and right == "T":
+                left = "T"
+            else:
+                left = "U"
+        return left
+
+    def parse_eq():
+        left = parse_unary()
+        while peek() in ("==", "!="):
+            op = tokens[idx[0]]
+            idx[0] += 1
+            right = parse_unary()
+            if left == "U" or right == "U":
+                left = "U"
+            else:
+                same = left == right
+                left = "T" if (same if op == "==" else not same) else "F"
+        return left
+
+    def parse_unary():
+        if peek() == "!":
+            idx[0] += 1
+            v = parse_unary()
+            return "T" if v == "F" else ("F" if v == "T" else "U")
+        return parse_primary()
+
+    def parse_primary():
+        tok = peek()
+        if tok is None:
+            raise ValueError("unexpected end")
+        if tok == "(":
+            idx[0] += 1
+            val = parse_or()
+            if peek() != ")":
+                raise ValueError("missing )")
+            idx[0] += 1
+            return val
+        if not tok[0].isalnum() and tok[0] != "_":
+            raise ValueError("unexpected token")
+        idx[0] += 1
+        if tok in ("UNITY_ANDROID", "UNITY_EDITOR", "false"):
+            return "F"
+        if tok == "true":
+            return "T"
+        return "U"
+
+    try:
+        res = parse_or()
+        return res if idx[0] == len(tokens) else "U"
+    except ValueError:
+        return "U"
 
 
 def _audit_macro_has_editor_or_android(stack):
     for expr in stack:
-        if re.search(r"(?<![!\w])(?:UNITY_ANDROID|UNITY_EDITOR)\b", expr):
+        if _eval_macro_no_android_or_editor(expr) == "F":
             return True
     return False
 
@@ -5721,6 +5800,22 @@ def install_workbuddy_config(stable_script: str, python_exe: str, groups: str = 
     )
 
 
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_VERBOSE_STDERR = os.environ.get("XYBRIDGE_DEBUG", "").strip().lower() in ("1", "true", "yes")
+
+
+def _negotiate_protocol_version(params):
+    requested = params.get("protocolVersion") if isinstance(params, dict) else None
+    if requested in SUPPORTED_PROTOCOL_VERSIONS:
+        return requested
+    return SUPPORTED_PROTOCOL_VERSIONS[-1]
+
+
+def _debug_log(msg: str):
+    if _VERBOSE_STDERR:
+        print(msg, file=sys.stderr)
+
+
 def main(server_name: str = "yzjbridge"):
     global TOOLS
     # 启动时只做一次「报告」，不建立连接：Unity 可能还没起来，
@@ -5744,48 +5839,38 @@ def main(server_name: str = "yzjbridge"):
         try:
             line = sys.stdin.readline()
             if not line:
-                print(f"[YZJ-MCP:{server_name}] stdin closed, exiting", file=sys.stderr)
+                _debug_log(f"[YZJ-MCP:{server_name}] stdin closed, exiting")
                 break
-            print(f"[YZJ-MCP:{server_name}] <<< {line.strip()[:120]}", file=sys.stderr)
+            _debug_log(f"[YZJ-MCP:{server_name}] <<< {line.strip()[:120]}")
             msg = json.loads(line.strip())
             mid = msg.get("id")
             m = msg.get("method", "")
 
             if m == "initialize":
+                agreed_version = _negotiate_protocol_version(msg.get("params"))
                 resp = json.dumps(
                     {
                         "jsonrpc": "2.0",
                         "id": mid,
                         "result": {
-                            "protocolVersion": "2024-11-05",
+                            "protocolVersion": agreed_version,
                             "serverInfo": {"name": server_name, "version": SERVER_VERSION},
                             "capabilities": {"tools": {"listChanged": False}},
                         },
                     }
                 )
-                print(
-                    f"[YZJ-MCP:{server_name}] >>> initialize ({len(resp)} bytes)",
-                    file=sys.stderr,
-                )
+                _debug_log(f"[YZJ-MCP:{server_name}] >>> initialize ({len(resp)} bytes)")
                 sys.stdout.write(resp + "\n")
             elif m == "notifications/initialized":
-                print(
-                    f"[YZJ-MCP:{server_name}] <<< initialized notification",
-                    file=sys.stderr,
-                )
+                _debug_log(f"[YZJ-MCP:{server_name}] <<< initialized notification")
             elif m == "tools/list":
                 payload = _get_tools_list_json()
                 resp = '{"jsonrpc": "2.0", "id": ' + json.dumps(mid) + ', "result": ' + payload + "}"
-                print(
-                    f"[YZJ-MCP:{server_name}] >>> tools/list -> {len(TOOLS)} tools, {len(payload)} bytes",
-                    file=sys.stderr,
-                )
+                _debug_log(f"[YZJ-MCP:{server_name}] >>> tools/list -> {len(TOOLS)} tools, {len(payload)} bytes")
                 sys.stdout.write(resp + "\n")
             elif m == "tools/call":
                 tn = msg["params"]["name"]
-                print(
-                    f"[YZJ-MCP:{server_name}] >>> tools/call -> {tn}", file=sys.stderr
-                )
+                _debug_log(f"[YZJ-MCP:{server_name}] >>> tools/call -> {tn}")
                 ta = msg["params"].get("arguments", {})
                 txt = handle(tn, ta)
                 sys.stdout.write(
@@ -5799,9 +5884,7 @@ def main(server_name: str = "yzjbridge"):
                     + "\n"
                 )
             else:
-                print(
-                    f"[YZJ-MCP:{server_name}] ??? unknown method: {m}", file=sys.stderr
-                )
+                _debug_log(f"[YZJ-MCP:{server_name}] ??? unknown method: {m}")
             sys.stdout.flush()
         except json.JSONDecodeError:
             continue
@@ -5841,6 +5924,8 @@ if __name__ == "__main__":
             _PROJECT_ARG = a.split("=", 1)[1].strip()
         elif a == "--install-config":
             install_config = True
+        elif a == "--verbose":
+            _VERBOSE_STDERR = True
 
     if install_config:
         # 由 Unity 的 BridgeSetup 调用：把稳定条目写进 WorkBuddy 的 mcp.json

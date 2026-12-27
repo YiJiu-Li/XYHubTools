@@ -10,6 +10,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 using UnityEditor;
 using UnityEditor.Compilation;
 using UnityEditor.SceneManagement;
@@ -109,6 +110,7 @@ namespace Framework.XYEditor.Bridge
                     }
                 }
                 _queue.Clear();
+                Monitor.PulseAll(_lock);
             }
             return _sub.ToString();
         }
@@ -119,6 +121,7 @@ namespace Framework.XYEditor.Bridge
             {
                 _sub = Sub.None;
                 _queue.Clear();
+                Monitor.PulseAll(_lock);
             }
             return "None";
         }
@@ -142,28 +145,25 @@ namespace Framework.XYEditor.Bridge
             if (timeoutMs > 5000)
                 timeoutMs = 5000; // 硬上限，避免卡 MCP
 
-            int waited = 0;
-            const int slice = 50;
-            while (waited <= timeoutMs)
+            long deadlineTicks = DateTime.UtcNow.Ticks + timeoutMs * TimeSpan.TicksPerMillisecond;
+            var sb = new StringBuilder(2048);
+            int n = 0;
+
+            lock (_lock)
             {
-                lock (_lock)
+                while (true)
                 {
                     if (_sub == Sub.None)
                         return "{\"events\":[],\"sub\":\"None\",\"hint\":\"not subscribed\"}";
-                    if (_queue.Count > 0)
+                    if (_queue.Count > 0 || timeoutMs == 0)
                         break;
+                    long remainingMs = (deadlineTicks - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond;
+                    if (remainingMs <= 0)
+                        break;
+                    Monitor.Wait(_lock, (int)Math.Min(remainingMs, int.MaxValue));
                 }
-                if (timeoutMs == 0)
-                    break;
-                System.Threading.Thread.Sleep(slice);
-                waited += slice;
-            }
 
-            var sb = new StringBuilder(2048);
-            sb.Append("{\"sub\":\"").Append(_sub.ToString()).Append("\",\"events\":[");
-            int n = 0;
-            lock (_lock)
-            {
+                sb.Append("{\"sub\":\"").Append(_sub.ToString()).Append("\",\"events\":[");
                 while (_queue.Count > 0 && n < maxItems)
                 {
                     var e = _queue.Dequeue();
@@ -288,6 +288,7 @@ namespace Framework.XYEditor.Bridge
                 if (_queue.Count >= MaxQueue)
                     _queue.Dequeue();
                 _queue.Enqueue(e);
+                Monitor.PulseAll(_lock);
             }
         }
 

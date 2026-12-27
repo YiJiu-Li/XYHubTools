@@ -49,15 +49,25 @@ class FakeUnity:
         self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._srv.bind(("127.0.0.1", 0))
         self._srv.listen(8)
+        self._srv.settimeout(0.05)
         self.port = self._srv.getsockname()[1]
         self._closed = False
-        threading.Thread(target=self._accept_loop, daemon=True).start()
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
 
     def _accept_loop(self):
         while not self._closed:
             try:
                 conn, _ = self._srv.accept()
+            except socket.timeout:
+                continue
             except OSError:
+                return
+            if self._closed:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
                 return
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
@@ -116,9 +126,14 @@ class FakeUnity:
     def close(self):
         self._closed = True
         try:
+            self._srv.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
             self._srv.close()
         except OSError:
             pass
+        self._accept_thread.join(timeout=1.0)
 
 
 class InstanceDirMixin:

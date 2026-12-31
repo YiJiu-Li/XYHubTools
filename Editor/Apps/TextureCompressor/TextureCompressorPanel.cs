@@ -1,3 +1,4 @@
+using UnityEngine.UIElements;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -8,7 +9,7 @@ using UnityEngine;
 
 namespace Framework.XYEditor.TextureCompressor
 {
-    public sealed class TextureCompressorPanel : IXYPanel
+    public sealed class TextureCompressorPanel : IXYUIToolkitPanel
     {
         private const string PrefPrefix = "XYHubTools.TextureCompressor.";
         private static string Prefix => PrefPrefix;
@@ -50,7 +51,7 @@ namespace Framework.XYEditor.TextureCompressor
         private bool _overwriteSource;
         private bool _backupSource = true;
         private string _backupDirectory = "";
-        private Vector2 _scroll;
+
         private bool _isProcessing;
         private int _activeBatchCount;
         private float _progress;
@@ -146,101 +147,230 @@ namespace Framework.XYEditor.TextureCompressor
             _repaint();
         }
 
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            _scroll = EditorGUILayout.BeginScrollView(_scroll);
-            GUILayout.Label("贴图压缩", XYEditorStyles.CenteredBoldTitle);
-            EditorGUILayout.HelpBox(
-                "支持项目内的 PNG / JPG / TGA / TIFF / BMP 贴图（PSD、EXR 等暂不支持）。"
-                + "无损模式只优化文件编码、像素不变；有损模式：PNG 用 pngquant 量化颜色（可能改变全透明像素的 RGB），"
-                + "JPG 用 jpegoptim 重新编码，TGA/TIFF/BMP 用 ffmpeg 转为 8 位调色板（仅限不透明贴图，含透明通道会自动改用无损；BMP 无无损格式）。"
-                + "本工具不缩放贴图、不修改 TextureImporter 导入设置（显存由导入设置决定）。"
-                + "默认输出到各自源目录的 Compressed 子目录，只有比源文件更小且结构有效才写入；"
-                + "勾选“覆盖源文件”会替换源贴图（保留 .meta / GUID），可在下方控制是否备份原件及备份目录。",
-                MessageType.Info
-            );
-
-            bool windowsEditor = Application.platform == RuntimePlatform.WindowsEditor;
-            RefreshEngineAvailability(windowsEditor);
-            bool oxipngReady = _oxipngReady;
-            bool pngquantReady = _pngquantReady;
-            bool jpegoptimReady = _jpegoptimReady;
-            bool ffmpegReady = _ffmpegReady;
-            if (!windowsEditor)
+            var page = MediaForm.Page();
+            MediaForm.Help(page, "支持 PNG / JPG / TGA / TIFF / BMP。仅在文件更小且有效时写入，不调整像素尺寸及导入设置；默认新建 Compressed/ 输出。");
+            bool windows = Application.platform == RuntimePlatform.WindowsEditor;
+            var engines = MediaForm.Card(page, "压缩引擎");
+            var engineState = MediaForm.Note(engines, "");
+            var download = MediaForm.FFmpeg(engines, () =>
             {
-                EditorGUILayout.HelpBox(
-                    "贴图压缩仅随包提供 Windows x64 引擎，当前平台（" + Application.platform + "）不可用。",
-                    MessageType.Error
-                );
-            }
-            else if (oxipngReady && pngquantReady && jpegoptimReady && ffmpegReady)
+                _enginesChecked = false;
+                _ffmpegPath = TextureCompressionService.ResolveFfmpegPath();
+                _service = new TextureCompressionService(_oxipngPath, _pngquantPath, _jpegoptimPath, _ffmpegPath);
+            });
+            var source = MediaForm.Card(page, "源贴图");
+            var entries = new VisualElement();
+            source.Add(entries);
+            var sourceActions = MediaForm.Row(source);
+            var parameters = MediaForm.Card(page, "压缩参数");
+            var run = MediaForm.Card(page, "执行");
+            var outputs = MediaForm.Card(page, "压缩结果");
+            int pastOutputs = -1;
+            bool pastBusy = false;
+            void Sources()
             {
-                EditorGUILayout.HelpBox(
-                    "内置压缩引擎：oxipng 10.2.1（PNG 无损）+ pngquant 2.17.0（PNG 有损）"
-                    + " + jpegoptim 1.5.7（JPG，内置 MozJPEG 库）"
-                    + " + FFmpeg 9.1（TGA / TIFF / BMP）已就绪",
-                    MessageType.None
-                );
-            }
-            else
-            {
+                entries.Clear();
                 var missing = new List<string>();
-                if (!oxipngReady) missing.Add("oxipng：" + _oxipngPath);
-                if (!pngquantReady) missing.Add("pngquant：" + _pngquantPath);
-                if (!jpegoptimReady) missing.Add("jpegoptim：" + _jpegoptimPath);
-                if (!ffmpegReady) missing.Add("ffmpeg：" + _ffmpegPath);
-                EditorGUILayout.HelpBox(
-                    "未找到压缩引擎：" + string.Join("；", missing.ToArray()),
-                    oxipngReady && pngquantReady && jpegoptimReady ? MessageType.Warning : MessageType.Error
-                );
-                if (!ffmpegReady)
+                foreach (var path in _sourcePaths)
                 {
-                    Framework.XYEditor.VideoCompressor.FFmpegDownloader.DrawStatusOrDownloadBox(() =>
+                    var texture = AssetDatabase.LoadAssetAtPath<Texture2D>(path);
+                    if (!texture)
                     {
-                        _enginesChecked = false;
-                        _ffmpegPath = TextureCompressionService.ResolveFfmpegPath();
-                        _service = new TextureCompressionService(_oxipngPath, _pngquantPath, _jpegoptimPath, _ffmpegPath);
-                        _repaint?.Invoke();
-                    }, _repaint);
+                        missing.Add(path);
+                        continue;
+                    }
+
+                    var row = MediaForm.Row(entries);
+                    long bytes = 0;
+                    try
+                    {
+                        var file = new FileInfo(Path.Combine(ProjectRoot, path));
+                        if (file.Exists)
+                            bytes = file.Length;
+                    }
+                    catch (IOException)
+                    {
+                    }
+
+                    var label = MediaForm.Note(row, $"{texture.name} · {texture.width} × {texture.height} · {FormatBytes(bytes)}");
+                    label.tooltip = path;
+                    label.style.flexGrow = 1;
+                    MediaForm.Button(row, "移除", () =>
+                    {
+                        _sourcePaths.Remove(path);
+                        Sources();
+                        Parameters();
+                    });
                 }
+
+                foreach (var path in missing)
+                    _sourcePaths.Remove(path);
+                if (_sourcePaths.Count == 0)
+                    entries.Add(XYUIToolkit.EmptyState("还没有待压缩贴图", "从 Project 添加贴图或整个文件夹。"));
             }
 
-            DrawSourceList();
-            DrawParameters();
-
-            GUILayout.Space(6f);
-            bool canStart = windowsEditor && _sourcePaths.Count > 0
-                && NeededEnginesReady(oxipngReady, pngquantReady, jpegoptimReady, ffmpegReady);
-            if (_isProcessing)
+            void Parameters()
             {
-                XYEditorGUI.DrawProgressBar(_progress, _status);
-                if (GUILayout.Button(
-                    _activeBatchCount > 1 ? "取消批量压缩" : "取消压缩",
-                    GUILayout.Height(28f)
-                ))
+                parameters.Clear();
+                parameters.Add(XYUIToolkit.SectionHeader("输出与备份"));
+                MediaForm.Check(parameters, "覆盖源文件（保留 .meta / GUID）", _overwriteSource, v =>
                 {
-                    _cancellation?.Cancel();
+                    _overwriteSource = v;
+                    if (v)
+                        _overwrite = false;
+                    Parameters();
+                });
+                if (_overwriteSource)
+                {
+                    MediaForm.Help(parameters, "将替换源贴图。再次压缩前建议先恢复原件。", HelpBoxMessageType.Warning);
+                    MediaForm.Check(parameters, "覆盖前备份原件（推荐）", _backupSource, v =>
+                    {
+                        _backupSource = v;
+                        Parameters();
+                    });
+                    if (_backupSource)
+                    {
+                        var dir = MediaForm.Field(parameters, new TextField("备份目录") { isDelayed = true }, _backupDirectory ?? "", v =>
+                        {
+                            _backupDirectory = v;
+                            Parameters();
+                        });
+                        var row = MediaForm.Row(parameters);
+                        MediaForm.Button(row, "浏览", () =>
+                        {
+                            var path = EditorUtility.OpenFolderPanel("选择原件备份目录", ResolveBackupDirectory(), "");
+                            if (!string.IsNullOrEmpty(path))
+                                dir.value = path;
+                        });
+                        MediaForm.Button(row, "默认", () => dir.value = "");
+                        string resolved = ResolveBackupDirectory();
+                        if (TextureCompressionService.IsInsideProjectAssets(resolved))
+                            MediaForm.Help(parameters, "备份目录不能位于 Assets 内。", HelpBoxMessageType.Error);
+                        else
+                            MediaForm.Note(parameters, "实际备份路径：" + resolved);
+                    }
+                    else
+                        MediaForm.Help(parameters, "未备份原件，替换后本工具无法恢复。", HelpBoxMessageType.Warning);
+                }
+
+                MediaForm.Check(parameters, "覆盖已有输出文件", _overwrite, v =>
+                {
+                    _overwrite = v;
+                    Parameters();
+                }).SetEnabled(!_overwriteSource);
+                if (_overwrite)
+                    MediaForm.Help(parameters, "仅替换本工具的 <源名>.compressed.*。重复有损压缩会降低画质。", HelpBoxMessageType.Warning);
+                parameters.Add(XYUIToolkit.SectionHeader("编码参数"));
+                CountSourceFormats(out int png, out int jpg, out int tga, out int tif, out int bmp);
+                MediaForm.Note(parameters, $"当前列表：PNG {png} / JPG {jpg} / TGA {tga} / TIFF {tif} / BMP {bmp}");
+                MediaForm.Choice(parameters, "压缩模式", (int)_mode, ModeLabels, i =>
+                {
+                    _mode = (TextureCompressionMode)i;
+                    Parameters();
+                });
+                MediaForm.Choice(parameters, "PNG 优化强度", (int)_level, LevelLabels, i => _level = (TextureOptimizationLevel)i).SetEnabled(png > 0);
+                if (_mode == TextureCompressionMode.Lossy)
+                {
+                    MediaForm.Choice(parameters, "有损质量", (int)_lossyQuality, LossyQualityLabels, i => _lossyQuality = (TextureLossyQuality)i);
+                    MediaForm.Help(parameters, "PNG 量化可能改变透明像素 RGB；JPG 按质量重新编码。调色板 TGA/TIFF/BMP 仅适用于不透明贴图，有透明通道时改用无损或保留 BMP。", HelpBoxMessageType.Warning);
+                }
+
+                MediaForm.Button(parameters, "恢复默认参数", () =>
+                {
+                    ResetDefaults();
+                    Parameters();
+                });
+            }
+
+            void Outputs()
+            {
+                outputs.Clear();
+                pastOutputs = _results.Count;
+                outputs.Add(XYUIToolkit.SectionHeader($"压缩结果（{pastOutputs}）"));
+                foreach (var item in _results)
+                {
+                    var row = MediaForm.Card(outputs, DisplayName(item.Item));
+                    if (!item.Succeeded)
+                    {
+                        MediaForm.Help(row, Clip(item.Error, 600), HelpBoxMessageType.Error);
+                        continue;
+                    }
+
+                    if (item.Result.PreservedOriginal)
+                        MediaForm.Note(row, "未写入，保留原件。");
+                    else if (!string.IsNullOrEmpty(item.OutputPath))
+                    {
+                        MediaForm.Note(row, $"{ToDisplayPath(item.OutputPath)} · {FormatBytes(item.Result.InputBytes)} → {FormatBytes(item.Result.OutputBytes)}（{FormatSaving(item.Result)}）");
+                        var before = ResolveCompareSource(item);
+                        var actions = MediaForm.Row(row);
+                        bool comparable = !string.IsNullOrEmpty(before) && File.Exists(before) && File.Exists(item.OutputPath) && !string.Equals(Path.GetFullPath(before), Path.GetFullPath(item.OutputPath), StringComparison.OrdinalIgnoreCase);
+                        MediaForm.Button(actions, "对比", () => TextureCompareWindow.Open(before, item.OutputPath)).SetEnabled(comparable);
+                        MediaForm.Button(actions, "显示", () => EditorUtility.RevealInFinder(item.OutputPath));
+                    }
+
+                    if (!string.IsNullOrEmpty(item.Result.Note))
+                        MediaForm.Help(row, item.Result.Note, item.Result.Warning ? HelpBoxMessageType.Warning : HelpBoxMessageType.Info);
+                    if (!string.IsNullOrEmpty(item.Result.BackupPath))
+                        MediaForm.Note(row, "原文件备份：" + ToDisplayPath(item.Result.BackupPath));
                 }
             }
-            else
+
+            var add = MediaForm.Button(sourceActions, "添加当前选中的贴图", () =>
             {
-                int count = _sourcePaths.Count;
-                EditorGUI.BeginDisabledGroup(!canStart);
-                string startLabel = count > 1
-                    ? "开始批量压缩（" + count + " 张）"
-                    : "开始压缩";
-                if (GUILayout.Button(startLabel, GUILayout.Height(32f)))
-                    StartCompression();
-                EditorGUI.EndDisabledGroup();
+                AddSelectedTextures(true);
+                Sources();
+                Parameters();
+            });
+            var clear = MediaForm.Button(sourceActions, "清空列表", () =>
+            {
+                _sourcePaths.Clear();
+                _results.Clear();
+                _status = "列表已清空。";
+                Sources();
+                Parameters();
+                Outputs();
+            });
+            var start = MediaForm.Button(run, "开始压缩", StartCompression, true);
+            var cancel = MediaForm.Button(run, "取消压缩", () => _cancellation?.Cancel());
+            var bar = MediaForm.Progress(run);
+            var status = MediaForm.Note(run, "");
+            void Sync()
+            {
+                RefreshEngineAvailability(windows);
+                string Ready(bool value) => value ? "就绪" : "缺失";
+                engineState.text = windows ? $"oxipng {Ready(_oxipngReady)} · pngquant {Ready(_pngquantReady)} · jpegoptim {Ready(_jpegoptimReady)} · FFmpeg {Ready(_ffmpegReady)}" : "仅支持 Windows x64 编辑器。";
+                engineState.tooltip = string.Join("\n", new[] { _oxipngPath, _pngquantPath, _jpegoptimPath, _ffmpegPath });
+                MediaForm.Visible(download, windows && !_ffmpegReady);
+                add.SetEnabled(!_isProcessing && HasSelectedCandidate());
+                clear.SetEnabled(!_isProcessing && _sourcePaths.Count > 0);
+                entries.SetEnabled(!_isProcessing);
+                parameters.SetEnabled(!_isProcessing);
+                start.text = _sourcePaths.Count > 1 ? $"开始批量压缩（{_sourcePaths.Count} 张）" : "开始压缩";
+                start.SetEnabled(windows && _sourcePaths.Count > 0 && NeededEnginesReady(_oxipngReady, _pngquantReady, _jpegoptimReady, _ffmpegReady));
+                MediaForm.Visible(start, !_isProcessing);
+                MediaForm.Visible(cancel, _isProcessing);
+                MediaForm.Visible(bar, _isProcessing);
+                if (_isProcessing)
+                {
+                    bar.value = _progress;
+                    bar.title = Mathf.RoundToInt(_progress * 100) + "%";
+                }
+
+                status.text = _status;
+                if (!_isProcessing && (pastOutputs != _results.Count || pastBusy))
+                    Outputs();
+                pastBusy = _isProcessing;
+                MediaForm.Visible(outputs, !_isProcessing && _results.Count > 0);
             }
 
-            if (!_isProcessing && !string.IsNullOrEmpty(_status))
-                EditorGUILayout.HelpBox(_status, MessageType.None);
-
-            DrawOutputs();
-            EditorGUILayout.EndScrollView();
+            Sources();
+            Parameters();
+            Sync();
+            page.schedule.Execute(Sync).Every(200);
+            return page;
         }
-
         /// <summary>每 2 秒检查一次内置引擎文件是否存在（结果缓存，不在每帧 OnGUI 里做磁盘 I/O）。</summary>
         private void RefreshEngineAvailability(bool windowsEditor)
         {
@@ -291,205 +421,6 @@ namespace Framework.XYEditor.TextureCompressor
                 && (!needFfmpeg || ffmpegReady);
         }
 
-        private void DrawSourceList()
-        {
-            EditorGUILayout.LabelField("源贴图（" + _sourcePaths.Count + "）", EditorStyles.boldLabel);
-            if (_sourcePaths.Count == 0)
-            {
-                EditorGUILayout.HelpBox(
-                    "在 Project 窗口选中一个或多个 PNG / JPG / TGA / TIFF / BMP 贴图（或包含贴图的文件夹），再点击下面的添加按钮。",
-                    MessageType.None
-                );
-            }
-
-            int removeIndex = -1;
-            for (int i = 0; i < _sourcePaths.Count; i++)
-            {
-                string assetPath = _sourcePaths[i];
-                var texture = AssetDatabase.LoadAssetAtPath<Texture2D>(assetPath);
-                if (texture == null)
-                {
-                    removeIndex = i;
-                    continue;
-                }
-
-                long bytes = 0L;
-                string fullPath = Path.Combine(ProjectRoot, assetPath);
-                try
-                {
-                    if (File.Exists(fullPath))
-                        bytes = new FileInfo(fullPath).Length;
-                }
-                catch (IOException) { }
-
-                var content = new GUIContent(
-                    texture.name + "  " + texture.width + " × " + texture.height + "    " + FormatBytes(bytes),
-                    assetPath
-                );
-                EditorGUILayout.BeginHorizontal();
-                EditorGUILayout.LabelField(content, GUILayout.ExpandWidth(true));
-                EditorGUI.BeginDisabledGroup(_isProcessing);
-                if (GUILayout.Button("移除", GUILayout.Width(48f)))
-                    removeIndex = i;
-                EditorGUI.EndDisabledGroup();
-                EditorGUILayout.EndHorizontal();
-            }
-
-            if (removeIndex >= 0 && removeIndex < _sourcePaths.Count)
-                _sourcePaths.RemoveAt(removeIndex);
-
-            bool hasSelection = HasSelectedCandidate();
-            EditorGUI.BeginDisabledGroup(_isProcessing || !hasSelection);
-            if (GUILayout.Button("添加当前选中的贴图"))
-                AddSelectedTextures(true);
-            EditorGUI.EndDisabledGroup();
-
-            EditorGUI.BeginDisabledGroup(_isProcessing || _sourcePaths.Count == 0);
-            if (GUILayout.Button("清空列表"))
-            {
-                _sourcePaths.Clear();
-                _results.Clear();
-                _status = "列表已清空。";
-            }
-            EditorGUI.EndDisabledGroup();
-        }
-
-        private void DrawParameters()
-        {
-            EditorGUI.BeginDisabledGroup(_isProcessing);
-            _overwriteSource = EditorGUILayout.ToggleLeft(
-                "覆盖源文件（仅替换更小的结果，保留 .meta / GUID）",
-                _overwriteSource
-            );
-            if (_overwriteSource)
-            {
-                _overwrite = false;
-                EditorGUILayout.HelpBox(
-                    "将替换源贴图文件，Unity 会保留原 .meta 与 GUID。"
-                    + "若该贴图之前已被本工具覆盖压缩过，再次压缩会以当前文件为输入，请先恢复原件再重压。",
-                    MessageType.Warning
-                );
-
-                _backupSource = EditorGUILayout.ToggleLeft("覆盖前备份原件（推荐）", _backupSource);
-                if (_backupSource)
-                {
-                    EditorGUILayout.BeginHorizontal();
-                    EditorGUILayout.LabelField("备份目录", GUILayout.Width(60f));
-                    _backupDirectory = EditorGUILayout.TextField(_backupDirectory ?? "");
-                    if (GUILayout.Button("浏览", GUILayout.Width(48f)))
-                    {
-                        string start = ResolveBackupDirectory();
-                        string picked = EditorUtility.OpenFolderPanel("选择原件备份目录", start, "");
-                        if (!string.IsNullOrEmpty(picked))
-                            _backupDirectory = picked;
-                    }
-                    if (GUILayout.Button("默认", GUILayout.Width(48f)))
-                        _backupDirectory = "";
-                    EditorGUILayout.EndHorizontal();
-
-                    string resolvedBackupDirectory = ResolveBackupDirectory();
-                    EditorGUILayout.LabelField(
-                        "实际备份路径：" + resolvedBackupDirectory,
-                        EditorStyles.miniLabel
-                    );
-                    if (TextureCompressionService.IsInsideProjectAssets(resolvedBackupDirectory))
-                    {
-                        EditorGUILayout.HelpBox(
-                            "备份目录不能位于 Assets 内，否则 Unity 会把备份当作资源导入；请改到工程根目录或工程外。",
-                            MessageType.Error
-                        );
-                    }
-                    else
-                    {
-                        EditorGUILayout.LabelField(
-                            "留空使用工程根目录下的 TextureBackups/；备份文件不在 Assets 内，不会产生 .meta。",
-                            EditorStyles.miniLabel
-                        );
-                    }
-                }
-                else
-                {
-                    EditorGUILayout.HelpBox(
-                        "未开启原件备份：替换后无法通过本工具恢复原文件。",
-                        MessageType.Warning
-                    );
-                }
-            }
-
-            EditorGUI.BeginDisabledGroup(_overwriteSource);
-            _overwrite = EditorGUILayout.ToggleLeft("覆盖已有输出文件（仅本工具生成的 <源名>.compressed.*）", _overwrite);
-            EditorGUI.EndDisabledGroup();
-            if (_overwrite)
-            {
-                EditorGUILayout.HelpBox(
-                    "仅替换本工具生成的固定输出文件；其他文件与源贴图不会修改。"
-                    + "若选中的贴图本身已是压缩输出，再次有损压缩会继续降低画质。",
-                    MessageType.Warning
-                );
-            }
-
-            EditorGUILayout.Space(4f);
-            EditorGUILayout.LabelField("压缩参数", EditorStyles.boldLabel);
-            CountSourceFormats(out int pngCount, out int jpegCount, out int tgaCount, out int tiffCount, out int bmpCount);
-            if (_sourcePaths.Count > 0)
-            {
-                var parts = new List<string>();
-                if (pngCount > 0) parts.Add(pngCount + " 张 PNG");
-                if (jpegCount > 0) parts.Add(jpegCount + " 张 JPG");
-                if (tgaCount > 0) parts.Add(tgaCount + " 张 TGA");
-                if (tiffCount > 0) parts.Add(tiffCount + " 张 TIFF");
-                if (bmpCount > 0) parts.Add(bmpCount + " 张 BMP");
-                EditorGUILayout.LabelField("当前列表：" + string.Join(" / ", parts.ToArray()), EditorStyles.miniLabel);
-            }
-            _mode = (TextureCompressionMode)EditorGUILayout.Popup(
-                "压缩模式",
-                (int)_mode,
-                ModeLabels
-            );
-            EditorGUI.BeginDisabledGroup(pngCount == 0);
-            _level = (TextureOptimizationLevel)EditorGUILayout.Popup(
-                "PNG 优化强度",
-                (int)_level,
-                LevelLabels
-            );
-            EditorGUI.EndDisabledGroup();
-            if (pngCount == 0 && _sourcePaths.Count > 0)
-            {
-                EditorGUILayout.HelpBox(
-                    "当前列表没有 PNG，PNG 优化强度不生效。JPG 使用 jpegoptim；TGA/TIFF/BMP 使用 ffmpeg："
-                    + "无损 = TGA RLE / TIFF Deflate（像素不变）；有损 = 8 位调色板量化（仅不透明贴图）。",
-                    MessageType.None
-                );
-            }
-            else if (pngCount > 0 && _sourcePaths.Count > pngCount)
-            {
-                EditorGUILayout.HelpBox(
-                    "PNG 优化强度只作用于 PNG（oxipng -o 2/4/6）；JPG 使用 jpegoptim，TGA/TIFF/BMP 使用 ffmpeg"
-                    + "（无损：TGA RLE / TIFF Deflate；有损：8 位调色板量化，仅不透明贴图），不使用该档位。",
-                    MessageType.None
-                );
-            }
-            if (_mode == TextureCompressionMode.Lossy)
-            {
-                _lossyQuality = (TextureLossyQuality)EditorGUILayout.Popup(
-                    "有损质量",
-                    (int)_lossyQuality,
-                    LossyQualityLabels
-                );
-                EditorGUILayout.HelpBox(
-                    "PNG 有损用 pngquant 量化为最多 256 色的调色板（可能改变全透明像素的 RGB）；"
-                    + "JPG 有损按质量上限重新编码；TGA/TIFF/BMP 有损用 ffmpeg 转为 8 位调色板（高质量/平衡 256 色、小体积 128 色），"
-                    + "仅适用于不透明贴图，含透明通道的 TGA/TIFF 会自动改用无损，32 位 BMP 会保留原文件。"
-                    + "任何模式都不会写入比原文件更大的结果。",
-                    MessageType.Warning
-                );
-            }
-
-            if (GUILayout.Button("恢复默认参数"))
-                ResetDefaults();
-            EditorGUI.EndDisabledGroup();
-        }
-
         private void CountSourceFormats(
             out int pngCount,
             out int jpegCount,
@@ -528,85 +459,6 @@ namespace Framework.XYEditor.TextureCompressor
             }
         }
 
-        private void DrawOutputs()
-        {
-            if (_isProcessing || _results.Count == 0)
-                return;
-
-            EditorGUILayout.Space(4f);
-            EditorGUILayout.LabelField("压缩结果（" + _results.Count + "）", EditorStyles.boldLabel);
-            for (int i = 0; i < _results.Count; i++)
-            {
-                TextureCompressionBatchItemResult item = _results[i];
-                EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-                EditorGUILayout.BeginHorizontal();
-
-                string summary;
-                if (item.Succeeded)
-                {
-                    if (item.Result.PreservedOriginal)
-                    {
-                        summary = "未写入（保留原件）："
-                            + (item.Item != null ? ToDisplayPath(item.Item.InputPath) : "");
-                    }
-                    else
-                    {
-                        summary = ToDisplayPath(item.OutputPath) + "    "
-                            + FormatBytes(item.Result.InputBytes) + " → "
-                            + FormatBytes(item.Result.OutputBytes)
-                            + "（" + FormatSaving(item.Result) + "）";
-                    }
-                }
-                else
-                {
-                    summary = "失败：" + DisplayName(item.Item);
-                }
-                EditorGUILayout.LabelField(summary, EditorStyles.miniLabel, GUILayout.ExpandWidth(true));
-
-                if (item.Succeeded && !item.Result.PreservedOriginal && !string.IsNullOrEmpty(item.OutputPath))
-                {
-                    string compareSource = ResolveCompareSource(item);
-                    bool canCompare = !string.IsNullOrEmpty(compareSource)
-                        && File.Exists(compareSource)
-                        && File.Exists(item.OutputPath)
-                        && !string.Equals(
-                            Path.GetFullPath(compareSource),
-                            Path.GetFullPath(item.OutputPath),
-                            StringComparison.OrdinalIgnoreCase
-                        );
-                    EditorGUI.BeginDisabledGroup(!canCompare);
-                    if (GUILayout.Button("对比", GUILayout.Width(48f)))
-                        TextureCompareWindow.Open(compareSource, item.OutputPath);
-                    EditorGUI.EndDisabledGroup();
-                    if (GUILayout.Button("显示", GUILayout.Width(48f)))
-                        EditorUtility.RevealInFinder(item.OutputPath);
-                }
-                EditorGUILayout.EndHorizontal();
-
-                if (item.Succeeded)
-                {
-                    if (!string.IsNullOrEmpty(item.Result.Note))
-                    {
-                        if (item.Result.Warning)
-                            EditorGUILayout.HelpBox(item.Result.Note, MessageType.Warning);
-                        else
-                            EditorGUILayout.LabelField(item.Result.Note, EditorStyles.miniLabel);
-                    }
-                    if (!string.IsNullOrEmpty(item.Result.BackupPath))
-                    {
-                        EditorGUILayout.LabelField(
-                            "原文件备份：" + ToDisplayPath(item.Result.BackupPath),
-                            EditorStyles.miniLabel
-                        );
-                    }
-                }
-                else
-                {
-                    EditorGUILayout.HelpBox(Clip(item.Error, 600), MessageType.Error);
-                }
-                EditorGUILayout.EndVertical();
-            }
-        }
 
         private static string ResolveCompareSource(TextureCompressionBatchItemResult item)
         {

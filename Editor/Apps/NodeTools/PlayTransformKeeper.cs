@@ -10,7 +10,7 @@ namespace YZJ
 {
     // SessionState survives assembly reloads on both sides of Play Mode.
     [InitializeOnLoad]
-    internal static class PlayTransformKeeper
+    internal static partial class PlayTransformKeeper
     {
         private const string Prefix = "XY.NodeTools.PlayTransforms.";
         [Serializable] private class Entry

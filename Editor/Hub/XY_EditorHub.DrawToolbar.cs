@@ -1,132 +1,83 @@
-// XY_EditorHub.DrawToolbar.cs  —— OnGUI / 工具栏 / 分隔线 / 键盘导航 / 状态栏
-
+using System;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor
 {
     public partial class XY_EditorHub
     {
-        // -- OnGUI 主调度 ----------------------------------------------------
-        private void OnGUI()
+        private ScrollView navigation;
+        private VisualElement workspace;
+        private Label footer;
+        private VisualElement retainedView;
+
+        public void CreateGUI()
         {
-            XY_HubStyles.EnsureInited();
-            HandleKeyboard();
+            rootVisualElement.Clear();
+            var root = XYUIToolkit.CreateRoot();
+            rootVisualElement.Add(root);
 
-            float bodyH = position.height - TOOLBAR_H - STATUS_BAR_H;
+            var split = new TwoPaneSplitView(0, Mathf.Clamp(_listWidth, MIN_LIST_W, MAX_LIST_W), TwoPaneSplitViewOrientation.Horizontal);
+            split.name = "xy-hub-split";
+            split.style.flexGrow = 1;
+            split.style.minHeight = 0;
+            root.Add(split);
 
-            DrawToolbar(new Rect(0, 0, position.width, TOOLBAR_H));
-            DrawList(new Rect(0, TOOLBAR_H, _listWidth, bodyH));
-            DrawSplitter(new Rect(_listWidth, TOOLBAR_H, SPLITTER_W, bodyH));
-            DrawContent(
-                new Rect(
-                    _listWidth + SPLITTER_W,
-                    TOOLBAR_H,
-                    position.width - _listWidth - SPLITTER_W,
-                    bodyH
-                )
-            );
-            DrawStatusBar(new Rect(0, TOOLBAR_H + bodyH, position.width, STATUS_BAR_H));
+            var sidebar = XYUIToolkit.Element("xy-sidebar");
+            sidebar.style.minWidth = MIN_LIST_W;
+            sidebar.style.maxWidth = MAX_LIST_W;
+            sidebar.RegisterCallback<GeometryChangedEvent>(e =>
+            {
+                if (e.newRect.width >= MIN_LIST_W && e.newRect.width <= MAX_LIST_W)
+                    _listWidth = e.newRect.width;
+            });
+
+            var navHeader = XYUIToolkit.Element("xy-nav-header");
+            var search = XYUIToolkit.CreateSearchField(_searchText, s => { _searchText = s; RefreshNavigation(); });
+            search.name = "xy-tool-search";
+            search.tooltip = "搜索工具名称、分类、说明或标签";
+            navHeader.Add(search);
+            var refresh = XYUIToolkit.MiniButton("↻", RefreshRegistry);
+            refresh.AddToClassList("xy-nav-refresh");
+            refresh.tooltip = "重新扫描已注册工具";
+            navHeader.Add(refresh);
+            sidebar.Add(navHeader);
+
+            navigation = new ScrollView(ScrollViewMode.Vertical);
+            navigation.name = "xy-navigation";
+            navigation.focusable = true;
+            navigation.AddToClassList("xy-navigation");
+            navigation.RegisterCallback<KeyDownEvent>(e =>
+            {
+                int step = e.keyCode == KeyCode.DownArrow ? 1 : e.keyCode == KeyCode.UpArrow ? -1 : 0;
+                if (step == 0 || _navList.Count == 0) return;
+                SelectTool(_navList[Mathf.Clamp(_navList.IndexOf(_activeTool) + step, 0, _navList.Count - 1)]);
+                navigation.Focus();
+                e.StopPropagation();
+            });
+            sidebar.Add(navigation);
+            split.Add(sidebar);
+
+            workspace = XYUIToolkit.Element("xy-workspace");
+            split.Add(workspace);
+
+            footer = XYUIToolkit.Text("", "xy-footer");
+            root.Add(footer);
+            RefreshNavigation();
+            RefreshContent();
         }
 
-        // -- 键盘导航（↑ / ↓）----------------------------------------------
-        private void HandleKeyboard()
+        private void RefreshRegistry()
         {
-            var e = Event.current;
-            if (e.type != EventType.KeyDown || _navList.Count == 0)
-                return;
-
-            int idx = _activeTool != null ? _navList.IndexOf(_activeTool) : -1;
-            if (e.keyCode == KeyCode.DownArrow)
-            {
-                SelectTool(_navList[Mathf.Min(idx + 1, _navList.Count - 1)]);
-                e.Use();
-            }
-            else if (e.keyCode == KeyCode.UpArrow)
-            {
-                SelectTool(_navList[idx <= 0 ? 0 : idx - 1]);
-                e.Use();
-            }
-        }
-
-        // -- 顶部工具栏 -------------------------------------------------------
-        private void DrawToolbar(Rect rect)
-        {
-            GUI.Box(rect, GUIContent.none, XY_HubStyles.Toolbar);
-            GUI.Label(
-                new Rect(rect.x + 14, rect.y, rect.width - 100, rect.height),
-                "✦  XY 编辑器工具集",
-                XY_HubStyles.Title
-            );
-
-            if (
-                GUI.Button(
-                    new Rect(rect.xMax - 58, rect.y + 9, 50, 22),
-                    "刷 新",
-                    EditorStyles.miniButton
-                )
-            )
-            {
-                var cur = _activeTool?.GetType();
-                _activeTool?.OnDisable();
-                _activeTool = null;
-                DiscoverTools();
-                if (cur != null)
-                {
-                    var found = _allTools.Find(t => t.GetType() == cur);
-                    if (found != null)
-                        SelectTool(found);
-                }
-            }
-        }
-
-        // -- 可拖拽分割线 ----------------------------------------------------
-        private void DrawSplitter(Rect rect)
-        {
-            EditorGUI.DrawRect(rect, XY_HubStyles.SplitterColor);
-            var hot = new Rect(rect.x - 2, rect.y, rect.width + 4, rect.height);
-            EditorGUIUtility.AddCursorRect(hot, MouseCursor.ResizeHorizontal);
-
-            var e = Event.current;
-            if (e.type == EventType.MouseDown && hot.Contains(e.mousePosition))
-                _isDragging = true;
-
-            if (_isDragging)
-            {
-                if (e.type == EventType.MouseDrag)
-                {
-                    _listWidth = Mathf.Clamp(_listWidth + e.delta.x, MIN_LIST_W, MAX_LIST_W);
-                    e.Use();
-                    Repaint();
-                }
-                else if (e.type == EventType.MouseUp)
-                {
-                    _isDragging = false;
-                    EditorPrefs.SetFloat(PREF_LIST_W, _listWidth);
-                }
-            }
-        }
-
-        // -- 底部状态栏 -------------------------------------------------------
-        private void DrawStatusBar(Rect rect)
-        {
-            EditorGUI.DrawRect(rect, XY_HubStyles.StatusBg);
-            EditorGUI.DrawRect(new Rect(rect.x, rect.y, rect.width, 1), XY_HubStyles.SeparatorLine);
-
-            string filter = _searchText?.Trim().ToLower() ?? "";
-            int total = _allTools.Count;
-            int matching = string.IsNullOrEmpty(filter)
-                ? total
-                : _allTools.Count(t => MatchesFilter(t, filter));
-
-            GUI.Label(
-                rect,
-                string.IsNullOrEmpty(filter)
-                    ? $"共 {total} 个工具  |  {_grouped.Count} 个分类"
-                    : $"搜索到 {matching} / {total} 个工具",
-                XY_HubStyles.StatusBar
-            );
+            foreach (var w in _floatWindows.Values.ToArray()) if (w != null) w.Close();
+            var previous = _activeTool?.GetType();
+            ClearActive();
+            DiscoverTools();
+            var target = _allTools.Find(x => x.GetType() == previous) ?? _allTools.FirstOrDefault();
+            if (target != null) SelectTool(target);
+            else { RefreshNavigation(); RefreshContent(); }
         }
     }
 }

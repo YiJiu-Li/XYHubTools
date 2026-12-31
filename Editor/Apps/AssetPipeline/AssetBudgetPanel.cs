@@ -1,3 +1,5 @@
+using UnityEngine.UIElements;
+using UnityEditor.UIElements;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -12,7 +14,7 @@ using YZJ;
 
 namespace Framework.XYEditor.AssetPipeline
 {
-    public sealed class AssetBudgetPanel : IXYPanel
+    public sealed class AssetBudgetPanel : IXYUIToolkitPanel
     {
         private const string PrefFolder = "XYAssetBudget_ScanFolder";
 
@@ -27,7 +29,7 @@ namespace Framework.XYEditor.AssetPipeline
             AssetBudgetSettings.MaxVideoSizeMB, AssetBudgetSettings.CheckModelMaterials);
         private bool Current => _result != null && _result.RootFolder == _scanFolder && _settings == Settings;
         private AssetBudgetKind? _filterKind;
-        private Vector2 _scroll;
+
         private string _status = "";
         private bool _statusIsError;
         private bool _isRunning;
@@ -89,225 +91,219 @@ namespace Framework.XYEditor.AssetPipeline
             lock (_mainThreadQueue) _mainThreadQueue.Enqueue(act);
         }
 
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            GUILayout.Space(8);
-            EditorGUILayout.LabelField("资产预算扫描 & 批处理联动", XYEditorStyles.HeaderTitle);
-            EditorGUILayout.HelpBox(
-                "统一扫描贴图、视频体积/分辨率及模型材质提取状态，支持按预设规则一键派发给贴图压缩、视频压缩与模型材质导入管线。",
-                MessageType.Info
-            );
-
-            using (new EditorGUI.DisabledScope(_isRunning))
+            var page = MediaForm.Page();
+            var settings = MediaForm.Card(page, "预算阈值与预设");
+            void Limit(string title, int value, Action<int> apply) => MediaForm.Field(settings, new IntegerField(title) { isDelayed = true }, value, apply);
+            Limit("贴图最大边长 (px)", AssetBudgetSettings.MaxTextureDimension, v => AssetBudgetSettings.MaxTextureDimension = v);
+            Limit("贴图上限 (KB)", AssetBudgetSettings.MaxTextureSizeKB, v => AssetBudgetSettings.MaxTextureSizeKB = v);
+            Limit("视频最大边长 (px)", AssetBudgetSettings.MaxVideoDimension, v => AssetBudgetSettings.MaxVideoDimension = v);
+            Limit("视频上限 (MB)", AssetBudgetSettings.MaxVideoSizeMB, v => AssetBudgetSettings.MaxVideoSizeMB = v);
+            MediaForm.Check(settings, "检查模型未提取或异常材质", AssetBudgetSettings.CheckModelMaterials, v => AssetBudgetSettings.CheckModelMaterials = v);
+            MediaForm.Check(settings, "导入超标资源时在 Console 提醒", AssetBudgetSettings.EnableImportWarning, v => AssetBudgetSettings.EnableImportWarning = v);
+            MediaForm.Field(settings, new EnumField("贴图压缩预设", _texMode), (Enum)_texMode, v => _texMode = (TextureCompressionMode)v);
+            MediaForm.Field(settings, new EnumField("视频分辨率预设", _videoRes), (Enum)_videoRes, v => _videoRes = (VideoResolutionLimit)v);
+            MediaForm.Check(settings, "替换源文件（贴图会备份至 TextureBackups/）", _overwriteSourceOnCompress, v => _overwriteSourceOnCompress = v);
+            var scan = MediaForm.Card(page, "扫描范围");
+            var path = MediaForm.Field(scan, new TextField("扫描目录") { isDelayed = true }, _scanFolder, v =>
             {
-                DrawBudgetSettings();
-                GUILayout.Space(4);
-                DrawScanBar();
-            }
-            if (_result != null && !Current)
+                _scanFolder = v;
+                EditorPrefs.SetString(PrefFolder, v ?? "Assets");
+            });
+            var scanActions = MediaForm.Row(scan);
+            MediaForm.Button(scanActions, "用当前选中目录", () =>
             {
-                _result = null;
-                _status = "目录或阈值已更改，请重新扫描。";
-                _statusIsError = false;
-            }
-
-            if (!string.IsNullOrEmpty(_status))
-                EditorGUILayout.HelpBox(_status, _statusIsError ? MessageType.Error : MessageType.Info);
-
-            if (_isRunning)
+                var p = AssetDatabase.GetAssetPath(Selection.activeObject);
+                if (!string.IsNullOrEmpty(p))
+                    path.value = AssetDatabase.IsValidFolder(p) ? p : (Path.GetDirectoryName(p)?.Replace('\\', '/') ?? "Assets");
+            });
+            MediaForm.Button(scanActions, "扫描超标资产", () => RunScan(), true);
+            var state = MediaForm.Card(page, "运行状态");
+            var status = XYUIToolkit.HelpBox("");
+            state.Add(status);
+            var progress = MediaForm.Progress(state);
+            var cancel = MediaForm.Button(state, "取消当前批处理", () => _cts?.Cancel());
+            var result = MediaForm.Card(page, "扫描结果");
+            var summary = MediaForm.Note(result, "");
+            var actions = MediaForm.Row(result);
+            var textures = MediaForm.Button(actions, "批量压缩贴图", () =>
             {
-                Rect r = EditorGUILayout.GetControlRect(false, 20);
-                EditorGUI.ProgressBar(r, _progressFraction, _progressText);
-                if (GUILayout.Button("取消当前批处理", GUILayout.Height(24)))
-                    _cts?.Cancel();
-            }
-
-            if (_result == null) return;
-
-            GUILayout.Space(6);
-            EditorGUILayout.LabelField($"本批范围 {_result.RootFolder} · " +
-                (_overwriteSourceOnCompress ? "压缩后替换源文件" : "保留源文件，新建输出"), EditorStyles.miniLabel);
-            DrawActionBar();
-            _scroll = EditorGUILayout.BeginScrollView(_scroll);
-            DrawIssueList();
-            EditorGUILayout.EndScrollView();
-        }
-
-        private void DrawBudgetSettings()
-        {
-            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+                if (!_isRunning)
+                    RunTextureBatch();
+            });
+            var videos = MediaForm.Button(actions, "批量转码视频", () =>
             {
-                EditorGUILayout.LabelField("预算阈值与预设", EditorStyles.boldLabel);
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    EditorGUI.BeginChangeCheck();
-                    var valueMaxTextureDimension = EditorGUILayout.IntField("贴图最大边长(px)", AssetBudgetSettings.MaxTextureDimension);
-                    if (EditorGUI.EndChangeCheck()) AssetBudgetSettings.MaxTextureDimension = valueMaxTextureDimension;
-                    EditorGUI.BeginChangeCheck();
-                    var valueMaxTextureSizeKB = EditorGUILayout.IntField("贴图上限(KB)", AssetBudgetSettings.MaxTextureSizeKB);
-                    if (EditorGUI.EndChangeCheck()) AssetBudgetSettings.MaxTextureSizeKB = valueMaxTextureSizeKB;
-                }
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    EditorGUI.BeginChangeCheck();
-                    var valueMaxVideoDimension = EditorGUILayout.IntField("视频最大边长(px)", AssetBudgetSettings.MaxVideoDimension);
-                    if (EditorGUI.EndChangeCheck()) AssetBudgetSettings.MaxVideoDimension = valueMaxVideoDimension;
-                    EditorGUI.BeginChangeCheck();
-                    var valueMaxVideoSizeMB = EditorGUILayout.IntField("视频上限(MB)", AssetBudgetSettings.MaxVideoSizeMB);
-                    if (EditorGUI.EndChangeCheck()) AssetBudgetSettings.MaxVideoSizeMB = valueMaxVideoSizeMB;
-                }
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    EditorGUI.BeginChangeCheck();
-                    var valueCheckModelMaterials = EditorGUILayout.ToggleLeft("检查模型未提取/异常材质", AssetBudgetSettings.CheckModelMaterials, GUILayout.Width(200));
-                    if (EditorGUI.EndChangeCheck()) AssetBudgetSettings.CheckModelMaterials = valueCheckModelMaterials;
-                    EditorGUI.BeginChangeCheck();
-                    var valueEnableImportWarning = EditorGUILayout.ToggleLeft("导入超标资源时 Console 提醒", AssetBudgetSettings.EnableImportWarning);
-                    if (EditorGUI.EndChangeCheck()) AssetBudgetSettings.EnableImportWarning = valueEnableImportWarning;
-                }
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    _texMode = (TextureCompressionMode)EditorGUILayout.EnumPopup("贴图压缩预设", _texMode);
-                    _videoRes = (VideoResolutionLimit)EditorGUILayout.EnumPopup("视频分辨率预设", _videoRes);
-                }
-                _overwriteSourceOnCompress = EditorGUILayout.ToggleLeft("压缩时直接替换源文件（贴图自动备份至 TextureBackups/；不勾选则输出到 Compressed/）", _overwriteSourceOnCompress);
-            }
-        }
-
-        private void DrawScanBar()
-        {
-            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+                if (!_isRunning)
+                    RunVideoBatch();
+            });
+            var models = MediaForm.Button(actions, "批量提取材质", () =>
             {
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    EditorGUI.BeginChangeCheck();
-                    _scanFolder = EditorGUILayout.TextField("扫描目录", _scanFolder);
-                    if (EditorGUI.EndChangeCheck())
-                        EditorPrefs.SetString(PrefFolder, _scanFolder ?? "Assets");
-
-                    if (GUILayout.Button("用当前选中目录", GUILayout.Width(110)))
+                if (!_isRunning)
+                    RunModelBatch();
+            });
+            var download = MediaForm.FFmpeg(result, () => _ffmpegChecked = false);
+            var templateWarning = XYUIToolkit.HelpBox("请到模型材质导入器选择含有效 Shader 的模板。", HelpBoxMessageType.Warning);
+            result.Add(templateWarning);
+            int activePage = 0, texCount = 0, vidCount = 0, modCount = 0;
+            const int perPage = 40;
+            var issues = new VisualElement();
+            AssetBudgetScanResult shown = null;
+            AssetBudgetKind? [] kinds =
+            {
+                null,
+                AssetBudgetKind.Texture,
+                AssetBudgetKind.Video,
+                AssetBudgetKind.ModelMaterial
+            };
+            result.Add(XYUIToolkit.TabBar(new[] { "全部", "贴图", "视频", "模型材质" }, Array.IndexOf(kinds, _filterKind), i =>
+            {
+                _filterKind = kinds[i];
+                activePage = 0;
+                ListIssues();
+            }));
+            result.Add(issues);
+            void Counts()
+            {
+                texCount = vidCount = modCount = 0;
+                if (_result != null)
+                    foreach (var issue in _result.Issues)
                     {
-                        var obj = Selection.activeObject;
-                        if (obj != null)
-                        {
-                            string p = AssetDatabase.GetAssetPath(obj);
-                            if (!string.IsNullOrEmpty(p))
-                            {
-                                _scanFolder = AssetDatabase.IsValidFolder(p)
-                                    ? p
-                                    : (Path.GetDirectoryName(p)?.Replace('\\', '/') ?? "Assets");
-                                EditorPrefs.SetString(PrefFolder, _scanFolder);
-                            }
-                        }
+                        if (!issue.Selected)
+                            continue;
+                        if (issue.Kind == AssetBudgetKind.Texture)
+                            texCount++;
+                        else if (issue.Kind == AssetBudgetKind.Video)
+                            vidCount++;
+                        else if (issue.Kind == AssetBudgetKind.ModelMaterial)
+                            modCount++;
                     }
-                }
-                using (new EditorGUI.DisabledScope(_isRunning))
+
+                textures.text = $"批量压缩贴图 ({texCount})";
+                videos.text = $"批量转码视频 ({vidCount})";
+                models.text = $"批量提取材质 ({modCount})";
+            }
+
+            void ListIssues()
+            {
+                issues.Clear();
+                Counts();
+                if (_result == null)
+                    return;
+                var filtered = _result.Issues.Where(i => !_filterKind.HasValue || i.Kind == _filterKind.Value).ToList();
+                if (filtered.Count == 0)
                 {
-                    if (GUILayout.Button("扫描超标资产", GUILayout.Height(28)))
-                        RunScan();
+                    issues.Add(XYUIToolkit.EmptyState(_result.Issues.Count == 0 ? "所有扫描资源均符合预算" : "此分类没有超标资源"));
+                    return;
+                }
+
+                int pages = (filtered.Count + perPage - 1) / perPage;
+                activePage = Mathf.Clamp(activePage, 0, pages - 1);
+                if (pages > 1)
+                {
+                    var nav = MediaForm.Row(issues);
+                    MediaForm.Button(nav, "上一页", () =>
+                    {
+                        activePage--;
+                        ListIssues();
+                    }).SetEnabled(activePage > 0);
+                    MediaForm.Note(nav, $"{activePage + 1} / {pages}");
+                    MediaForm.Button(nav, "下一页", () =>
+                    {
+                        activePage++;
+                        ListIssues();
+                    }).SetEnabled(activePage + 1 < pages);
+                }
+
+                foreach (var issue in filtered.Skip(activePage * perPage).Take(perPage))
+                {
+                    var card = XYUIToolkit.Card();
+                    issues.Add(card);
+                    var row = MediaForm.Row(card);
+                    var kind = issue.Kind == AssetBudgetKind.Texture ? "贴图" : issue.Kind == AssetBudgetKind.Video ? "视频" : "模型材质";
+                    row.Add(XYUIToolkit.StatusBadge(kind));
+                    MediaForm.Check(row, Path.GetFileName(issue.AssetPath), issue.Selected, v =>
+                    {
+                        issue.Selected = v;
+                        Counts();
+                    }).style.flexGrow = 1;
+                    MediaForm.Button(row, "定位", () =>
+                    {
+                        var asset = AssetDatabase.LoadMainAssetAtPath(issue.AssetPath);
+                        if (asset)
+                        {
+                            Selection.activeObject = asset;
+                            EditorGUIUtility.PingObject(asset);
+                        }
+                    });
+                    MediaForm.Note(card, issue.AssetPath);
+                    MediaForm.Note(card, issue.Summary);
                 }
             }
-        }
 
-        private void DrawActionBar()
-        {
-            int texCount = _result.Issues.Count(i => i.Kind == AssetBudgetKind.Texture && i.Selected);
-            int vidCount = _result.Issues.Count(i => i.Kind == AssetBudgetKind.Video && i.Selected);
-            int modCount = _result.Issues.Count(i => i.Kind == AssetBudgetKind.ModelMaterial && i.Selected);
-
-            using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
+            bool shaderReady = false;
+            double templateCheck = 0;
+            void Sync()
             {
-                GUILayout.Label($"总超标: {_result.Issues.Count} ({AssetBudgetScanner.FormatBytes(_result.TotalOverBudgetBytes)})", EditorStyles.miniLabel);
-                GUILayout.FlexibleSpace();
-                if (GUILayout.Toggle(_filterKind == null, "全部", EditorStyles.toolbarButton)) _filterKind = null;
-                if (GUILayout.Toggle(_filterKind == AssetBudgetKind.Texture, "贴图", EditorStyles.toolbarButton)) _filterKind = AssetBudgetKind.Texture;
-                if (GUILayout.Toggle(_filterKind == AssetBudgetKind.Video, "视频", EditorStyles.toolbarButton)) _filterKind = AssetBudgetKind.Video;
-                if (GUILayout.Toggle(_filterKind == AssetBudgetKind.ModelMaterial, "模型材质", EditorStyles.toolbarButton)) _filterKind = AssetBudgetKind.ModelMaterial;
-            }
+                if (_result != null && !Current)
+                {
+                    _result = null;
+                    _status = "目录或阈值已更改，请重新扫描。";
+                    _statusIsError = false;
+                }
 
-            bool ffmpegAvailable = true;
-            if (vidCount > 0)
-            {
-                double now = EditorApplication.timeSinceStartup;
-                if (!_ffmpegChecked || now >= _nextFfmpegCheck)
+                if (shown != _result)
+                {
+                    shown = _result;
+                    activePage = 0;
+                    ListIssues();
+                    path.SetValueWithoutNotify(_scanFolder);
+                }
+
+                settings.SetEnabled(!_isRunning);
+                scan.SetEnabled(!_isRunning);
+                issues.SetEnabled(!_isRunning);
+                status.text = _status;
+                status.messageType = _statusIsError ? HelpBoxMessageType.Error : HelpBoxMessageType.Info;
+                MediaForm.Visible(status, !string.IsNullOrEmpty(_status));
+                MediaForm.Visible(state, _isRunning || !string.IsNullOrEmpty(_status));
+                MediaForm.Visible(progress, _isRunning);
+                MediaForm.Visible(cancel, _isRunning);
+                if (_isRunning)
+                {
+                    progress.value = _progressFraction;
+                    progress.title = _progressText;
+                }
+
+                MediaForm.Visible(result, _result != null);
+                if (_result == null)
+                    return;
+                summary.text = $"{_result.RootFolder} · {_result.Issues.Count} 个超标（{AssetBudgetScanner.FormatBytes(_result.TotalOverBudgetBytes)}） · " + (_overwriteSourceOnCompress ? "替换源文件" : "保留源文件");
+                var now = EditorApplication.timeSinceStartup;
+                if (vidCount > 0 && (!_ffmpegChecked || now >= _nextFfmpegCheck))
                 {
                     _ffmpegChecked = true;
-                    _nextFfmpegCheck = now + 2.0;
-                    string ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
-                    _ffmpegAvailable = !string.IsNullOrEmpty(ffmpegPath) && File.Exists(ffmpegPath);
+                    _nextFfmpegCheck = now + 2;
+                    string ff = VideoCompressionService.ResolveFFmpegPath();
+                    _ffmpegAvailable = !string.IsNullOrEmpty(ff) && File.Exists(ff);
                 }
-                ffmpegAvailable = _ffmpegAvailable;
-                if (!ffmpegAvailable)
+
+                if (modCount > 0 && now >= templateCheck)
                 {
-                    FFmpegDownloader.DrawStatusOrDownloadBox(() =>
-                    {
-                        _ffmpegChecked = false;
-                        _repaint?.Invoke();
-                    }, _repaint);
+                    templateCheck = now + 1;
+                    shaderReady = ModelMaterialImporter.TemplateShader(ModelMaterialImporterSettings.GetCurrentTemplate()) != null;
                 }
+
+                MediaForm.Visible(download, vidCount > 0 && !_ffmpegAvailable);
+                MediaForm.Visible(templateWarning, modCount > 0 && !shaderReady);
+                textures.SetEnabled(!_isRunning && texCount > 0);
+                videos.SetEnabled(!_isRunning && vidCount > 0 && _ffmpegAvailable);
+                models.SetEnabled(!_isRunning && modCount > 0 && shaderReady);
             }
 
-            using (new EditorGUI.DisabledScope(_isRunning))
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                using (new EditorGUI.DisabledScope(texCount == 0))
-                {
-                    if (GUILayout.Button($"批量压缩贴图 ({texCount})", GUILayout.Height(26)))
-                        RunTextureBatch();
-                }
-                using (new EditorGUI.DisabledScope(vidCount == 0 || !ffmpegAvailable))
-                {
-                    if (GUILayout.Button($"批量转码视频 ({vidCount})", GUILayout.Height(26)))
-                        RunVideoBatch();
-                }
-                using (new EditorGUI.DisabledScope(modCount == 0 ||
-                    !ModelMaterialImporter.TemplateShader(ModelMaterialImporterSettings.GetCurrentTemplate())))
-                {
-                    if (GUILayout.Button($"批量提取模型材质 ({modCount})", GUILayout.Height(26)))
-                        RunModelBatch();
-                }
-            }
-        }
-
-        private void DrawIssueList()
-        {
-            if (_result.Issues.Any(i => i.Kind == AssetBudgetKind.ModelMaterial && i.Selected) &&
-                !ModelMaterialImporter.TemplateShader(ModelMaterialImporterSettings.GetCurrentTemplate()))
-                EditorGUILayout.HelpBox("请到模型材质导入器选择含有效 Shader 的模板。", MessageType.Warning);
-            if (_result.Issues.Count == 0)
-            {
-                EditorGUILayout.HelpBox(
-                    $"扫描目录「{_result.RootFolder}」干净：贴图 {_result.ScannedTextures} 张、视频 {_result.ScannedVideos} 个、模型 {_result.ScannedModels} 个均符合预算。",
-                    MessageType.Info
-                );
-                return;
-            }
-
-            foreach (var issue in _result.Issues)
-            {
-                if (_filterKind.HasValue && issue.Kind != _filterKind.Value) continue;
-                using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
-                {
-                    using (new EditorGUILayout.HorizontalScope())
-                    {
-                        issue.Selected = EditorGUILayout.Toggle(issue.Selected, GUILayout.Width(18));
-                        string badge = issue.Kind == AssetBudgetKind.Texture ? "[贴图]"
-                            : issue.Kind == AssetBudgetKind.Video ? "[视频]" : "[模型材质]";
-                        EditorGUILayout.LabelField($"{badge} {Path.GetFileName(issue.AssetPath)}", EditorStyles.boldLabel);
-                        if (GUILayout.Button("定位", GUILayout.Width(48)))
-                        {
-                            var asset = AssetDatabase.LoadMainAssetAtPath(issue.AssetPath);
-                            if (asset != null)
-                            {
-                                Selection.activeObject = asset;
-                                EditorGUIUtility.PingObject(asset);
-                            }
-                        }
-                    }
-                    EditorGUILayout.LabelField(issue.AssetPath, EditorStyles.miniLabel);
-                    EditorGUILayout.LabelField(issue.Summary, EditorStyles.wordWrappedMiniLabel);
-                }
-            }
+            Sync();
+            page.schedule.Execute(Sync).Every(200);
+            return page;
         }
 
         private void RunScan(string summary = null, bool failed = false)

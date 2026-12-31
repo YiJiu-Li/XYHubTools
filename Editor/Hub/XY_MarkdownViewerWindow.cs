@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor
 {
@@ -13,20 +14,8 @@ namespace Framework.XYEditor
     /// </summary>
     internal class XY_MarkdownViewerWindow : EditorWindow
     {
-        private string _docTitle;
-        private string[] _lines;
-        private Vector2 _scroll;
-        private bool _stylesInited;
-        private bool _stylesDark;
-        private readonly List<Texture2D> _ownedTextures = new List<Texture2D>();
-
-        private GUIStyle _h1Style;
-        private GUIStyle _h2Style;
-        private GUIStyle _h3Style;
-        private GUIStyle _bodyStyle;
-        private GUIStyle _codeBlockStyle;
-        private GUIStyle _codeInlineStyle;
-
+        [SerializeField] private string _docTitle;
+        [SerializeField] private string[] _lines;
         // ─── 预渲染行缓存（避免每帧重复做行内格式化） ─────────────
         private const byte KindBody = 0;
         private const byte KindH1 = 1;
@@ -145,168 +134,46 @@ namespace Framework.XYEditor
             win._docTitle = toolName;
             win._lines = File.ReadAllLines(resolved);
             win.minSize = new Vector2(520, 560);
-            win._stylesInited = false;
+            win.CreateGUI();
             win._renderedLines = null;
             win.Show();
         }
 
-        // ─── 样式初始化 ──────────────────────────────────────────
-        private void InitStyles()
+        public void CreateGUI()
         {
-            bool dark = EditorGUIUtility.isProSkin;
-            if (_stylesInited && _stylesDark == dark)
-                return;
-
-            DestroyOwnedTextures();
-            _stylesInited = true;
-            _stylesDark = dark;
-
-            Color textColor = dark
-                ? new Color(0.88f, 0.88f, 0.88f)
-                : new Color(0.08f, 0.08f, 0.08f);
-
-            _h1Style = new GUIStyle(EditorStyles.boldLabel)
-            {
-                fontSize = 20,
-                wordWrap = true,
-                richText = true,
-                normal =
-                {
-                    textColor = dark ? new Color(0.65f, 0.88f, 1f) : new Color(0.08f, 0.28f, 0.60f),
-                },
-            };
-            _h2Style = new GUIStyle(EditorStyles.boldLabel)
-            {
-                fontSize = 15,
-                wordWrap = true,
-                richText = true,
-                normal =
-                {
-                    textColor = dark ? new Color(0.75f, 0.92f, 1f) : new Color(0.12f, 0.32f, 0.64f),
-                },
-            };
-            _h3Style = new GUIStyle(EditorStyles.boldLabel)
-            {
-                fontSize = 13,
-                wordWrap = true,
-                richText = true,
-                normal =
-                {
-                    textColor = dark ? new Color(0.85f, 0.95f, 1f) : new Color(0.18f, 0.38f, 0.68f),
-                },
-            };
-            _bodyStyle = new GUIStyle(EditorStyles.label)
-            {
-                fontSize = 12,
-                wordWrap = true,
-                richText = true,
-                normal = { textColor = textColor },
-            };
-            _codeBlockStyle = new GUIStyle(EditorStyles.label)
-            {
-                fontSize = 11,
-                wordWrap = false,
-                richText = false,
-                padding = new RectOffset(8, 8, 4, 4),
-                normal =
-                {
-                    background = MakeTex(
-                        dark ? new Color(0.13f, 0.13f, 0.13f) : new Color(0.84f, 0.84f, 0.84f)
-                    ),
-                    textColor = dark
-                        ? new Color(0.90f, 0.78f, 0.55f)
-                        : new Color(0.30f, 0.10f, 0.05f),
-                },
-            };
-        }
-
-        // ─── OnGUI ───────────────────────────────────────────────
-        private void OnGUI()
-        {
-            InitStyles();
+            rootVisualElement.Clear();
+            var root = XYUIToolkit.CreateRoot();
+            rootVisualElement.Add(root);
+            var header = XYUIToolkit.Element("xy-toolbar");
+            XYUIToolkit.AddBrand(header, _docTitle ?? "工具文档");
+            root.Add(header);
+            var scroll = new ScrollView(ScrollViewMode.Vertical);
+            scroll.style.flexGrow = 1;
+            scroll.contentContainer.AddToClassList("xy-doc");
+            root.Add(scroll);
+            _renderedLines = null;
             BuildRenderedLines();
-
-            _scroll = EditorGUILayout.BeginScrollView(_scroll);
-            EditorGUILayout.Space(12);
-
-            if (_renderedLines != null)
+            foreach (var line in _renderedLines)
             {
-                for (int idx = 0; idx < _renderedLines.Count; idx++)
+                if (line.kind == KindHr) { scroll.Add(XYUIToolkit.Divider()); continue; }
+                if (line.kind == KindSpace || line.kind == KindBlank)
                 {
-                    MdLine line = _renderedLines[idx];
-                    switch (line.kind)
-                    {
-                        case KindSpace:
-                            EditorGUILayout.Space(4);
-                            break;
-                        case KindCode:
-                            EditorGUILayout.LabelField(line.text, _codeBlockStyle);
-                            break;
-                        case KindH1:
-                            EditorGUILayout.Space(10);
-                            EditorGUILayout.LabelField(line.text, _h1Style);
-                            var r1 = GUILayoutUtility.GetRect(
-                                GUIContent.none,
-                                GUIStyle.none,
-                                GUILayout.Height(1)
-                            );
-                            EditorGUI.DrawRect(r1, new Color(0.35f, 0.60f, 0.90f, 0.55f));
-                            EditorGUILayout.Space(4);
-                            break;
-                        case KindH2:
-                            EditorGUILayout.Space(8);
-                            EditorGUILayout.LabelField(line.text, _h2Style);
-                            EditorGUILayout.Space(2);
-                            break;
-                        case KindH3:
-                            EditorGUILayout.Space(5);
-                            EditorGUILayout.LabelField(line.text, _h3Style);
-                            break;
-                        case KindHr:
-                            EditorGUILayout.Space(4);
-                            var r2 = GUILayoutUtility.GetRect(
-                                GUIContent.none,
-                                GUIStyle.none,
-                                GUILayout.Height(1)
-                            );
-                            EditorGUI.DrawRect(r2, new Color(0.5f, 0.5f, 0.5f, 0.45f));
-                            EditorGUILayout.Space(4);
-                            break;
-                        case KindBlank:
-                            EditorGUILayout.Space(5);
-                            break;
-                        case KindBullet:
-                            EditorGUILayout.BeginHorizontal();
-                            GUILayout.Space(18);
-                            EditorGUILayout.LabelField(line.text, _bodyStyle);
-                            EditorGUILayout.EndHorizontal();
-                            break;
-                        default:
-                            if (line.indent)
-                            {
-                                EditorGUILayout.BeginHorizontal();
-                                GUILayout.Space(8);
-                                EditorGUILayout.LabelField(line.text, _bodyStyle);
-                                EditorGUILayout.EndHorizontal();
-                            }
-                            else
-                            {
-                                EditorGUILayout.LabelField(line.text, _bodyStyle);
-                            }
-                            break;
-                    }
+                    var spacer = new VisualElement();
+                    spacer.style.height = 5;
+                    scroll.Add(spacer);
+                    continue;
                 }
+                string css = line.kind == KindH1 ? "xy-doc-h1" : line.kind == KindH2 ? "xy-doc-h2" :
+                    line.kind == KindH3 ? "xy-doc-h3" : line.kind == KindCode ? "xy-doc-code" : "xy-doc-text";
+                var label = XYUIToolkit.Text(line.text, css);
+                label.enableRichText = line.kind != KindCode;
+                label.style.whiteSpace = WhiteSpace.Normal;
+                label.selection.isSelectable = true;
+                if (line.indent || line.kind == KindBullet) label.style.marginLeft = 12;
+                scroll.Add(label);
             }
-
-            EditorGUILayout.Space(20);
-            EditorGUILayout.EndScrollView();
+            root.schedule.Execute(() => { if (_renderedDark != EditorGUIUtility.isProSkin) CreateGUI(); }).Every(800);
         }
-
-        private void OnDestroy()
-        {
-            DestroyOwnedTextures();
-        }
-
         // ─── 行解析（只在打开文档或皮肤切换时执行一次） ──────────
         private void BuildRenderedLines()
         {
@@ -511,24 +378,5 @@ namespace Framework.XYEditor
             return s.Replace("<", "<\u200B");
         }
 
-        // ─── 工具 ────────────────────────────────────────────────
-        private Texture2D MakeTex(Color col)
-        {
-            var t = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
-            t.SetPixel(0, 0, col);
-            t.Apply();
-            _ownedTextures.Add(t);
-            return t;
-        }
-
-        private void DestroyOwnedTextures()
-        {
-            foreach (var t in _ownedTextures)
-            {
-                if (t != null)
-                    DestroyImmediate(t);
-            }
-            _ownedTextures.Clear();
-        }
     }
 }

@@ -1,22 +1,14 @@
-// ═══════════════════════════════════════════════════════════════
-//  BridgeStatusTool — MCP Bridge 状态面板（嵌入 XY Editor Hub）
-//
-//  布局遵循框架约定：
-//    · GUILayout 自动布局（与 XYEditorToolBase 的做法一致，不再手算 Rect）
-//    · 样式走 BridgeStyles 缓存（皮肤切换自动重建），不在 OnGUI 里 new GUIStyle
-//    · 通用样式复用 XYEditorStyles
-//  工具名与描述由 Hub 顶栏统一显示，面板内不再重复画标题。
-// ═══════════════════════════════════════════════════════════════
-
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor.Bridge
 {
     [XYTool(order: 100, tags: new[] { "MCP", "Bridge", "AI", "TCP", "连接" })]
-    public class BridgeStatusTool : IXYEditorTool
+    public class BridgeStatusTool : IXYUIToolkitTool
     {
         public string ToolName => "MCP Bridge";
         public string Category => "服务";
@@ -30,13 +22,6 @@ namespace Framework.XYEditor.Bridge
         private const string SessionKeyShowTests = "XYBridge_ShowTests";
         private const string SessionKeyShowLog = "XYBridge_ShowLog";
 
-        // ── 尺寸 ──────────────────────────────────────────────────────────
-        private const float RowH = 26f;
-        private const float ChipH = 20f;
-        private const float BtnH = 24f;
-
-        // ── 状态 ──────────────────────────────────────────────────────────
-        private Vector2 _scroll;
         private readonly List<string> _statusLog = new List<string>(64);
         private bool _showLog = true;
 
@@ -45,7 +30,6 @@ namespace Framework.XYEditor.Bridge
         private readonly List<BridgeSelfTest.Result> _testResults =
             new List<BridgeSelfTest.Result>();
         private bool _showTests = true;
-        private Vector2 _testScroll;
         private string _testFilter = "all"; // all / core / assets / scene / events / shader / inspect / pipeline
         private string _testFilterStatus = "all"; // all / ok / fail
         private bool _includeDestructive;
@@ -62,7 +46,6 @@ namespace Framework.XYEditor.Bridge
 
         public void OnEnable()
         {
-            _scroll = Vector2.zero;
             _statusLog.Clear();
             LoadTestResults();
             _showTests = SessionState.GetBool(SessionKeyShowTests, true);
@@ -70,7 +53,11 @@ namespace Framework.XYEditor.Bridge
             _includeDestructive = SessionState.GetBool(SessionKeyIncludeDestructive, false);
         }
 
-        public void OnDisable() { }
+        public void OnDisable()
+        {
+            _testFold = null; _logFold = null; _progress = null; _testControls = _testRows = _logs = null;
+            _commandBrowser.ReleaseView();
+        }
 
         // ═══════════════════════════════════════════════════════════════
         //  结果持久化
@@ -103,210 +90,196 @@ namespace Framework.XYEditor.Bridge
             catch { }
         }
 
-        // ═══════════════════════════════════════════════════════════════
-        //  主绘制
-        // ═══════════════════════════════════════════════════════════════
-
         private readonly PipelineCommandBrowser _commandBrowser = new PipelineCommandBrowser();
+        private Foldout _testFold, _logFold;
+        private VisualElement _testControls, _testRows, _logs;
+        private Label _progress;
 
-        public void OnGUI(Rect rect)
+        public void OnGUI(Rect rect) { }
+
+        public VisualElement CreateGUI()
         {
-            BridgeStyles.EnsureInited();
-
-            GUILayout.BeginArea(rect);
-            _scroll = EditorGUILayout.BeginScrollView(_scroll);
-            GUILayout.Space(12);
-
-            DrawStatusCard();
-            GUILayout.Space(10);
-            DrawControls();
-            DrawDivider();
-            _commandBrowser.Draw();
-            DrawDivider();
-            DrawTestPanel();
-            DrawDivider();
-            DrawLogPanel();
-
-            GUILayout.Space(16);
-            EditorGUILayout.EndScrollView();
-            GUILayout.EndArea();
+            var root = XYUIToolkit.CreateRoot();
+            var page = new ScrollView();
+            root.Add(page);
+            page.Add(CreateStatus());
+            page.Add(CreateMediaObserver());
+            page.Add(_commandBrowser.CreateGUI());
+            page.Add(CreateTests());
+            page.Add(CreateLog());
+            return root;
         }
 
-        // ═══════════════════════════════════════════════════════════════
-        //  服务状态卡片
-        // ═══════════════════════════════════════════════════════════════
-
-        private void DrawStatusCard()
+        private static VisualElement Row()
         {
-            bool running = YZJBridge.IsServerRunning;
-            bool connected = YZJBridge.IsConnected;
-
-            EditorGUILayout.BeginVertical(BridgeStyles.Card);
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.Label(
-                    running ? "● 本机服务运行中" : "○ 本机服务已停止",
-                    running ? BridgeStyles.StatusOnStyle : BridgeStyles.StatusOffStyle
-                );
-                GUILayout.FlexibleSpace();
-                GUILayout.Label(
-                    connected ? "请求处理中" : "空闲",
-                    BridgeStyles.MutedRight,
-                    GUILayout.Width(84)
-                );
-            }
-
-            GUILayout.Space(6);
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.Label("监听地址", BridgeStyles.SectionLabel, GUILayout.Width(52));
-                string endpoint = YZJBridge.Endpoint;
-                GUILayout.Label(string.IsNullOrEmpty(endpoint) ? "—" : endpoint, BridgeStyles.Mono);
-            }
-
-            GUILayout.Space(3);
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.Label("实例文件", BridgeStyles.SectionLabel, GUILayout.Width(52));
-                string instance = YZJBridge.InstanceFile;
-                GUILayout.Label(
-                    string.IsNullOrEmpty(instance) ? "（未写入，MCP 将无法发现本工程）" : instance,
-                    string.IsNullOrEmpty(instance) ? BridgeStyles.Muted : BridgeStyles.Mono
-                );
-            }
-
-            GUILayout.Space(3);
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.Label("Hub 脚本", BridgeStyles.SectionLabel, GUILayout.Width(46));
-                bool installed = System.IO.File.Exists(BridgeSetup.StableScript);
-                GUILayout.Label(
-                    (installed ? "" : "（未安装）") + BridgeSetup.StableScript,
-                    installed ? BridgeStyles.Mono : BridgeStyles.Muted
-                );
-            }
-
-            EditorGUILayout.LabelField("最近状态查询", BridgeServer.LastMcpClient ?? "尚无配套 MCP 状态查询", BridgeStyles.MutedWrap);
-            EditorGUILayout.LabelField("脚本检查", BridgeSetup.ScriptStatus, BridgeStyles.MutedWrap);
-            if (!string.IsNullOrEmpty(BridgeSetup.ScriptWarning))
-                EditorGUILayout.HelpBox(BridgeSetup.ScriptWarning, MessageType.Warning);
-            EditorGUILayout.LabelField("工程技能", BridgeSetup.AgentStatus, BridgeStyles.MutedWrap);
-            EditorGUILayout.LabelField("运行版本", "Editor TCP " + BridgeServer.BridgeVersion
-                + "。通过常用客户端的 unity_status 核对运行中的 MCP、包版本和脚本来源。", BridgeStyles.MutedWrap);
-            GUILayout.Space(3);
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.Label("Pipeline", BridgeStyles.SectionLabel, GUILayout.Width(60));
-                GUILayout.Label(XY.PipelineBootstrap.PipelineInstaller.Status, BridgeStyles.MutedWrap);
-                if (GUILayout.Button("检查 / 重试", BridgeStyles.Button, GUILayout.Width(90)))
-                    XY.PipelineBootstrap.PipelineInstaller.Retry();
-            }
-
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.Label("说明", BridgeStyles.SectionLabel, GUILayout.Width(46));
-                GUILayout.Label(
-                    "Hub 脚本自动发现所有 Unity 实例，MCP 配置只需写一次；多开时用 unity_use_project 切换。",
-                    BridgeStyles.MutedWrap
-                );
-            }
-
-            EditorGUILayout.EndVertical();
+            var row = XYUIToolkit.Row();
+            row.style.flexWrap = Wrap.Wrap;
+            return row;
         }
 
-        // ═══════════════════════════════════════════════════════════════
-        //  操作按钮
-        // ═══════════════════════════════════════════════════════════════
-
-        private void DrawControls()
+        private VisualElement CreateStatus()
         {
-            bool running = YZJBridge.IsServerRunning;
-
-            using (new EditorGUILayout.HorizontalScope())
+            var card = XYUIToolkit.Card("本机 MCP 服务");
+            var badges = Row();
+            var state = XYUIToolkit.StatusBadge("");
+            var connection = XYUIToolkit.StatusBadge("");
+            badges.Add(state); badges.Add(connection); card.Add(badges);
+            var endpoint = XYUIToolkit.Text("");
+            var instance = XYUIToolkit.Text("");
+            var script = XYUIToolkit.Text("");
+            var client = XYUIToolkit.Text("");
+            var check = XYUIToolkit.Text("");
+            var warning = XYUIToolkit.HelpBox("", HelpBoxMessageType.Warning);
+            var agent = XYUIToolkit.Text("");
+            var pipeline = XYUIToolkit.Text("");
+            foreach (var item in new VisualElement[] { endpoint, instance, script, client, check, warning, agent })
+                card.Add(item);
+            card.Add(XYUIToolkit.Text("运行版本：Editor TCP " + BridgeServer.BridgeVersion + "。通过客户端 unity_status 核对运行中的 MCP、包版本和脚本来源。"));
+            var pipelineRow = Row();
+            pipelineRow.Add(pipeline);
+            pipelineRow.Add(XYUIToolkit.MiniButton("检查 / 重试", XY.PipelineBootstrap.PipelineInstaller.Retry));
+            card.Add(pipelineRow);
+            card.Add(XYUIToolkit.Text("Hub 脚本自动发现所有 Unity 实例，MCP 配置只需写一次；多开时用 unity_use_project 切换。", "xy-description"));
+            var controls = Row();
+            var start = XYUIToolkit.PrimaryButton("启动", () => { YZJBridge.Start(); AddLog("Bridge 已启动"); });
+            var stop = XYUIToolkit.SecondaryButton("停止", () => { YZJBridge.Stop(); AddLog("Bridge 已停止"); });
+            controls.Add(start); controls.Add(stop);
+            controls.Add(XYUIToolkit.SecondaryButton("重启", () => { YZJBridge.Stop(); YZJBridge.Start(); AddLog("Bridge 已重启"); }));
+            var values = new[] { "all", "poi", "core,scene", "shader" };
+            var labels = new List<string> { "全量 (40)", "点位精简 (18)", "核心+场景", "Shader 专项" };
+            var profile = new DropdownField(labels, Math.Max(0, Array.IndexOf(values, BridgeSetup.ToolProfile)));
+            profile.tooltip = "MCP 工具范围";
+            profile.AddToClassList("xy-input");
+            profile.RegisterValueChangedCallback(e => BridgeSetup.ToolProfile = values[profile.index]);
+            controls.Add(profile);
+            controls.Add(XYUIToolkit.SecondaryButton("安装 / 更新 MCP", () => {
+                BridgeSetup.SetupAll();
+                AddLog("MCP 脚本检查：" + BridgeSetup.ScriptStatus);
+                AddLog("Hub 脚本: " + BridgeSetup.StableScript);
+            }));
+            card.Add(controls);
+            void Sync()
             {
-                GUILayout.Label("本机服务", BridgeStyles.SectionLabel, GUILayout.Width(52));
-
-                using (new EditorGUI.DisabledScope(running))
-                {
-                    if (
-                        GUILayout.Button(
-                            "启动",
-                            BridgeStyles.Button,
-                            GUILayout.Height(BtnH),
-                            GUILayout.Width(64)
-                        )
-                    )
-                    {
-                        YZJBridge.Start();
-                        AddLog("Bridge 已启动");
-                    }
-                }
-
-                using (new EditorGUI.DisabledScope(!running))
-                {
-                    if (
-                        GUILayout.Button(
-                            "停止",
-                            BridgeStyles.Button,
-                            GUILayout.Height(BtnH),
-                            GUILayout.Width(64)
-                        )
-                    )
-                    {
-                        YZJBridge.Stop();
-                        AddLog("Bridge 已停止");
-                    }
-                }
-
-                if (
-                    GUILayout.Button(
-                        "重启",
-                        BridgeStyles.Button,
-                        GUILayout.Height(BtnH),
-                        GUILayout.Width(64)
-                    )
-                )
-                {
-                    YZJBridge.Stop();
-                    YZJBridge.Start();
-                    AddLog("Bridge 已重启");
-                }
-
-                GUILayout.FlexibleSpace();
-
-                string[] profileValues = { "all", "poi", "core,scene", "shader" };
-                string[] profileLabels = { "全量 (40)", "点位精简 (18)", "核心+场景", "Shader 专项" };
-                int curIdx = Array.IndexOf(profileValues, BridgeSetup.ToolProfile);
-                if (curIdx < 0) curIdx = 0;
-                EditorGUI.BeginChangeCheck();
-                int nextIdx = EditorGUILayout.Popup(curIdx, profileLabels, GUILayout.Width(105));
-                if (EditorGUI.EndChangeCheck())
-                    BridgeSetup.ToolProfile = profileValues[nextIdx];
-
-                if (
-                    GUILayout.Button(
-                        "安装 / 更新 MCP",
-                        BridgeStyles.Button,
-                        GUILayout.Height(BtnH),
-                        GUILayout.Width(130)
-                    )
-                )
-                {
-                    BridgeSetup.SetupAll();
-                    AddLog("MCP 脚本检查：" + BridgeSetup.ScriptStatus);
-                    AddLog("Hub 脚本: " + BridgeSetup.StableScript);
-                }
+                bool running = YZJBridge.IsServerRunning;
+                state.text = running ? "本机服务运行中" : "本机服务已停止";
+                state.EnableInClassList("xy-success", running);
+                state.EnableInClassList("xy-warning", !running);
+                connection.text = YZJBridge.IsConnected ? "请求处理中" : "空闲";
+                start.SetEnabled(!running); stop.SetEnabled(running);
+                endpoint.text = "监听地址：" + (string.IsNullOrEmpty(YZJBridge.Endpoint) ? "—" : YZJBridge.Endpoint);
+                instance.text = "实例文件：" + (string.IsNullOrEmpty(YZJBridge.InstanceFile) ? "（未写入，MCP 将无法发现本工程）" : YZJBridge.InstanceFile);
+                script.text = "Hub 脚本：" + (System.IO.File.Exists(BridgeSetup.StableScript) ? "" : "（未安装）") + BridgeSetup.StableScript;
+                client.text = "最近状态查询：" + (BridgeServer.LastMcpClient ?? "尚无配套 MCP 状态查询");
+                check.text = "脚本检查：" + BridgeSetup.ScriptStatus;
+                warning.text = BridgeSetup.ScriptWarning ?? "";
+                warning.style.display = string.IsNullOrEmpty(BridgeSetup.ScriptWarning) ? DisplayStyle.None : DisplayStyle.Flex;
+                agent.text = "工程技能：" + BridgeSetup.AgentStatus;
+                pipeline.text = "Pipeline：" + XY.PipelineBootstrap.PipelineInstaller.Status;
             }
+            Sync();
+            card.schedule.Execute(Sync).Every(750);
+            return card;
         }
 
-        // ═══════════════════════════════════════════════════════════════
-        //  自检
-        // ═══════════════════════════════════════════════════════════════
+        private VisualElement CreateMediaObserver()
+        {
+            var card = XYUIToolkit.Card("运行时媒体观察");
+            var observer = new Toggle("观察 PoiMgr 与音视频") { value = XYTraceMedia.ObserverEnabled };
+            observer.AddToClassList("xy-input");
+            observer.tooltip = "仅在 Play Mode 观察活动 PoiMgr 及其音视频组件；不会修改场景。";
+            var status = XYUIToolkit.StatusBadge("");
+            card.Add(observer);
+            card.Add(status);
+            card.Add(XYUIToolkit.Text("开启后可通过 unity_trace 读取观察事件。关闭会停止自动发现并解除被动观察；显式探针不受影响。此开关仅保存在当前编辑器会话。", "xy-description"));
+            void Sync()
+            {
+                bool enabled = XYTraceMedia.ObserverEnabled;
+                observer.SetValueWithoutNotify(enabled);
+                status.text = enabled ? (EditorApplication.isPlaying ? "已开启 · Play Mode 观察中" : "已开启 · 等待 Play Mode") : "已关闭";
+                status.EnableInClassList("xy-success", enabled && EditorApplication.isPlaying);
+            }
+            observer.RegisterValueChangedCallback(e =>
+            {
+                XYTraceMedia.SetObserverEnabled(e.newValue);
+                AddLog(e.newValue ? "PoiMgr 与音视频观察已开启" : "PoiMgr 与音视频观察已关闭");
+                Sync();
+            });
+            Sync();
+            card.schedule.Execute(Sync).Every(500);
+            return card;
+        }
+
+        private VisualElement CreateTests()
+        {
+            var card = XYUIToolkit.Card();
+            _testFold = new Foldout { value = _showTests };
+            _testFold.RegisterValueChangedCallback(e =>
+            {
+                if (e.target != _testFold) return;
+                _showTests = e.newValue;
+                SessionState.SetBool(SessionKeyShowTests, _showTests);
+                RefreshTests();
+            });
+            card.Add(_testFold);
+            _testControls = Row();
+            _testControls.Add(XYUIToolkit.PrimaryButton("运行全部", RunAllTests));
+            _testControls.Add(XYUIToolkit.SecondaryButton("清空结果", () => { _testResults.Clear(); SaveTestResults(); RefreshTests(); }));
+            var include = new Toggle("含破坏性用例") { value = _includeDestructive };
+            include.tooltip = "破坏性用例可能重新导入资源或刷新工程，触发域重载。";
+            include.RegisterValueChangedCallback(e => {
+                _includeDestructive = e.newValue; SessionState.SetBool(SessionKeyIncludeDestructive, _includeDestructive);
+            });
+            _testControls.Add(include);
+            _testControls.Add(XYUIToolkit.Text(BridgeSelfTest.AllCases.Count(c => c.Destructive) + " 个破坏性用例默认跳过", "xy-description"));
+            _testFold.Add(_testControls);
+            var groups = new[] { "all", "core", "assets", "scene", "events", "shader", "inspect", "pipeline" };
+            _testFold.Add(XYUIToolkit.TabBar(new[] { "全部组", "core", "assets", "scene", "events", "shader", "inspect", "Pipeline" },
+                Array.IndexOf(groups, _testFilter), i => { _testFilter = groups[i]; RefreshTests(); }));
+            var statuses = new[] { "all", "ok", "fail" };
+            _testFold.Add(XYUIToolkit.TabBar(new[] { "所有状态", "成功", "失败" },
+                Array.IndexOf(statuses, _testFilterStatus), i => { _testFilterStatus = statuses[i]; RefreshTests(); }));
+            _progress = XYUIToolkit.Text("正在自检，请稍候…", "xy-description");
+            _testFold.Add(_progress);
+            var viewport = new ScrollView();
+            viewport.style.height = 320;
+            _testRows = new VisualElement();
+            viewport.Add(_testRows);
+            _testFold.Add(viewport);
+            RefreshTests();
+            return card;
+        }
+
+        private void RefreshTests()
+        {
+            if (_testFold == null || _testRows == null) return;
+            _testFold.text = $"工具自检（{_testResults.Count(r => r.Ok)}/{_testResults.Count} 通过）";
+            _testControls.SetEnabled(!_testsRunning);
+            _progress.style.display = _testsRunning ? DisplayStyle.Flex : DisplayStyle.None;
+            _testRows.Clear();
+            if (!_showTests) return;
+            foreach (var c in BridgeSelfTest.AllCases)
+            {
+                if (_testFilter != "all" && c.Group != _testFilter) continue;
+                var result = _testResults.Find(r => r.Idx == c.Idx);
+                if (_testFilterStatus == "ok" && (result == null || !result.Ok)) continue;
+                if (_testFilterStatus == "fail" && (result == null || result.Ok)) continue;
+                var row = Row();
+                row.Add(XYUIToolkit.StatusBadge(result == null ? c.Group : result.Ok ? "通过" : "失败",
+                    result == null ? null : result.Ok ? "success" : "error"));
+                var name = XYUIToolkit.Text($"[{c.Idx:00}] {c.Name}");
+                name.style.flexGrow = 1;
+                row.Add(name);
+                if (c.Destructive) row.Add(XYUIToolkit.StatusBadge("破坏性", "warning"));
+                if (result != null) row.Add(XYUIToolkit.Text($"{result.ElapsedMs:0} ms"));
+                var run = XYUIToolkit.MiniButton(result == null ? "运行" : "重跑", () => RunSingleTest(c.Idx));
+                run.SetEnabled(!_testsRunning); row.Add(run);
+                _testRows.Add(row);
+                var detail = result == null ? c.Hint : result.Detail;
+                if (!string.IsNullOrEmpty(detail)) _testRows.Add(XYUIToolkit.Text(detail, "xy-description"));
+                _testRows.Add(XYUIToolkit.Divider());
+            }
+            if (_testRows.childCount == 0) _testRows.Add(XYUIToolkit.Text("当前筛选下没有用例。"));
+        }
 
         private bool _testsRunning;
 
@@ -314,6 +287,7 @@ namespace Framework.XYEditor.Bridge
         {
             if (_testsRunning) return;
             _testsRunning = true;
+            RefreshTests();
             try
             {
                 _testResults.Clear();
@@ -332,6 +306,7 @@ namespace Framework.XYEditor.Bridge
                     _testResults.Add(await BridgeSelfTest.RunOneAsync(c));
                     // 每个用例后立即落盘，万一中途域重载也能保住已完成的部分
                     SaveTestResults();
+                    RefreshTests();
                 }
 
                 int passed = 0;
@@ -344,7 +319,9 @@ namespace Framework.XYEditor.Bridge
                 AddLog(msg);
                 UnityEngine.Debug.Log("[BridgeSelfTest] " + msg);
                 _showTests = true;
-                RequestPanelRepaint();
+                SessionState.SetBool(SessionKeyShowTests, true);
+                _testFold?.SetValueWithoutNotify(true);
+                RefreshTests();
             }
             catch (System.Exception ex)
             {
@@ -355,6 +332,7 @@ namespace Framework.XYEditor.Bridge
             {
                 // 无论成功失败都要释放运行标志，否则按钮会永久失效
                 _testsRunning = false;
+                RefreshTests();
             }
         }
 
@@ -369,6 +347,7 @@ namespace Framework.XYEditor.Bridge
 
             if (_testsRunning) return;
             _testsRunning = true;
+            RefreshTests();
             try
             {
                 var result = await BridgeSelfTest.RunOneAsync(c);
@@ -391,7 +370,7 @@ namespace Framework.XYEditor.Bridge
                     $"[#{idx:00} {c.Name}] {(result.Ok ? "OK" : "FAIL")} {result.Detail} ({result.ElapsedMs:0}ms)";
                 AddLog(msg);
                 UnityEngine.Debug.Log("[BridgeSelfTest] " + msg);
-                RequestPanelRepaint();
+                RefreshTests();
             }
             catch (System.Exception ex)
             {
@@ -401,299 +380,42 @@ namespace Framework.XYEditor.Bridge
             finally
             {
                 _testsRunning = false;
+                RefreshTests();
             }
         }
 
-        private void DrawTestPanel()
+        private VisualElement CreateLog()
         {
-            int passed = 0;
-            foreach (var r in _testResults)
-                if (r.Ok)
-                    passed++;
-            int total = _testResults.Count;
-
-            bool expanded = EditorGUILayout.Foldout(
-                _showTests,
-                $"工具自检  ({passed}/{total} 通过)",
-                true,
-                BridgeStyles.Foldout
-            );
-            if (expanded != _showTests)
-            {
-                _showTests = expanded;
-                SessionState.SetBool(SessionKeyShowTests, _showTests);
-            }
-            if (!_showTests)
-                return;
-
-            GUILayout.Space(6);
-
-            // ── 动作行 ──
-            using (new EditorGUI.DisabledScope(_testsRunning))
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                if (
-                    GUILayout.Button(
-                        "运行全部",
-                        BridgeStyles.Button,
-                        GUILayout.Height(BtnH),
-                        GUILayout.Width(80)
-                    )
-                )
-                    RunAllTests();
-
-                if (
-                    GUILayout.Button(
-                        "清空结果",
-                        BridgeStyles.Button,
-                        GUILayout.Height(BtnH),
-                        GUILayout.Width(80)
-                    )
-                )
-                {
-                    _testResults.Clear();
-                    SaveTestResults();
-                }
-
-                GUILayout.Space(10);
-
-                bool include = GUILayout.Toggle(
-                    _includeDestructive,
-                    " 含破坏性用例",
-                    BridgeStyles.TinyButton,
-                    GUILayout.Height(ChipH),
-                    GUILayout.Width(118)
-                );
-                if (include != _includeDestructive)
-                {
-                    _includeDestructive = include;
-                    SessionState.SetBool(SessionKeyIncludeDestructive, _includeDestructive);
-                }
-
-                GUILayout.FlexibleSpace();
-
-                int destructive = CountDestructiveCases();
-                if (destructive > 0)
-                    GUILayout.Label(
-                        $"{destructive} 个破坏性用例默认跳过",
-                        BridgeStyles.MutedRight,
-                        GUILayout.Width(160)
-                    );
-            }
-
-            GUILayout.Space(6);
-
-            // ── 筛选行 ──
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.Label("组", BridgeStyles.SectionLabel, GUILayout.Width(18));
-                DrawChip(ref _testFilter, "all", "全部", 44);
-                DrawChip(ref _testFilter, "core", "core", 46);
-                DrawChip(ref _testFilter, "assets", "assets", 52);
-                DrawChip(ref _testFilter, "scene", "scene", 50);
-                DrawChip(ref _testFilter, "events", "events", 52);
-                DrawChip(ref _testFilter, "shader", "shader", 56);
-                DrawChip(ref _testFilter, "inspect", "inspect", 58);
-                DrawChip(ref _testFilter, "pipeline", "Pipeline", 65);
-
-                GUILayout.Space(14);
-
-                GUILayout.Label("状态", BridgeStyles.SectionLabel, GUILayout.Width(30));
-                DrawChip(ref _testFilterStatus, "all", "全部", 44);
-                DrawChip(ref _testFilterStatus, "ok", "成功", 44);
-                DrawChip(ref _testFilterStatus, "fail", "失败", 44);
-            }
-
-            GUILayout.Space(6);
-
-            // Always enumerate definitions: saved results must not hide newly added cases.
-            if (_testsRunning)
-                GUILayout.Label("正在自检，请稍候…（HTTP 请求异步执行）", BridgeStyles.Muted);
-            _testScroll = EditorGUILayout.BeginScrollView(_testScroll, GUILayout.Height(320));
-            int visible = 0;
-            foreach (var c in BridgeSelfTest.AllCases)
-            {
-                if (_testFilter != "all" && c.Group != _testFilter) continue;
-                var result = _testResults.Find(r => r.Idx == c.Idx);
-                if (result != null && !PassesFilter(result)) continue;
-                if (result == null && _testFilterStatus != "all") continue;
-                visible++;
-                using (new EditorGUI.DisabledScope(_testsRunning))
-                {
-                    if (result == null) DrawCaseRow(c);
-                    else DrawResultRow(result);
-                }
-            }
-            if (visible == 0) GUILayout.Label("当前筛选下没有用例。", BridgeStyles.Muted);
-            EditorGUILayout.EndScrollView();
+            var card = XYUIToolkit.Card();
+            _logFold = new Foldout { value = _showLog };
+            _logFold.RegisterValueChangedCallback(e => {
+                if (e.target != _logFold) return;
+                _showLog = e.newValue; SessionState.SetBool(SessionKeyShowLog, _showLog);
+            });
+            _logs = new VisualElement();
+            _logFold.Add(_logs);
+            _logFold.Add(XYUIToolkit.MiniButton("清空日志", () => { _statusLog.Clear(); RefreshLog(); }));
+            card.Add(_logFold);
+            RefreshLog();
+            return card;
         }
 
-        private bool PassesFilter(BridgeSelfTest.Result r)
+        private void RefreshLog()
         {
-            if (_testFilter != "all" && r.Group != _testFilter)
-                return false;
-            if (_testFilterStatus == "ok" && !r.Ok)
-                return false;
-            if (_testFilterStatus == "fail" && r.Ok)
-                return false;
-            return true;
-        }
-
-        private static int CountDestructiveCases()
-        {
-            int n = 0;
-            foreach (var c in BridgeSelfTest.AllCases)
-                if (c.Destructive)
-                    n++;
-            return n;
-        }
-
-        private void DrawResultRow(BridgeSelfTest.Result r)
-        {
-            using (
-                new EditorGUILayout.HorizontalScope(r.Ok ? BridgeStyles.RowOk : BridgeStyles.RowFail)
-            )
-            {
-                GUILayout.Label(
-                    r.Ok ? "✓" : "✗",
-                    r.Ok ? BridgeStyles.MarkPass : BridgeStyles.MarkFail,
-                    GUILayout.Width(16)
-                );
-                GUILayout.Label($"[{r.Idx:00}]", BridgeStyles.Muted, GUILayout.Width(30));
-                GUILayout.Label(r.Name, BridgeStyles.RowName, GUILayout.Width(200));
-                GUILayout.Label($"{r.ElapsedMs:0} ms", BridgeStyles.Muted, GUILayout.Width(52));
-
-                string det = r.Detail ?? "";
-                if (det.Length > 60)
-                    det = det.Substring(0, 60) + "…";
-                GUILayout.Label(det, BridgeStyles.Muted);
-
-                if (GUILayout.Button("重跑", BridgeStyles.TinyButton, GUILayout.Width(40)))
-                    RunSingleTest(r.Idx);
-            }
-        }
-
-        private void DrawCaseRow(BridgeSelfTest.TestCase c)
-        {
-            using (new EditorGUILayout.HorizontalScope(BridgeStyles.RowIdle))
-            {
-                GUILayout.Label($"[{c.Idx:00}]", BridgeStyles.Muted, GUILayout.Width(30));
-                GUILayout.Label(c.Name, BridgeStyles.RowName, GUILayout.Width(200));
-                GUILayout.Label(c.Group, BridgeStyles.GroupOf(c.Group), GUILayout.Width(65));
-
-                string hint = c.Hint ?? "";
-                if (hint.Length > 34)
-                    hint = hint.Substring(0, 34) + "…";
-                GUILayout.Label(hint, BridgeStyles.Muted);
-
-                if (c.Destructive)
-                    GUILayout.Label("破坏性", BridgeStyles.MarkWarn, GUILayout.Width(44));
-
-                if (GUILayout.Button("跑", BridgeStyles.TinyButton, GUILayout.Width(30)))
-                    RunSingleTest(c.Idx);
-            }
-        }
-
-        private void DrawChip(ref string target, string key, string label, float width)
-        {
-            bool active = target == key;
-            if (
-                GUILayout.Button(
-                    label,
-                    active ? BridgeStyles.ChipActive : BridgeStyles.Chip,
-                    GUILayout.Height(ChipH),
-                    GUILayout.Width(width)
-                )
-            )
-            {
-                target = key;
-                RequestPanelRepaint();
-            }
-        }
-
-        // ═══════════════════════════════════════════════════════════════
-        //  日志
-        // ═══════════════════════════════════════════════════════════════
-
-        private void DrawLogPanel()
-        {
-            bool expanded = EditorGUILayout.Foldout(
-                _showLog,
-                $"操作日志  ({_statusLog.Count})",
-                true,
-                BridgeStyles.Foldout
-            );
-            if (expanded != _showLog)
-            {
-                _showLog = expanded;
-                SessionState.SetBool(SessionKeyShowLog, _showLog);
-            }
-            if (!_showLog)
-                return;
-
-            GUILayout.Space(6);
-
-            EditorGUILayout.BeginVertical(BridgeStyles.LogBox);
-            int n = Math.Min(_statusLog.Count, 20);
-            if (n == 0)
-            {
-                GUILayout.Label("暂无日志。", XYEditorStyles.LogEntry);
-            }
+            if (_logFold == null) return;
+            _logFold.text = $"操作日志（{_statusLog.Count}）";
+            _logs.Clear();
+            if (_statusLog.Count == 0) _logs.Add(XYUIToolkit.EmptyState("暂无日志"));
             else
-            {
-                for (int i = Math.Max(0, _statusLog.Count - n); i < _statusLog.Count; i++)
-                    GUILayout.Label(_statusLog[i], XYEditorStyles.LogEntry);
-            }
-            EditorGUILayout.EndVertical();
-
-            GUILayout.Space(6);
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.FlexibleSpace();
-                if (GUILayout.Button("清空日志", BridgeStyles.Button, GUILayout.Width(80)))
-                    _statusLog.Clear();
-            }
+                for (int i = Math.Max(0, _statusLog.Count - 20); i < _statusLog.Count; ++i)
+                    _logs.Add(XYUIToolkit.Text(_statusLog[i]));
         }
 
         private void AddLog(string msg)
         {
-            string ts = DateTime.Now.ToString("HH:mm:ss");
-            _statusLog.Add("[" + ts + "] " + msg);
-            if (_statusLog.Count > 100)
-                _statusLog.RemoveAt(0);
-        }
-
-        // ═══════════════════════════════════════════════════════════════
-        //  工具
-        // ═══════════════════════════════════════════════════════════════
-
-        private static void DrawDivider()
-        {
-            GUILayout.Space(8);
-            Rect r = EditorGUILayout.GetControlRect(false, 1f);
-            EditorGUI.DrawRect(r, BridgeStyles.Divider);
-            GUILayout.Space(8);
-        }
-
-        /// <summary>
-        /// 工具是 IXYEditorTool（不是 EditorWindow），没有 Repaint()。
-        /// 借助 SceneView.RepaintAll 强制所有视图下一帧重画，Hub 的 OnGUI 会跟着刷新。
-        /// </summary>
-        private static void RequestPanelRepaint()
-        {
-            try
-            {
-                SceneView.RepaintAll();
-            }
-            catch { }
-            EditorApplication.delayCall += () =>
-            {
-                try
-                {
-                    SceneView.RepaintAll();
-                }
-                catch { }
-            };
+            _statusLog.Add("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg);
+            if (_statusLog.Count > 100) _statusLog.RemoveAt(0);
+            RefreshLog();
         }
     }
 }

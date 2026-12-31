@@ -6,7 +6,7 @@ using UnityEngine;
 namespace Framework.XYEditor.Tools
 {
     [XYTool(order: 10, tags: new[] { "资产预算", "贴图压缩", "视频压缩", "模型材质", "超标", "批处理" })]
-    public sealed class AssetBudgetTool : XYEditorToolBase<AssetBudgetPanel>
+    public sealed class AssetBudgetTool : XYUIToolkitToolBase<AssetBudgetPanel>
     {
         public override string ToolName => "资产预算与批处理";
         public override string Category => "资源";

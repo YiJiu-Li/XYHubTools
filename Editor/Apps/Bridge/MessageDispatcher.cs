@@ -554,6 +554,8 @@ namespace Framework.XYEditor.Bridge
                         return await RunOnMain(reqId, () => XYTraceUnityHost.Execute(msg.message));
                     case "frame_debugger":
                         return await RunOnMain(reqId, () => FrameDebuggerService.Execute(msg.message));
+                    case "art_workbench":
+                        return await RunOnMain(reqId, () => ArtWorkbenchBridgeService.Execute(msg.message));
                     default:
                         return YZJBridge.Err(reqId, "unknown message type: " + msg.type);
                 }

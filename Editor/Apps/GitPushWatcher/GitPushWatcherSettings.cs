@@ -1,171 +1,238 @@
-// =======================================================================
-//  GitPushWatcherSettings — Git 推送监听的设置项（EditorPrefs 持久化）
-//  所有键名集中在 PREF_* 常量，便于迁移和清理
-// =======================================================================
-
+// Git 推送监听设置：按 Unity 工程路径隔离，而不是按仓库、产品名或工作目录共享。
 using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 
 namespace Framework.XYEditor.GitPushWatcher
 {
-    /// <summary>
-    /// Git 推送监听的设置项。
-    /// 全部使用 EditorPrefs 持久化，与 BridgeSetup 风格保持一致。
-    /// 默认全部为安全值（关闭监听），用户需主动开启才会检查远程。
-    /// </summary>
     internal static class GitPushWatcherSettings
     {
-        // ── EditorPrefs 键名 ─────────────────────────────────────────────
-        private const string PREF_ENABLED = "XYGitWatcher_Enabled";
-        private const string PREF_INTERVAL = "XYGitWatcher_IntervalSec";
-        private const string PREF_BRANCH = "XYGitWatcher_Branch";
-        private const string PREF_REMOTE = "XYGitWatcher_Remote";
-        private const string PREF_AUTO_FETCH = "XYGitWatcher_AutoFetch";
-        private const string PREF_NOTIFY_STYLE = "XYGitWatcher_NotifyStyle";
-        private const string PREF_NOTIFY_AUTO_DISMISS = "XYGitWatcher_NotifyAutoDismissSec";
-        private const string PREF_REPO_OVERRIDE = "XYGitWatcher_RepoPathOverride";
-        private const string PREF_LAST_SEEN_HASH = "XYGitWatcher_AcknowledgedRemoteHash";
-        private const string PREF_LAST_SEEN_BRANCH = "XYGitWatcher_AcknowledgedBranch";
+        // 枚举名同时是原全局键、现工程键的业务后缀，不要重命名。
+        private enum Key
+        {
+            Enabled, IntervalSec, Branch, Remote, AutoFetch, NotifyStyle, NotifyAutoDismissSec,
+            RepoPathOverride, AcknowledgedRemoteHash, AcknowledgedBranch,
+        }
 
-        // ── 默认值 ───────────────────────────────────────────────────────
-        private const bool DEFAULT_ENABLED = false;
-        private const int DEFAULT_INTERVAL_SEC = 60;
-        private const string DEFAULT_BRANCH = ""; // 空表示自动检测当前分支
-        private const string DEFAULT_REMOTE = "origin";
-        private const bool DEFAULT_AUTO_FETCH = true;
-        private const NotifyStyle DEFAULT_NOTIFY_STYLE = NotifyStyle.FloatingWindow;
-        private const int DEFAULT_AUTO_DISMISS_SEC = 0;
+        private const string LegacyPrefix = "XYGitWatcher_";
+        private static readonly string[] Suffixes = Enum.GetNames(typeof(Key));
+        private static readonly string[] ScopedKeys = new string[Suffixes.Length];
+        private static readonly string MigrationKey;
+        public static string ProjectRoot { get; }
+        public static string ProjectHash { get; }
+        public static string ProjectName { get; }
 
-        // ===================================================================
-        //  公开属性
-        // ===================================================================
+        internal static readonly StringComparison PathComparison = Path.DirectorySeparatorChar == '\\'
+            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
-        /// <summary>是否启用 Git 推送监听（默认关闭，用户主动开启）</summary>
+        // 由服务或面板首先在 Editor 主线程访问；后台 Git 任务只用事先捕获的值。
+        static GitPushWatcherSettings()
+        {
+            ProjectRoot = NormalizePath(Path.GetDirectoryName(Application.dataPath));
+            ProjectName = new DirectoryInfo(ProjectRoot).Name;
+            string identity = ProjectRoot.Replace(Path.DirectorySeparatorChar, '/');
+            if (PathComparison == StringComparison.OrdinalIgnoreCase) identity = identity.ToLowerInvariant();
+            using (var sha = SHA256.Create())
+                ProjectHash = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(identity)), 0, 6)
+                    .Replace("-", "").ToLowerInvariant();
+
+            string prefix = LegacyPrefix + "P_" + ProjectHash + "_";
+            for (int i = 0; i < ScopedKeys.Length; i++) ScopedKeys[i] = prefix + Suffixes[i];
+            MigrationKey = prefix + "MigrationV1";
+            MigrateOnce();
+        }
+
+        // GetFullPath 消去 . 和 ..；去掉尾分隔符，但盘符根/UNC 共享根本身不截断。
+        internal static string NormalizePath(string path)
+        {
+            string full = Path.GetFullPath(path).Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+            int minLength = Path.GetPathRoot(full).Length;
+            int length = full.Length;
+            while (length > minLength && full[length - 1] == Path.DirectorySeparatorChar) length--;
+            return full.Substring(0, length);
+        }
+
+        // 不将 C:foo、\foo 或相对路径绑定到 Unity 启动时偶然所在的工作目录。
+        internal static bool TryGetAbsolutePath(string input, out string full)
+        {
+            full = "";
+            if (string.IsNullOrWhiteSpace(input)) return false;
+            try
+            {
+                string path = input.Trim().Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+                if (!Path.IsPathRooted(path)) return false;
+                if (Path.DirectorySeparatorChar == '\\')
+                {
+                    if (path.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+                        path.StartsWith(@"\\.\", StringComparison.Ordinal)) return false;
+                    if (!path.StartsWith(@"\\", StringComparison.Ordinal) &&
+                        !(path.Length >= 3 && path[1] == ':' && path[2] == '\\')) return false;
+                }
+                full = NormalizePath(path);
+                return true;
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is IOException
+                                       || ex is System.Security.SecurityException || ex is UnauthorizedAccessException)
+            {
+                return false;
+            }
+        }
+
+        private static bool IsOwnedLegacyPath(string full)
+        {
+            if (string.Equals(full, ProjectRoot, PathComparison)) return true;
+            string boundary = ProjectRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (!full.StartsWith(boundary, PathComparison)) return false;
+            // 即使字符串位于项目内，也不把穿过联接/符号链接的旧覆盖路径归属给本工程。
+            try
+            {
+                for (string p = full; !string.Equals(p, ProjectRoot, PathComparison); p = Path.GetDirectoryName(p))
+                {
+                    if (string.IsNullOrEmpty(p)) return false;
+                    try
+                    {
+                        if ((File.GetAttributes(p) & FileAttributes.ReparsePoint) != 0) return false;
+                    }
+                    catch (FileNotFoundException) { }
+                    catch (DirectoryNotFoundException) { }
+                }
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                       ex is System.Security.SecurityException)
+            {
+                return false;
+            }
+        }
+
+        private static string K(Key key) => ScopedKeys[(int)key];
+
+        private static void MigrateOnce()
+        {
+            if (EditorPrefs.HasKey(MigrationKey)) return;
+            // 已有任何一项工程数据，视为用户已经配置过，绝不填入剩余旧全局值。
+            bool pristine = !Array.Exists(ScopedKeys, EditorPrefs.HasKey);
+            if (pristine)
+            {
+                string old = EditorPrefs.GetString(LegacyPrefix + nameof(Key.RepoPathOverride), "");
+                string resolved = "";
+                bool unbound = string.IsNullOrWhiteSpace(old);
+                bool owned = !unbound && TryGetAbsolutePath(old, out resolved) && IsOwnedLegacyPath(resolved);
+                if (owned || unbound)
+                {
+                    for (int i = 0; i < ScopedKeys.Length; i++)
+                    {
+                        var key = (Key)i;
+                        // 无明确归属时仅迁移显示/间隔。尤其不能继承 Enabled 或远端确认点。
+                        if (!owned && key != Key.IntervalSec && key != Key.NotifyStyle && key != Key.NotifyAutoDismissSec)
+                            continue;
+                        string source = LegacyPrefix + Suffixes[i];
+                        if (!EditorPrefs.HasKey(source)) continue;
+                        switch (key)
+                        {
+                            case Key.Enabled: case Key.AutoFetch:
+                                EditorPrefs.SetBool(K(key), EditorPrefs.GetBool(source)); break;
+                            case Key.NotifyStyle: case Key.NotifyAutoDismissSec: case Key.IntervalSec:
+                                EditorPrefs.SetInt(K(key), EditorPrefs.GetInt(source)); break;
+                            case Key.RepoPathOverride:
+                                EditorPrefs.SetString(K(key), resolved); break;
+                            default:
+                                EditorPrefs.SetString(K(key), EditorPrefs.GetString(source)); break;
+                        }
+                    }
+                }
+            }
+            // 保留旧全局键以兼容仍在使用旧版的工程；记录跳过/拒绝也是一次迁移决策。
+            EditorPrefs.SetBool(MigrationKey, true);
+        }
+
         public static bool Enabled
         {
-            get => EditorPrefs.GetBool(PREF_ENABLED, DEFAULT_ENABLED);
-            set => EditorPrefs.SetBool(PREF_ENABLED, value);
+            get => EditorPrefs.GetBool(K(Key.Enabled), false);
+            set => EditorPrefs.SetBool(K(Key.Enabled), value);
         }
 
-        /// <summary>轮询间隔（秒）。范围 [10, 3600]，默认 60</summary>
         public static int IntervalSec
         {
-            get
-            {
-                int v = EditorPrefs.GetInt(PREF_INTERVAL, DEFAULT_INTERVAL_SEC);
-                if (v < 10) v = 10;
-                if (v > 3600) v = 3600;
-                return v;
-            }
-            set
-            {
-                if (value < 10) value = 10;
-                if (value > 3600) value = 3600;
-                EditorPrefs.SetInt(PREF_INTERVAL, value);
-            }
+            get => Mathf.Clamp(EditorPrefs.GetInt(K(Key.IntervalSec), 60), 10, 3600);
+            set => EditorPrefs.SetInt(K(Key.IntervalSec), Mathf.Clamp(value, 10, 3600));
         }
 
-        /// <summary>要追踪的分支。空字符串 = 自动检测当前 HEAD 分支</summary>
         public static string Branch
         {
-            get => EditorPrefs.GetString(PREF_BRANCH, DEFAULT_BRANCH);
-            set => EditorPrefs.SetString(PREF_BRANCH, value ?? "");
+            get => EditorPrefs.GetString(K(Key.Branch), "");
+            set => EditorPrefs.SetString(K(Key.Branch), value ?? "");
         }
 
-        /// <summary>远程名，默认 origin</summary>
         public static string Remote
         {
             get
             {
-                string v = EditorPrefs.GetString(PREF_REMOTE, DEFAULT_REMOTE);
-                return string.IsNullOrWhiteSpace(v) ? DEFAULT_REMOTE : v;
+                string remote = EditorPrefs.GetString(K(Key.Remote), "origin");
+                return string.IsNullOrWhiteSpace(remote) ? "origin" : remote;
             }
-            set => EditorPrefs.SetString(PREF_REMOTE, string.IsNullOrWhiteSpace(value) ? DEFAULT_REMOTE : value);
+            set => EditorPrefs.SetString(K(Key.Remote), string.IsNullOrWhiteSpace(value) ? "origin" : value);
         }
 
-        /// <summary>是否启用自动 git fetch（仅 fetch，不 pull）。关闭后只能手动触发。</summary>
         public static bool AutoFetch
         {
-            get => EditorPrefs.GetBool(PREF_AUTO_FETCH, DEFAULT_AUTO_FETCH);
-            set => EditorPrefs.SetBool(PREF_AUTO_FETCH, value);
+            get => EditorPrefs.GetBool(K(Key.AutoFetch), true);
+            set => EditorPrefs.SetBool(K(Key.AutoFetch), value);
         }
 
-        /// <summary>通知展示方式</summary>
         public static NotifyStyle NotifyStyle
         {
             get
             {
-                int v = EditorPrefs.GetInt(PREF_NOTIFY_STYLE, (int)DEFAULT_NOTIFY_STYLE);
-                if (v < 0 || v >= Enum.GetValues(typeof(NotifyStyle)).Length) v = (int)DEFAULT_NOTIFY_STYLE;
-                return (NotifyStyle)v;
+                int style = EditorPrefs.GetInt(K(Key.NotifyStyle), (int)NotifyStyle.FloatingWindow);
+                return style == (int)NotifyStyle.LogOnly ? NotifyStyle.LogOnly : NotifyStyle.FloatingWindow;
             }
-            set => EditorPrefs.SetInt(PREF_NOTIFY_STYLE, (int)value);
+            set => EditorPrefs.SetInt(K(Key.NotifyStyle), (int)value);
         }
 
-        /// <summary>通知自动消失秒数，0 表示不自动消失</summary>
         public static int NotifyAutoDismissSec
         {
-            get => EditorPrefs.GetInt(PREF_NOTIFY_AUTO_DISMISS, DEFAULT_AUTO_DISMISS_SEC);
-            set => EditorPrefs.SetInt(PREF_NOTIFY_AUTO_DISMISS, Math.Max(0, value));
+            get => Math.Max(0, EditorPrefs.GetInt(K(Key.NotifyAutoDismissSec), 0));
+            set => EditorPrefs.SetInt(K(Key.NotifyAutoDismissSec), Math.Max(0, value));
         }
 
-        /// <summary>仓库路径覆盖（高级）。空 = 使用 Application.dataPath 上一级目录</summary>
         public static string RepoPathOverride
         {
-            get => EditorPrefs.GetString(PREF_REPO_OVERRIDE, "");
-            set => EditorPrefs.SetString(PREF_REPO_OVERRIDE, value ?? "");
+            get => EditorPrefs.GetString(K(Key.RepoPathOverride), "");
+            set => EditorPrefs.SetString(K(Key.RepoPathOverride), value?.Trim() ?? "");
         }
 
-        // ── 状态持久化（避免重复通知同一推送）──────────────────────
-
-        /// <summary>最近一次通知时记录的远程 HEAD hash</summary>
         public static string LastSeenRemoteHash
         {
-            get => EditorPrefs.GetString(PREF_LAST_SEEN_HASH, "");
-            set => EditorPrefs.SetString(PREF_LAST_SEEN_HASH, value ?? "");
+            get => EditorPrefs.GetString(K(Key.AcknowledgedRemoteHash), "");
+            set => EditorPrefs.SetString(K(Key.AcknowledgedRemoteHash), value ?? "");
         }
 
-        /// <summary>最近一次通知时记录的分支（切换分支时重置）</summary>
         public static string LastSeenBranch
         {
-            get => EditorPrefs.GetString(PREF_LAST_SEEN_BRANCH, "");
-            set => EditorPrefs.SetString(PREF_LAST_SEEN_BRANCH, value ?? "");
+            get => EditorPrefs.GetString(K(Key.AcknowledgedBranch), "");
+            set => EditorPrefs.SetString(K(Key.AcknowledgedBranch), value ?? "");
         }
 
-        // ===================================================================
-        //  工具方法
-        // ===================================================================
-
-        /// <summary>当分支切换时调用，清空 last seen 状态</summary>
         public static void ResetSeenState()
         {
-            LastSeenRemoteHash = "";
-            LastSeenBranch = "";
+            EditorPrefs.DeleteKey(K(Key.AcknowledgedRemoteHash));
+            EditorPrefs.DeleteKey(K(Key.AcknowledgedBranch));
         }
 
-        /// <summary>清除所有 GitWatcher 相关 EditorPrefs</summary>
         public static void ResetAll()
         {
-            EditorPrefs.DeleteKey(PREF_ENABLED);
-            EditorPrefs.DeleteKey(PREF_INTERVAL);
-            EditorPrefs.DeleteKey(PREF_BRANCH);
-            EditorPrefs.DeleteKey(PREF_REMOTE);
-            EditorPrefs.DeleteKey(PREF_AUTO_FETCH);
-            EditorPrefs.DeleteKey(PREF_NOTIFY_STYLE);
-            EditorPrefs.DeleteKey(PREF_NOTIFY_AUTO_DISMISS);
-            EditorPrefs.DeleteKey(PREF_REPO_OVERRIDE);
-            EditorPrefs.DeleteKey(PREF_LAST_SEEN_HASH);
-            EditorPrefs.DeleteKey(PREF_LAST_SEEN_BRANCH);
+            foreach (string key in ScopedKeys) EditorPrefs.DeleteKey(key);
+            // MigrationKey 特意不删，避免下次重开 Unity 又恢复之前的全局值。
         }
     }
 
-    /// <summary>通知展示方式</summary>
     public enum NotifyStyle
     {
-        /// <summary>右上角可拖动小窗（非模态）</summary>
         FloatingWindow = 0,
-        /// <summary>只在面板内日志区记录，不弹窗</summary>
         LogOnly = 1,
     }
 }

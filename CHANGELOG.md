@@ -5,6 +5,26 @@
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)，
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [2.13.0] - 2026-12-31
+
+### 新增
+- **XY 编辑器工具集全量升级 UI Toolkit（Unity 2022.3）**：
+  - `XY_EditorHub`、`XY_ToolFloatWindow`、`XY_MarkdownViewerWindow`、`XYEditorWindowBase`、`GitPushWatcherNotifier` 与全部 20 个内置工具全面迁移为原生 UI Toolkit（`IXYUIToolkitTool` + `XYHubTheme.uss` + `XYUIToolkit.cs`）。
+  - 统一原生 Unity 2022.3 Pro/Personal 中性灰与钢蓝配色体系（`#323232` / `#3A72B0`），引入 `Microsoft YaHei / SDFAA` 动态中文字体及跨场景材质/图集防销毁保护（`PinFontAssetResources`）。
+  - 顶部菜单收敛为唯一入口 `XY Tools/编辑器工具集 &e`；左侧导航收敛为 5 个有序分组（`AI 与服务` / `美术与资产` / `Rokid 专项` / `工程工具` / `关于`），统一图标对齐并优化搜索与折叠体验。
+- **AI 美术工作台 v2（原生 Timeline 伴生编排台）**：
+  - 整合原美术工作台能力至 `Editor/Apps/ArtWorkbench/`（受 `com.unity.timeline` 版本宏守卫），新增 4 个纯 C# 极速伴生服务并全面直连 Unity 原生 Timeline 窗口与 Scene/Game 视图：
+    - **流程图拆段与规范模板（`FlowchartTemplateService`）**：支持表格粘贴与可选 1 次 AI 识图拆段，一键生成带 4 轨组 `.playable` 与规范层级骨架的模板预制体。
+    - **FBX 动画批量切分与提取（`FbxClipSplitterService`）**：支持按帧/按秒粘贴切分表，单次重导写入 `ModelImporter.clipAnimations` 并批量提取独立 `.anim`。
+    - **NPC 相机占屏标定与材质/UI 批处理（`NpcCameraFramingService`、`MaterialStudioService`、`UiBuilderService`）**：基于 8 顶点包围盒投影精确反算占屏高缩放/距离；支持整模型一键批量克隆独立材质、动态枚举全部 Shader Graph 属性，以及自动匹配工程中文字体的 TMP UI 快捷模板。
+    - **原生 Timeline 伴生副驾（`NativeTimelineCopilotService`）**：反射实时联动 `UnityEditor.Timeline.TimelineEditor`，支持 4 标准 `TrackGroup`、NPC 动作秒级排期表（自动定位子层级骨架根与同轨合并）、播放头后全局平移 `±X 秒`、按配音时长补齐、批量粒子 `ControlTrack`、智能 2D `AudioSource` 绑定与音量配比，以及 Timeline 一键体检与自动修复。
+  - **AI 三通道与指定模型选择**：支持 `Codex CLI`、`WorkBuddy CLI` 与 `OpenAI 兼容 HTTP API` 三通道切换，均为 CLI 与 HTTP 通道提供常用模型下拉与自定义模型 ID 指定，优化 WorkBuddy 401 `/login` 引导提示与内置 4 步「使用指南」。
+  - **MCP 桥接扩展（`unity_art_workbench`）**：新增 `ArtWorkbenchBridgeService`、`ArtWorkbenchBridgeRegistration` 与 `MCP~/test_art_workbench.py` 单元测试，支持外部 AI Agent 协同操作材质、UI、光照相机、素材目录与 Timeline。
+
+### 修复
+- **Git 推送监听按 Unity 工程彻底隔离**：`GitPushWatcherSettings` 全部 10 项 `EditorPrefs` 改为按规范化工程根路径的 SHA256 前缀隔离（`XYGitWatcher_P_<hash>_*`），修复多工程共享旧监听路径与已读状态串项目的问题；一次性旧配置迁移拒绝跨工程覆盖路径（含符号链接防护），切换仓库时递增 `s_repoRevision` 并清空旧快照与历史。
+- **UI 组件与真实素材细节修复**：修复横向 `Row` 内 `Toggle` 标签宽度被压扁竖排的问题；修复 `VisionCapture` 带滚动 UV/粒子特效双视角缩略图重拍漂移问题；修复 `MaterialStudioService` 兼容 `[MainColor]` 与 `_MainColor` 属性识别；修复 `Matte.shader` 混合换行。
+
 ## [2.12.0] - 2026-12-28
 
 ### 变更

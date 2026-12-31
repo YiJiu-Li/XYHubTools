@@ -5,7 +5,7 @@ using UnityEngine;
 
 namespace Framework.XYEditor.Tools
 {
-    public sealed class TextureCompressorTool : XYEditorToolBase<TextureCompressorPanel>
+    public sealed class TextureCompressorTool : XYUIToolkitToolBase<TextureCompressorPanel>
     {
         public override string ToolName => "贴图压缩";
         public override string Category => "项目工具";

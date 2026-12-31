@@ -5,7 +5,7 @@ using UnityEngine;
 
 namespace Framework.XYEditor.Tools
 {
-    public sealed class VideoCompressorTool : XYEditorToolBase<VideoCompressorPanel>
+    public sealed class VideoCompressorTool : XYUIToolkitToolBase<VideoCompressorPanel>
     {
         public override string ToolName => "视频压缩";
         public override string Category => "项目工具";

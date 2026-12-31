@@ -1,3 +1,5 @@
+using Framework.XYEditor;
+using UnityEngine.UIElements;
 using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
@@ -20,6 +22,92 @@ namespace YZJ.AnimationCreator.Editor
                 fontSize = 12,
                 richText = true,
             };
+
+        // Native Hub and standalone tool. The original public DrawTimelinePreview entry
+        // below remains solely for the existing IMGUI-based custom asset inspector.
+        public static VisualElement CreatePreview(MaterialTransparencyAnimationTemplate template)
+        {
+            var card = XYUIToolkit.Card("动画时间轴");
+            void Phase(string title, PhaseAnimationConfig phase)
+            {
+                if (phase == null)
+                    return;
+                var tracks = TrackDataCollector.CollectPhaseTracks(template, phase);
+                if (tracks.Count == 0)
+                    return;
+                card.Add(XYUIToolkit.SectionHeader(title));
+                float span = Mathf.Max(0.01f, phase.duration);
+                var ruler = XYUIToolkit.Row();
+                card.Add(ruler);
+                var spacer = new VisualElement();
+                spacer.style.width = Length.Percent(32);
+                spacer.style.maxWidth = 146;
+                spacer.style.minWidth = 72;
+                spacer.style.flexShrink = 0;
+                ruler.Add(spacer);
+                var marks = new VisualElement();
+                marks.style.height = 20;
+                marks.style.flexGrow = 1;
+                marks.style.minWidth = 0;
+                ruler.Add(marks);
+                marks.RegisterCallback<GeometryChangedEvent>(evt =>
+                {
+                    int count = Mathf.Clamp(Mathf.FloorToInt(evt.newRect.width / 76), 0, 12);
+                    if (marks.childCount == count + 1)
+                        return;
+                    marks.Clear();
+                    for (int i = 0; i <= count; i++)
+                    {
+                        var tick = new Label(count == 0 ? span.ToString("0.##") + "s" : (span * i / count).ToString("0.##") + "s");
+                        tick.style.position = Position.Absolute;
+                        if (i == count)
+                            tick.style.right = 0;
+                        else
+                            tick.style.left = Length.Percent(100f * i / count);
+                        marks.Add(tick);
+                    }
+                });
+                foreach (var t in tracks)
+                {
+                    var row = XYUIToolkit.Row();
+                    card.Add(row);
+                    var label = XYUIToolkit.Text(t.property + " [" + t.typeTag + "]");
+                    label.tooltip = label.text;
+                    label.style.width = Length.Percent(32);
+                    label.style.maxWidth = 146;
+                    label.style.minWidth = 72;
+                    label.style.flexShrink = 0;
+                    label.style.overflow = Overflow.Hidden;
+                    row.Add(label);
+                    var lane = new VisualElement();
+                    lane.style.height = 19;
+                    lane.style.flexGrow = 1;
+                    lane.style.minWidth = 0;
+                    lane.style.overflow = Overflow.Hidden;
+                    lane.style.backgroundColor = new Color(0.3f, 0.35f, 0.4f, 0.16f);
+                    row.Add(lane);
+                    string val = t.isAnimated ? $"{t.fromVal:F2} → {t.toVal:F2}" : $"= {t.fromVal:F2}";
+                    var bar = new Label(val);
+                    bar.tooltip = $"{t.property}: {val} · {t.startTime:F2}s + {t.duration:F2}s";
+                    bar.style.position = Position.Absolute;
+                    bar.style.left = Length.Percent(100f * Mathf.Clamp01(t.startTime / span));
+                    bar.style.width = Length.Percent(100f * Mathf.Clamp01(t.duration / span));
+                    bar.style.minWidth = 3;
+                    bar.style.height = 17;
+                    bar.style.overflow = Overflow.Hidden;
+                    var color = t.color;
+                    if (t.isConstant)
+                        color = new Color(color.r * .6f, color.g * .6f, color.b * .6f);
+                    bar.style.backgroundColor = color;
+                    bar.style.color = color.grayscale > .57f ? Color.black : Color.white;
+                    lane.Add(bar);
+                }
+            }
+
+            Phase("出现", template.appearConfig);
+            Phase("消失", template.disappearConfig);
+            return card;
+        }
 
         /// <summary>绘制时间轴预览</summary>
         public static void DrawTimelinePreview(MaterialTransparencyAnimationTemplate tpl)

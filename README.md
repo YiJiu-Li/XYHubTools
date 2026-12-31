@@ -149,14 +149,16 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 ### 方法 3: 指定版本安装
 
 ```json
-"com.yzj.xyhubtools": "https://github.com/YiJiu-Li/XYHubTools.git#v2.12.0"
+"com.yzj.xyhubtools": "https://github.com/YiJiu-Li/XYHubTools.git#v2.13.0"
 ```
 
 ## 🚀 快速开始
 
 ### 打开工具面板
 
-在 Unity 菜单栏选择 `XY Tools > 编辑器工具集` 打开工具中心窗口。
+在 Unity 菜单栏选择 `XY Tools > 编辑器工具集`（Alt+E）打开唯一的工具集顶栏入口。在左侧选择工具；通过 Hub 右上角的独立窗口操作可将当前工具弹出，关闭浮窗后收回 Hub（包括 AI 美术工作台）。
+
+项目资源和场景节点的右键入口统一位于 `Assets > XY Tools`、`GameObject > XY Tools`；创建模板与噪声资源位于 `Assets > Create > XY Tools`。
 
 ### 使用材质透明度动画创建器
 
@@ -179,6 +181,7 @@ XY 自有代码使用 MIT；随附 Pipeline 及第三方组件遵循各自许可
 2. 点击 **启动服务**（`127.0.0.1` 上的端口由系统分配）
 3. 点击 **安装 / 更新 MCP（一次性）**
 4. 不需要安装任何 Python 依赖（只用标准库）；本机需有 Python 3.8+
+5. 若要在 Play Mode 自动观察 PoiMgr 及音视频组件，在 MCP Bridge 的 **运行时媒体观察** 中切换 **观察 PoiMgr 与音视频**。此设置仅保留在当前编辑器会话。
 
 #### Pipeline 命令浏览器
 

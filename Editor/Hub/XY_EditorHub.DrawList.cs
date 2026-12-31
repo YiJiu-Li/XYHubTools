@@ -1,261 +1,129 @@
-// XY_EditorHub.DrawList.cs  —— 左侧工具列表绘制
-//
-// 性能优化：
-//   · MatchesFilter 使用 _attrCache 代替每次反射
-//   · DrawToolItem 复用 XY_HubStyles 缓存样式，不再每帧 new GUIStyle
-
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor
 {
     public partial class XY_EditorHub
     {
-        // -- 左侧列表主绘制 ---------------------------------------------------
-        private void DrawList(Rect rect)
-        {
-            EditorGUI.DrawRect(rect, XY_HubStyles.ListBg);
+        private bool _showRecents;
 
-            // 搜索框
-            var newSearch = EditorGUI.TextField(
-                new Rect(rect.x + 8, rect.y + 6, rect.width - 16, SEARCH_H - 8),
-                _searchText,
-                XY_HubStyles.Search
-            );
-            if (newSearch != _searchText)
-            {
-                _searchText = newSearch;
-                Repaint();
-            }
-
-            EditorGUI.DrawRect(
-                new Rect(rect.x, rect.y + SEARCH_H, rect.width, 1),
-                XY_HubStyles.SeparatorLine
-            );
-
-            var scrollRect = new Rect(
-                rect.x,
-                rect.y + SEARCH_H + 2,
-                rect.width,
-                rect.height - SEARCH_H - 2
-            );
-            _navList.Clear();
-            var viewRect = new Rect(0, 0, scrollRect.width - 14, Mathf.Max(CalcListHeight(), 10));
-            _listScroll = GUI.BeginScrollView(scrollRect, _listScroll, viewRect, false, false);
-
-            float y = 0;
-            string filter = _searchText?.Trim().ToLower() ?? "";
-            bool isFilter = !string.IsNullOrEmpty(filter);
-
-            // 收藏区（无搜索时显示）
-            if (!isFilter)
-            {
-                var favTools = _allTools.Where(IsFavorite).ToList();
-                if (favTools.Count > 0)
-                {
-                    y = DrawSectionHeader("★ 收藏", viewRect.width, y);
-                    foreach (var t in favTools)
-                    {
-                        DrawToolItem(new Rect(0, y, viewRect.width, ITEM_H), t);
-                        _navList.Add(t);
-                        y += ITEM_H;
-                    }
-                    EditorGUI.DrawRect(
-                        new Rect(8, y, viewRect.width - 16, 1),
-                        new Color(0.35f, 0.35f, 0.35f, 0.35f)
-                    );
-                    y += 4;
-                }
-
-                // 最近使用区（不重复收藏项）
-                var recentTools = _recents
-                    .Select(k => _allTools.Find(t => t.GetType().FullName == k))
-                    .Where(t => t != null && !IsFavorite(t))
-                    .ToList();
-                if (recentTools.Count > 0)
-                {
-                    y = DrawSectionHeader("⏱ 最近使用", viewRect.width, y);
-                    foreach (var t in recentTools)
-                    {
-                        DrawToolItem(new Rect(0, y, viewRect.width, ITEM_H), t);
-                        _navList.Add(t);
-                        y += ITEM_H;
-                    }
-                    EditorGUI.DrawRect(
-                        new Rect(8, y, viewRect.width - 16, 1),
-                        new Color(0.35f, 0.35f, 0.35f, 0.35f)
-                    );
-                    y += 4;
-                }
-            }
-
-            // 分类列表
-            foreach (var kv in _grouped)
-            {
-                var filtered = isFilter
-                    ? kv.Value.Where(t => MatchesFilter(t, filter)).ToList()
-                    : kv.Value;
-                if (filtered.Count == 0)
-                    continue;
-
-                bool folded = _foldedCats.Contains(kv.Key);
-                bool newFolded = !EditorGUI.Foldout(
-                    new Rect(4, y + 2, viewRect.width - 8, CATEGORY_H - 4),
-                    !folded,
-                    kv.Key,
-                    true,
-                    XY_HubStyles.CategoryHeader
-                );
-
-                if (newFolded && !folded)
-                    _foldedCats.Add(kv.Key);
-                if (!newFolded && folded)
-                    _foldedCats.Remove(kv.Key);
-                y += CATEGORY_H;
-
-                if (!newFolded)
-                    foreach (var tool in filtered)
-                    {
-                        DrawToolItem(new Rect(0, y, viewRect.width, ITEM_H), tool);
-                        _navList.Add(tool);
-                        y += ITEM_H;
-                    }
-            }
-
-            GUI.EndScrollView();
-        }
-
-        // -- 区段标题 ---------------------------------------------------------
-        private static float DrawSectionHeader(string label, float width, float y)
-        {
-            const float h = 18f;
-            EditorGUI.DrawRect(new Rect(0, y, width, h), new Color(0f, 0f, 0f, 0.12f));
-            GUI.Label(new Rect(0, y, width, h), label, XY_HubStyles.SectionLabel);
-            return y + h;
-        }
-
-        // -- 搜索匹配（使用缓存 Attribute，避免热路径反射）--------------------
         private bool MatchesFilter(IXYEditorTool tool, string filter)
         {
-            if (tool.ToolName.ToLower().Contains(filter))
-                return true;
-            if (tool.Description?.ToLower().Contains(filter) == true)
-                return true;
-
-            if (_attrCache.TryGetValue(tool, out var attr) && attr?.Tags != null)
-                foreach (var tag in attr.Tags)
-                    if (tag.ToLower().Contains(filter))
-                        return true;
-
-            return false;
+            bool Match(string value) => value?.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0;
+            return string.IsNullOrEmpty(filter)
+                || Match(tool.ToolName)
+                || Match(tool.Category)
+                || Match(NormalizeCategory(tool.Category))
+                || Match(tool.Description)
+                || (_attrCache.TryGetValue(tool, out var a) && a?.Tags?.Any(Match) == true);
         }
 
-        // -- 工具列表项（Accent Bar + 右键收藏 + 缓存样式）--------------------
-        private void DrawToolItem(Rect rect, IXYEditorTool tool)
+        private static Texture2D ResolveToolIcon(IXYEditorTool tool)
         {
-            bool selected = _activeTool == tool;
-            bool fav = IsFavorite(tool);
-
-            if (
-                GUI.Button(
-                    rect,
-                    GUIContent.none,
-                    selected ? XY_HubStyles.ToolItemSelected : XY_HubStyles.ToolItem
-                )
-            )
-                SelectTool(tool);
-
-            // 左侧蓝色竖条（选中指示条）
-            if (selected)
-                EditorGUI.DrawRect(
-                    new Rect(rect.x, rect.y, ACCENT_W, rect.height),
-                    XY_HubStyles.AccentBar
-                );
-
-            float iconSz = 18f;
-            float iconX = rect.x + (selected ? ACCENT_W + 8f : 12f);
-            var ir = new Rect(iconX, rect.y + (rect.height - iconSz) * 0.5f, iconSz, iconSz);
-
-            if (tool.Icon != null)
-                GUI.DrawTexture(ir, tool.Icon, ScaleMode.ScaleToFit);
-            else
-                EditorGUI.DrawRect(
-                    new Rect(ir.x + 5, ir.y + 5, 8, 8),
-                    selected ? Color.white : XY_HubStyles.AccentBar
-                );
-
-            // 使用缓存样式，不再每帧 new GUIStyle
-            float nameX = ir.xMax + 6;
-            var nameStyle = selected
-                ? XY_HubStyles.ToolItemNameSelected
-                : XY_HubStyles.ToolItemNameNormal;
-            GUI.Label(
-                new Rect(nameX, rect.y, rect.width - nameX - (fav ? 18f : 4f), rect.height),
-                tool.ToolName,
-                nameStyle
-            );
-
-            if (fav)
-                GUI.Label(
-                    new Rect(rect.xMax - 18, rect.y, 16, rect.height),
-                    "★",
-                    XY_HubStyles.StarLabel
-                );
-
-            if (!string.IsNullOrEmpty(tool.Description))
-                GUI.Label(rect, new GUIContent("", tool.Description), GUIStyle.none);
-
-            // 右键菜单：收藏 / 取消收藏
-            if (
-                Event.current.type == EventType.ContextClick
-                && rect.Contains(Event.current.mousePosition)
-            )
-            {
-                var menu = new GenericMenu();
-                menu.AddItem(
-                    new GUIContent(fav ? "取消收藏" : "添加到收藏 ★"),
-                    false,
-                    () => ToggleFavorite(tool)
-                );
-                menu.ShowAsContext();
-                Event.current.Use();
-            }
+            if (tool?.Icon != null) return tool.Icon;
+            string cat = NormalizeCategory(tool?.Category);
+            string name = cat == "AI 与服务" ? "d_UnityEditor.ConsoleWindow"
+                : cat == "美术与资产" ? "d_Material Icon"
+                : cat == "Rokid 专项" ? "d_Prefab Icon"
+                : cat == "关于" ? "d_console.infoicon.sml"
+                : "d_CustomTool";
+            return EditorGUIUtility.FindTexture(name) ?? EditorGUIUtility.FindTexture("d_UnityEditor.InspectorWindow");
         }
 
-        // -- 列表虚高（用于 ScrollView viewRect）-----------------------------
-        private float CalcListHeight()
+        private void RefreshNavigation()
         {
-            string filter = _searchText?.Trim().ToLower() ?? "";
-            bool isFilter = !string.IsNullOrEmpty(filter);
-            float h = 0;
+            if (navigation == null || footer == null) return;
+            navigation.Clear();
+            _navList.Clear();
+            string filter = (_searchText ?? "").Trim();
+            var matches = _allTools.Where(t => MatchesFilter(t, filter)).ToList();
 
-            if (!isFilter)
+            if (filter.Length == 0)
             {
-                int fc = _allTools.Count(IsFavorite);
-                if (fc > 0)
-                    h += 18f + fc * ITEM_H + 5f;
-
-                int rc = _recents
-                    .Select(k => _allTools.Find(t => t.GetType().FullName == k))
-                    .Count(t => t != null && !IsFavorite(t));
-                if (rc > 0)
-                    h += 18f + rc * ITEM_H + 5f;
+                AddGroup("收藏", matches.Where(IsFavorite), null, highlightActive: false, defaultExpanded: true);
+                var recent = _recents.Select(id => matches.Find(t => t.GetType().FullName == id)).Where(t => t != null);
+                AddGroup("最近使用", recent, "__recents__", highlightActive: false, defaultExpanded: _showRecents);
             }
 
             foreach (var kv in _grouped)
+                AddGroup(kv.Key, kv.Value.Where(t => MatchesFilter(t, filter)), kv.Key, highlightActive: true, defaultExpanded: true);
+
+            if (matches.Count == 0)
+                navigation.Add(XYUIToolkit.EmptyState("没有匹配的工具", "试试工具名或分类。"));
+
+            footer.text = filter.Length == 0
+                ? $"共 {_allTools.Count} 个工具  ·  {_grouped.Count} 个分组"
+                : $"搜索到 {matches.Count} / {_allTools.Count} 个工具";
+        }
+
+        private void AddGroup(string title, IEnumerable<IXYEditorTool> entries, string category, bool highlightActive, bool defaultExpanded)
+        {
+            var tools = entries.ToList();
+            if (tools.Count == 0) return;
+            bool searching = !string.IsNullOrWhiteSpace(_searchText);
+            var group = new Foldout { text = $"{title} ({tools.Count})" };
+            group.AddToClassList("xy-nav-group");
+
+            bool expanded = searching
+                || (category == "__recents__" ? _showRecents : category == null ? defaultExpanded : !_foldedCats.Contains(category));
+            group.SetValueWithoutNotify(expanded);
+            group.RegisterValueChangedCallback(e =>
             {
-                var filtered = isFilter
-                    ? kv.Value.Where(t => MatchesFilter(t, filter)).ToList()
-                    : kv.Value;
-                if (filtered.Count == 0)
-                    continue;
-                h += CATEGORY_H;
-                if (!_foldedCats.Contains(kv.Key))
-                    h += filtered.Count * ITEM_H;
+                if (e.target != group) return;
+                if (category == "__recents__")
+                {
+                    _showRecents = e.newValue;
+                }
+                else if (category != null && !searching)
+                {
+                    if (e.newValue) _foldedCats.Remove(category); else _foldedCats.Add(category);
+                    SaveFoldedCats();
+                }
+                RebuildKeyboardList();
+            });
+            navigation.Add(group);
+
+            foreach (var tool in tools)
+            {
+                var row = XYUIToolkit.Element("xy-nav-item");
+                row.userData = tool;
+                row.EnableInClassList("xy-selected", highlightActive && tool == _activeTool);
+
+                var icon = ResolveToolIcon(tool);
+                var image = new Image { image = icon, pickingMode = PickingMode.Ignore, scaleMode = ScaleMode.ScaleToFit };
+                image.AddToClassList("xy-icon");
+                row.Add(image);
+
+                var button = new Button(() => SelectTool(tool)) { text = tool.ToolName, tooltip = tool.Description };
+                button.AddToClassList("xy-nav-button");
+                row.Add(button);
+
+                if (IsFavorite(tool))
+                {
+                    var star = XYUIToolkit.Text("★", "xy-nav-star");
+                    star.pickingMode = PickingMode.Ignore;
+                    row.Add(star);
+                }
+
+                row.AddManipulator(new ContextualMenuManipulator(e =>
+                    e.menu.AppendAction(IsFavorite(tool) ? "取消收藏" : "加入收藏",
+                        _ => { ToggleFavorite(tool); RefreshNavigation(); RefreshContent(); })));
+                group.Add(row);
+                if (expanded && !_navList.Contains(tool)) _navList.Add(tool);
             }
-            return h;
+        }
+
+        private void RebuildKeyboardList()
+        {
+            _navList.Clear();
+            foreach (var child in navigation.contentContainer.Children())
+                if (child is Foldout group && group.value)
+                    foreach (var row in group.contentContainer.Children())
+                        if (row.userData is IXYEditorTool t && !_navList.Contains(t)) _navList.Add(t);
         }
     }
 }

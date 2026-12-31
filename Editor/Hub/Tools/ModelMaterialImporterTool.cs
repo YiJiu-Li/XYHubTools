@@ -7,7 +7,7 @@ namespace Framework.XYEditor.Tools
     /// <summary>
     /// 将 ModelMaterialImporterPanel 接入 XY_EditorHub 的适配器
     /// </summary>
-    public class ModelMaterialImporterTool : XYEditorToolBase<ModelMaterialImporterPanel>
+    public class ModelMaterialImporterTool : XYUIToolkitToolBase<ModelMaterialImporterPanel>
     {
         public override string ToolName => "模型材质导入";
         public override string Category => "模型工具";

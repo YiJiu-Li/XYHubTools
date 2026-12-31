@@ -6,7 +6,7 @@ using UnityEngine;
 namespace Framework.XYEditor.Tools
 {
     [XYTool(order: 1, tags: new[] { "体检", "Audit", "Prefab", "Rokid", "AI", "修复", "规范" })]
-    public sealed class XYProjectAuditTool : XYEditorToolBase<XYProjectAuditPanel>
+    public sealed class XYProjectAuditTool : XYUIToolkitToolBase<XYProjectAuditPanel>
     {
         public override string ToolName => "工程与点位体检";
         public override string Category => "AI";

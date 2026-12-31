@@ -9,10 +9,11 @@ using Framework.XYEditor.Audit;
 using Framework.XYEditor.Bridge;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor.RokidPoi
 {
-    public sealed class PoiWorkbenchPanel : IXYPanel
+    public sealed class PoiWorkbenchPanel : IXYUIToolkitPanel
     {
         private static readonly string[] Tabs = { "点位脚手架", "交付自检 (规范 + 预算)" };
 
@@ -29,7 +30,6 @@ namespace Framework.XYEditor.RokidPoi
         private AuditRunReport _auditReport;
         private AssetBudgetScanResult _budgetReport;
 
-        private Vector2 _scroll;
         private string _status = "";
         private bool _statusIsError;
         private readonly Action _repaint;
@@ -57,170 +57,153 @@ namespace Framework.XYEditor.RokidPoi
             }
         }
 
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            GUILayout.Space(8);
-            EditorGUILayout.LabelField("Rokid 点位工作台", XYEditorStyles.HeaderTitle);
-            GUILayout.Space(4);
-            _tab = GUILayout.Toolbar(_tab, Tabs, GUILayout.Height(26));
-            GUILayout.Space(6);
-
-            if (!string.IsNullOrEmpty(_status))
-                EditorGUILayout.HelpBox(_status, _statusIsError ? MessageType.Error : MessageType.Info);
-
-            _scroll = EditorGUILayout.BeginScrollView(_scroll);
-            if (_tab == 0) DrawScaffoldTab();
-            else DrawInspectTab();
-            EditorGUILayout.EndScrollView();
+            var page = new VisualElement();
+            page.style.flexGrow = 1;
+            var status = new VisualElement();
+            var body = new ScrollView();
+            void Status()
+            {
+                status.Clear();
+                if (!string.IsNullOrEmpty(_status))
+                    status.Add(XYUIToolkit.HelpBox(_status, _statusIsError ? HelpBoxMessageType.Error : HelpBoxMessageType.Info));
+            }
+            void Render()
+            {
+                Status();
+                body.Clear();
+                body.scrollOffset = Vector2.zero;
+                if (_tab == 0) BuildScaffold(body, Status);
+                else BuildInspection(body, Status);
+            }
+            page.Add(XYUIToolkit.TabBar(Tabs, _tab, i => { _tab = i; Render(); }));
+            page.Add(status);
+            page.Add(body);
+            Render();
+            return page;
         }
 
-        private void DrawScaffoldTab()
+        private void BuildScaffold(VisualElement body, Action updateStatus)
         {
-            EditorGUILayout.HelpBox(
-                "一键生成标准点位目录闭包：预建不含业务脚本的交付 Prefab 节点层级，以及带受控会话与 Android 宏保护的运行时挂载入口脚本骨架。",
-                MessageType.Info
-            );
-
-            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+            var card = XYUIToolkit.Card("点位脚手架");
+            body.Add(card);
+            card.Add(XYUIToolkit.HelpBox("一键生成标准点位目录闭包：预建不含业务脚本的交付 Prefab 节点层级，以及带受控会话与 Android 宏保护的运行时挂载入口脚本骨架。"));
+            var preview = XYUIToolkit.Text("");
+            string Target() => (_modulesRoot ?? "Assets/Modules").TrimEnd('/') + "/" + SanitizeIdent(_poiIdent);
+            var create = XYUIToolkit.PrimaryButton("一键创建点位骨架", () => {
+                CreatePoiScaffold(Target(), SanitizeIdent(_poiIdent)); updateStatus();
+            });
+            void UpdatePreview()
             {
-                _modulesRoot = EditorGUILayout.TextField("点位根目录", _modulesRoot);
-                _poiIdent = EditorGUILayout.TextField("点位标识 (Ident)", _poiIdent);
-                _namespacePrefix = EditorGUILayout.TextField("命名空间前缀", _namespacePrefix);
-                _createPrefab = EditorGUILayout.Toggle("生成预建交付 Prefab", _createPrefab);
-                _createEntryScript = EditorGUILayout.Toggle("生成运行时入口脚本", _createEntryScript);
-
-                string safeIdent = SanitizeIdent(_poiIdent);
-                string previewDir = (_modulesRoot ?? "Assets/Modules").TrimEnd('/') + "/" + safeIdent;
-                EditorGUILayout.LabelField("将生成目录：" + previewDir, EditorStyles.miniLabel);
-
-                GUILayout.Space(6);
-                using (new EditorGUI.DisabledScope(string.IsNullOrWhiteSpace(safeIdent)))
-                {
-                    if (GUILayout.Button("一键创建点位骨架", GUILayout.Height(30)))
-                        CreatePoiScaffold(previewDir, safeIdent);
-                }
+                preview.text = "将生成目录：" + Target();
+                create.SetEnabled(!string.IsNullOrWhiteSpace(SanitizeIdent(_poiIdent)));
             }
+            card.Add(RokidFields.Input("点位根目录", _modulesRoot, v => { _modulesRoot = v; UpdatePreview(); }));
+            card.Add(RokidFields.Input("点位标识 (Ident)", _poiIdent, v => { _poiIdent = v; UpdatePreview(); }));
+            card.Add(RokidFields.Input("命名空间前缀", _namespacePrefix, v => _namespacePrefix = v));
+            card.Add(RokidFields.Check("生成预建交付 Prefab", _createPrefab, v => _createPrefab = v));
+            card.Add(RokidFields.Check("生成运行时入口脚本", _createEntryScript, v => _createEntryScript = v));
+            card.Add(preview);
+            card.Add(create);
+            UpdatePreview();
         }
 
-        private void DrawInspectTab()
+        private void BuildInspection(VisualElement body, Action updateStatus)
         {
-            string previous = _inspectModulePath;
-            EditorGUILayout.HelpBox(
-                "对指定点位目录同时运行：Rokid 规范体检（丢失脚本/业务脚本误挂/跨点位引用/Android 宏保护）+ 资产预算扫描（超标贴图/视频/模型材质）。",
-                MessageType.Info
-            );
-
-            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+            var card = XYUIToolkit.Card("交付自检");
+            body.Add(card);
+            card.Add(XYUIToolkit.HelpBox("对指定点位目录同时运行 Rokid 规范体检（丢失脚本、业务脚本误挂、跨点位引用、Android 宏保护）和资产预算扫描（超标贴图、视频、模型材质）。"));
+            var picker = new VisualElement();
+            card.Add(picker);
+            var results = new VisualElement();
+            var copy = XYUIToolkit.SecondaryButton("复制自检报告", () => { CopyDeliveryReport(); updateStatus(); });
+            var ai = XYUIToolkit.SecondaryButton("复制 AI 修复上下文", () => {
+                EditorGUIUtility.systemCopyBuffer = XYAuditRuleEvaluator.BuildAiRepairContext(_auditReport);
+                _status = "已复制 AI 修复上下文到剪贴板。"; _statusIsError = false; updateStatus();
+            });
+            void UpdateReports()
             {
-                if (_discoveredModules.Count > 0)
-                {
-                    using (new EditorGUILayout.HorizontalScope())
-                    {
-                        int next = EditorGUILayout.Popup("已发现点位", Mathf.Max(0, _selectedModuleIdx), _discoveredModules.ToArray());
-                        if (next != _selectedModuleIdx)
-                        {
-                            _selectedModuleIdx = next;
-                            _inspectModulePath = _discoveredModules[_selectedModuleIdx];
-                        }
-                        if (GUILayout.Button("刷新", GUILayout.Width(52)))
-                            RefreshModules();
-                    }
-                }
-
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    _inspectModulePath = EditorGUILayout.TextField("目标点位目录", _inspectModulePath);
-                    if (GUILayout.Button("用当前选中", GUILayout.Width(86)))
-                    {
-                        var obj = Selection.activeObject;
-                        if (obj != null)
-                        {
-                            string p = AssetDatabase.GetAssetPath(obj);
-                            if (!string.IsNullOrEmpty(p))
-                                _inspectModulePath = AssetDatabase.IsValidFolder(p) ? p : (Path.GetDirectoryName(p)?.Replace('\\', '/') ?? p);
-                        }
-                    }
-                }
-
-                if (previous != _inspectModulePath || (_auditReport != null &&
-                    _auditReport.ModuleFilter != _inspectModulePath.Trim().TrimEnd('/')))
-                {
-                    _auditReport = null;
-                    _budgetReport = null;
-                    _status = "";
-                }
-                GUILayout.Space(4);
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    if (GUILayout.Button("运行交付自检", GUILayout.Height(28)))
-                        RunDeliveryInspection();
-
-                    using (new EditorGUI.DisabledScope(_auditReport == null && _budgetReport == null))
-                    {
-                        if (GUILayout.Button("复制自检报告", GUILayout.Height(28), GUILayout.Width(120)))
-                            CopyDeliveryReport();
-                    }
-                    using (new EditorGUI.DisabledScope(_auditReport == null || _auditReport.Findings.Count == 0))
-                    {
-                        if (GUILayout.Button("复制 AI 修复上下文", GUILayout.Height(28), GUILayout.Width(145)))
-                        {
-                            EditorGUIUtility.systemCopyBuffer = XYAuditRuleEvaluator.BuildAiRepairContext(_auditReport);
-                            _status = "已复制 AI 修复上下文到剪贴板。";
-                            _statusIsError = false;
-                        }
-                    }
-                }
+                copy.SetEnabled(_auditReport != null || _budgetReport != null);
+                ai.SetEnabled(_auditReport != null && _auditReport.Findings.Count > 0);
+                results.Clear();
+                BuildResults(results);
+                updateStatus();
             }
+            var path = new TextField("目标点位目录");
+            path.AddToClassList("xy-input");
+            path.SetValueWithoutNotify(_inspectModulePath);
+            void SetPath(string value)
+            {
+                if (_inspectModulePath != value)
+                {
+                    _inspectModulePath = value; _auditReport = null; _budgetReport = null; _status = "";
+                    UpdateReports();
+                }
+                path.SetValueWithoutNotify(value);
+            }
+            path.RegisterValueChangedCallback(e => SetPath(e.newValue));
+            void UpdatePicker()
+            {
+                picker.Clear();
+                if (_discoveredModules.Count == 0) return;
+                var field = new DropdownField("已发现点位", _discoveredModules, Mathf.Clamp(_selectedModuleIdx, 0, _discoveredModules.Count - 1));
+                field.RegisterValueChangedCallback(e => { _selectedModuleIdx = field.index; SetPath(e.newValue); });
+                picker.Add(field);
+            }
+            UpdatePicker();
+            card.Add(XYUIToolkit.MiniButton("刷新点位列表", () => {
+                string previous = _inspectModulePath;
+                RefreshModules();
+                string next = _inspectModulePath;
+                _inspectModulePath = previous;
+                SetPath(next); UpdatePicker();
+            }));
+            card.Add(path);
+            var actions = RokidFields.Actions();
+            actions.Add(XYUIToolkit.SecondaryButton("用当前选中", () => {
+                string p = Selection.activeObject ? AssetDatabase.GetAssetPath(Selection.activeObject) : null;
+                if (!string.IsNullOrEmpty(p))
+                    SetPath(AssetDatabase.IsValidFolder(p) ? p : Path.GetDirectoryName(p)?.Replace('\\', '/') ?? p);
+            }));
+            actions.Add(XYUIToolkit.PrimaryButton("运行交付自检", () => { RunDeliveryInspection(); UpdateReports(); }));
+            actions.Add(copy); actions.Add(ai);
+            card.Add(actions); body.Add(results);
+            if (_auditReport != null && _auditReport.ModuleFilter != (_inspectModulePath ?? "").Trim().TrimEnd('/'))
+            { _auditReport = null; _budgetReport = null; _status = ""; }
+            UpdateReports();
+        }
 
+        private void BuildResults(VisualElement results)
+        {
+            void Finding(VisualElement group, string tag, string variant, string title, string path, string details)
+            {
+                var item = XYUIToolkit.Card();
+                item.Add(XYUIToolkit.StatusBadge(tag, variant));
+                item.Add(XYUIToolkit.SectionHeader(title));
+                item.Add(XYUIToolkit.Text(path + (string.IsNullOrEmpty(details) ? "" : "\n" + details)));
+                item.Add(XYUIToolkit.MiniButton("定位", () => PingAsset(path)));
+                group.Add(item);
+            }
             if (_auditReport != null)
             {
-                GUILayout.Space(6);
-                EditorGUILayout.LabelField($"Rokid 规范体检：命中 {_auditReport.Findings.Count} 项（检查对象/脚本 {_auditReport.TargetCount}）", EditorStyles.boldLabel);
+                var audit = XYUIToolkit.Card($"Rokid 规范体检：命中 {_auditReport.Findings.Count} 项（检查对象/脚本 {_auditReport.TargetCount}）");
+                results.Add(audit);
                 if (!_auditReport.Complete)
-                    EditorGUILayout.HelpBox("检查未完成 " + string.Join("\n", _auditReport.Warnings), MessageType.Warning);
+                    audit.Add(XYUIToolkit.HelpBox("检查未完成 " + string.Join("\n", _auditReport.Warnings), HelpBoxMessageType.Warning));
                 if (_auditReport.Complete && _auditReport.Findings.Count == 0)
-                    EditorGUILayout.HelpBox("规范检查全部通过（无丢失脚本、业务脚本误挂、跨点位引用或宏保护问题）。", MessageType.Info);
-                else
-                {
-                    foreach (var f in _auditReport.Findings)
-                    {
-                        using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
-                        {
-                            using (new EditorGUILayout.HorizontalScope())
-                            {
-                                string tag = f.Severity == "error" ? "[ERROR]" : "[WARN]";
-                                EditorGUILayout.LabelField($"{tag} {f.Title}", EditorStyles.boldLabel);
-                                if (GUILayout.Button("定位", GUILayout.Width(48)))
-                                    PingAsset(f.TargetPath);
-                            }
-                            EditorGUILayout.LabelField(f.TargetPath + (string.IsNullOrEmpty(f.EvidenceText) ? "" : " | " + f.EvidenceText), EditorStyles.wordWrappedMiniLabel);
-                        }
-                    }
-                }
+                    audit.Add(XYUIToolkit.HelpBox("规范检查全部通过。"));
+                foreach (var f in _auditReport.Findings)
+                    Finding(audit, f.Severity == "error" ? "ERROR" : "WARN", f.Severity == "error" ? "error" : "warning", f.Title, f.TargetPath, f.EvidenceText);
             }
-
             if (_budgetReport != null)
             {
-                GUILayout.Space(6);
-                EditorGUILayout.LabelField($"资产预算检查：超标 {_budgetReport.Issues.Count} 项（合计 {AssetBudgetScanner.FormatBytes(_budgetReport.TotalOverBudgetBytes)}）", EditorStyles.boldLabel);
+                var budget = XYUIToolkit.Card($"资产预算检查：超标 {_budgetReport.Issues.Count} 项（合计 {AssetBudgetScanner.FormatBytes(_budgetReport.TotalOverBudgetBytes)}）");
+                results.Add(budget);
                 if (_budgetReport.Issues.Count == 0)
-                    EditorGUILayout.HelpBox("点位内贴图、视频及模型材质均符合预算阈值。", MessageType.Info);
-                else
-                {
-                    foreach (var issue in _budgetReport.Issues)
-                    {
-                        using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
-                        {
-                            using (new EditorGUILayout.HorizontalScope())
-                            {
-                                EditorGUILayout.LabelField($"[{issue.Kind}] {Path.GetFileName(issue.AssetPath)}", EditorStyles.boldLabel);
-                                if (GUILayout.Button("定位", GUILayout.Width(48)))
-                                    PingAsset(issue.AssetPath);
-                            }
-                            EditorGUILayout.LabelField($"{issue.AssetPath}\n{issue.Summary}", EditorStyles.wordWrappedMiniLabel);
-                        }
-                    }
-                }
+                    budget.Add(XYUIToolkit.HelpBox("点位内贴图、视频及模型材质均符合预算阈值。"));
+                foreach (var issue in _budgetReport.Issues)
+                    Finding(budget, issue.Kind.ToString(), "warning", Path.GetFileName(issue.AssetPath), issue.AssetPath, issue.Summary);
             }
         }
 

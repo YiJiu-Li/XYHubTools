@@ -11,12 +11,11 @@ namespace Framework.XYEditor.Bridge
     [InitializeOnLoad]
     internal static class XYTraceMedia
     {
-        const string Menu = "XY Tools/Bridge/观察 PoiMgr 与音视频";
         const string Key = "XY.Bridge.Trace.PoiMgr";
         static readonly List<Root> Roots = new List<Root>();
         static Type[] managerTypes;
         static double nextDiscovery, nextSample;
-        static bool Auto => SessionState.GetBool(Key, false);
+        internal static bool ObserverEnabled => SessionState.GetBool(Key, false);
 
         static XYTraceMedia()
         {
@@ -29,24 +28,22 @@ namespace Framework.XYEditor.Bridge
             AssemblyReloadEvents.beforeAssemblyReload += Clear;
         }
 
-        [MenuItem(Menu)]
-        static void Toggle()
+        // The Hub toggle is the only UI entry; keep the existing session preference and lifecycle.
+        internal static void SetObserverEnabled(bool enabled)
         {
-            SessionState.SetBool(Key, !Auto);
-            if (!Auto) RemoveWhere(r => r.Passive, "observerDisabled");
+            if (enabled == ObserverEnabled) return;
+            SessionState.SetBool(Key, enabled);
+            if (!enabled) RemoveWhere(r => r.Passive, "observerDisabled");
             nextDiscovery = 0;
         }
 
-        [MenuItem(Menu, true)]
-        static bool MenuState() { UnityEditor.Menu.SetChecked(Menu, Auto); return true; }
-
         internal static void Describe(XYTraceProbe.Page page)
         {
-            page.poiObserverEnabled = Auto;
+            page.poiObserverEnabled = ObserverEnabled;
             page.mediaRoots = Roots.Count;
             page.avProAvailable = XYTraceAvPro.Available;
             page.avProListeners = Roots.Sum(r => r.AvPro.Attached);
-            if (Auto || Roots.Count != 0 || page.events.Any(e => e.kind == "observed"))
+            if (ObserverEnabled || Roots.Count != 0 || page.events.Any(e => e.kind == "observed"))
                 page.coverage = "explicit probes and observed components only; manager and audio samples can miss transitions; no inferred business callbacks";
         }
 
@@ -89,7 +86,7 @@ namespace Framework.XYEditor.Bridge
             if (discover)
             {
                 nextDiscovery = now + 0.5;
-                if (Auto) DiscoverManagers();
+                if (ObserverEnabled) DiscoverManagers();
             }
             foreach (var root in Roots)
             {

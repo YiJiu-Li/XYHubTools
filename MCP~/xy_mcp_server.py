@@ -1077,6 +1077,7 @@ ADVANCED_MESSAGES = {
     "unity_trace": "trace_read",
     "unity_asset_preview": "asset_preview",
     "unity_frame_debugger": "frame_debugger",
+    "unity_art_workbench": "art_workbench",
 }
 
 
@@ -1462,6 +1463,36 @@ ALL_TOOLS.extend([
             "op": {"type": "string", "enum": ["status", "enable", "disable", "events", "details", "summary"]},
             "offset": {"type": "integer"}, "limit": {"type": "integer"},
             "index": {"type": "integer"}, "keepEnabled": {"type": "boolean", "description": "summary 后保留捕获"}
+        }, "required": ["op"]}
+    },
+    {
+        "name": "unity_art_workbench",
+        "description": "XY AI 美术工作台操作（均支持 Unity Undo）：材质检视/调参/独立克隆、UI 创建与检视、场景灯光相机调节、Timeline 检视与片段编排、美术素材目录扫描。",
+        "inputSchema": {"type": "object", "properties": {
+            "op": {"type": "string", "enum": [
+                "material_inspect", "material_set", "material_clone",
+                "ui_inspect", "ui_create", "scene_light_camera",
+                "timeline_inspect", "timeline_add_clip", "timeline_set_clip",
+                "catalog_scan"
+            ]},
+            "target": {"type": "string", "description": "场景对象名或层级路径"},
+            "path": {"type": "string", "description": "Assets/ 下的材质、动画、音频或素材目录路径"},
+            "slot": {"type": "integer", "description": "Renderer 材质槽索引，默认 0"},
+            "property": {"type": "string", "description": "材质属性名（如 _BaseColor/_Metallic/_Smoothness/_EmissionColor/_Transparency）"},
+            "propertyType": {"type": "string", "enum": ["color", "float", "tiling", "offset", "emission_enable"]},
+            "value": {"type": "string", "description": "材质属性值（颜色用 #RRGGBBAA 或 r,g,b,a；数值用字符串；平铺用 x,y）"},
+            "kind": {"type": "string", "description": "ui_create(Panel/Image/Text/Button/HorizontalGroup/VerticalGroup) 或 timeline_add_clip(animation/ui_fade/material_fade/visibility/audio)"},
+            "name": {"type": "string", "description": "创建的 UI 节点名"},
+            "parent": {"type": "string", "description": "父 UI 节点名"},
+            "anchor": {"type": "string", "description": "UI 锚点（center/stretch/top/bottom/top-left/top-right/bottom-left/bottom-right）"},
+            "x": {"type": "number"}, "y": {"type": "number"},
+            "width": {"type": "number"}, "height": {"type": "number"},
+            "color": {"type": "string"}, "text": {"type": "string"}, "textColor": {"type": "string"},
+            "fontSize": {"type": "number"}, "spacing": {"type": "number"}, "alpha": {"type": "number"},
+            "fov": {"type": "number"}, "intensity": {"type": "number"},
+            "row": {"type": "integer", "description": "timeline_set_clip 目标片段行号（1起）"},
+            "start": {"type": "number", "description": "Timeline 片段起始秒"},
+            "duration": {"type": "number", "description": "Timeline 片段时长秒"}
         }, "required": ["op"]}
     }
 ])
@@ -5411,6 +5442,7 @@ TOOL_GROUPS = {
         "unity_set_property",
     ],
     "shader": ["unity_shadergraph"],
+    "art": ["unity_art_workbench"],
     "inspect": ["unity_physics", "unity_profiler", "unity_asset_preview", "unity_frame_debugger"],
     "events": [  # 事件订阅 & 截屏 — 6 tools
         "unity_trace",
@@ -5456,6 +5488,7 @@ TOOL_PRESETS = {
         "unity_get_console_logs",
         "unity_clear_console",
         "unity_shadergraph",
+        "unity_art_workbench",
         "unity_get_scene_graph",
         "unity_get_component",
         "unity_set_property",
@@ -5463,6 +5496,21 @@ TOOL_PRESETS = {
         "unity_screenshot_to_file",
         "unity_asset_preview",
         "unity_frame_debugger",
+    ],
+    "art": [
+        "unity_editor_snapshot",
+        "unity_ping",
+        "unity_status",
+        "unity_list_projects",
+        "unity_use_project",
+        "unity_art_workbench",
+        "unity_shadergraph",
+        "unity_get_scene_graph",
+        "unity_get_component",
+        "unity_set_property",
+        "unity_find_assets",
+        "unity_asset_preview",
+        "unity_screenshot_to_file",
     ],
 }
 

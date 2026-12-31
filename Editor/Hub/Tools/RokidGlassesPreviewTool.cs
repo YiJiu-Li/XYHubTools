@@ -1,11 +1,12 @@
 using UnityEditor;
 using UnityEngine;
 using XY.EditorTools;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor.Tools
 {
     [XYTool(tags: new[] { "Rokid", "眼镜", "视野", "预览" })]
-    public sealed class RokidGlassesPreviewTool : IXYEditorTool
+    public sealed class RokidGlassesPreviewTool : IXYUIToolkitTool
     {
         public string ToolName => "眼镜画面模拟";
         public string Category => "Rokid";
@@ -16,19 +17,35 @@ namespace Framework.XYEditor.Tools
         public void OnEnable() { }
         public void OnDisable() { }
 
-        public void OnGUI(Rect rect)
+
+        public void OnGUI(Rect rect) { }
+
+        public VisualElement CreateGUI()
         {
-            GUILayout.BeginArea(rect);
-            EditorGUILayout.LabelField(ToolName, EditorStyles.boldLabel);
-            EditorGUILayout.HelpBox(Description, MessageType.Info);
-            if (!RokidGlassesPreview.Supported)
-                EditorGUILayout.HelpBox("当前 Unity 版本无法读取 Game 视图画面范围。", MessageType.Warning);
-            using (new EditorGUI.DisabledScope(!RokidGlassesPreview.Supported))
+            var root = new ScrollView();
+            var card = XYUIToolkit.Card("Game 视图预览");
+            root.Add(card);
+            card.Add(XYUIToolkit.Text(Description));
+            var status = XYUIToolkit.StatusBadge("");
+            card.Add(status);
+            var warning = XYUIToolkit.HelpBox("当前 Unity 版本无法读取 Game 视图画面范围。", HelpBoxMessageType.Warning);
+            card.Add(warning);
+            var toggle = XYUIToolkit.PrimaryButton("", () => RokidGlassesPreview.SetEnabled(!RokidGlassesPreview.Enabled));
+            card.Add(toggle);
+            void Sync()
             {
-                if (GUILayout.Button(RokidGlassesPreview.Enabled ? "关闭 Game 视图预览" : "开启 Game 视图预览"))
-                    RokidGlassesPreview.SetEnabled(!RokidGlassesPreview.Enabled);
+                bool available = RokidGlassesPreview.Supported;
+                bool active = RokidGlassesPreview.Enabled;
+                status.text = !available ? "不可用" : active ? "预览已开启" : "预览已关闭";
+                status.EnableInClassList("xy-success", available && active);
+                warning.style.display = available ? DisplayStyle.None : DisplayStyle.Flex;
+                toggle.text = active ? "关闭 Game 视图预览" : "开启 Game 视图预览";
+                toggle.SetEnabled(available);
             }
-            GUILayout.EndArea();
+            Sync();
+            toggle.clicked += Sync;
+            root.schedule.Execute(Sync).Every(500);
+            return root;
         }
     }
 }

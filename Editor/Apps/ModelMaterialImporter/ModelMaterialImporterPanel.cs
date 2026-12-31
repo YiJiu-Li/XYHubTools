@@ -1,3 +1,4 @@
+using UnityEngine.UIElements;
 using System;
 using System.IO;
 using Framework.XYEditor;
@@ -6,14 +7,13 @@ using UnityEngine;
 using YZJ;
 
 /// <summary>
-/// 模型材质导入面板 —— 独立渲染逻辑，可嵌入任意 GUILayout.BeginArea 区域，
+/// 模型材质导入面板：Hub 与独立窗共享同一原生 UI Toolkit 界面，
 /// 也可由 ModelMaterialImporterWindow 作为独立窗口使用。
 /// </summary>
-public class ModelMaterialImporterPanel : IXYPanel
+public class ModelMaterialImporterPanel : IXYUIToolkitPanel
 {
     // ── 状态 ──────────────────────────────────────────────────────────────
     private ShaderMaterialTemplate _currentTemplate;
-    private Vector2 _scroll;
 
     // ── 重绘回调 ──────────────────────────────────────────────────────────
     private readonly Action _repaint;
@@ -36,137 +36,62 @@ public class ModelMaterialImporterPanel : IXYPanel
     /// <summary>停用时调用</summary>
     public void Cleanup() { }
 
-    /// <summary>
-    /// 主绘制方法：在调用前需已进入 GUILayout/EditorGUILayout 上下文。
-    /// </summary>
-    /// <param name="containerWidth">当前容器可用宽度（px）</param>
-    public void Draw(float containerWidth)
+    public VisualElement CreateGUI()
     {
-        _scroll = EditorGUILayout.BeginScrollView(_scroll);
-
-        EditorGUILayout.Space(10);
-        EditorGUILayout.LabelField("模型材质处理设置", EditorStyles.boldLabel);
-        EditorGUILayout.Space(10);
-
-        DrawTemplateSettings();
-
-        EditorGUILayout.Space(20);
-
-        DrawUsageGuide();
-
-        EditorGUILayout.EndScrollView();
-
-        XYEditorGUI.DrawFooter(
-            "作者: 依旧 | GitHub: https://github.com/YiJiu-Li",
-            "https://github.com/YiJiu-Li"
-        );
-        EditorGUILayout.Space(10);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    //  绘制子区域
-    // ═══════════════════════════════════════════════════════════════════════
-
-    private void DrawTemplateSettings()
-    {
-        XYEditorGUI.DrawSection(
-            "Shader模板",
-            () =>
+        var page = MediaForm.Page();
+        var card = MediaForm.Card(page, "Shader 模板");
+        var details = new VisualElement();
+        UnityEditor.UIElements.ObjectField field = null;
+        field = XYUIToolkit.CreateObjectField<ShaderMaterialTemplate>("当前模板", _currentTemplate, v =>
+        {
+            _currentTemplate = v;
+            ModelMaterialImporterSettings.SetCurrentTemplate(v);
+            UpdateDetails();
+        });
+        card.Add(field);
+        card.Add(details);
+        int revision = -1;
+        void UpdateDetails()
+        {
+            details.Clear();
+            field.SetValueWithoutNotify(_currentTemplate);
+            revision = _currentTemplate ? EditorUtility.GetDirtyCount(_currentTemplate) : -1;
+            if (!_currentTemplate)
             {
-                EditorGUI.BeginChangeCheck();
-                _currentTemplate = (ShaderMaterialTemplate)
-                    EditorGUILayout.ObjectField(
-                        "当前模板",
-                        _currentTemplate,
-                        typeof(ShaderMaterialTemplate),
-                        false
-                    );
-                if (EditorGUI.EndChangeCheck())
-                {
-                    ModelMaterialImporterSettings.SetCurrentTemplate(_currentTemplate);
-                }
-
-                if (_currentTemplate != null)
-                {
-                    EditorGUILayout.LabelField("模板名称:", _currentTemplate.templateName);
-                    var shader = YZJ.ModelMaterialImporter.TemplateShader(_currentTemplate);
-                    EditorGUILayout.LabelField(
-                        "目标Shader:",
-                        shader != null
-                            ? shader.name
-                            : "未设置"
-                    );
-                    EditorGUILayout.LabelField(
-                        "贴图映射数:",
-                        _currentTemplate.texturePropertyMappings.Count.ToString()
-                    );
-                    EditorGUILayout.LabelField(
-                        "默认参数数:",
-                        _currentTemplate.floatParameters.Count.ToString()
-                    );
-
-                    if (!shader) EditorGUILayout.HelpBox("缺少目标 Shader，请先关联正确的 Shader。", MessageType.Warning);
-                    EditorGUILayout.Space(5);
-                    if (GUILayout.Button("编辑模板", GUILayout.Height(25)))
-                    {
-                        Selection.activeObject = _currentTemplate;
-                    }
-                }
-                else
-                {
-                    EditorGUILayout.HelpBox(
-                        "请选择一个Shader模板，或创建新模板。",
-                        MessageType.Warning
-                    );
-                }
-
-                EditorGUILayout.Space(5);
-                EditorGUILayout.BeginHorizontal();
-                if (GUILayout.Button("创建URP/Lit模板", GUILayout.Height(25)))
-                {
-                    CreateAndSaveTemplate(
-                        ShaderMaterialTemplate.CreateURPLitTemplate(),
-                        "URPLit_Template"
-                    );
-                }
-                using (new EditorGUI.DisabledScope(!Shader.Find("Shader Graphs/PBR_SG")))
-                if (GUILayout.Button("创建PBR_SG模板", GUILayout.Height(25)))
-                {
-                    CreateAndSaveTemplate(
-                        ShaderMaterialTemplate.CreatePBRSGTemplate(),
-                        "PBRSG_Template"
-                    );
-                }
-                EditorGUILayout.EndHorizontal();
+                MediaForm.Help(details, "请选择或创建 Shader 模板。");
+                return;
             }
-        );
-    }
 
-    private void DrawUsageGuide()
-    {
-        XYEditorGUI.DrawSection(
-            "使用说明",
-            () =>
-            {
-                EditorGUILayout.HelpBox(
-                    "目录结构：\n"
-                        + "├── Model.fbx\n"
-                        + "├── Materials/  (材质输出目录)\n"
-                        + "└── Texture/    (贴图搜索目录)\n\n"
-                        + "模板配置说明：\n"
-                        + "1. 创建或选择一个Shader模板\n"
-                        + "2. 在模板中配置贴图属性映射\n"
-                        + "3. 配置默认Float/Color参数和Keyword\n"
-                        + "4. 右键模型 → XY Hub Tools → Model Material Importer → 处理模型材质",
-                    MessageType.None
-                );
-            }
-        );
-    }
+            var shader = YZJ.ModelMaterialImporter.TemplateShader(_currentTemplate);
+            MediaForm.Note(details, $"{_currentTemplate.templateName} · {(shader ? shader.name : "缺少目标 Shader")}");
+            MediaForm.Note(details, $"贴图映射 {_currentTemplate.texturePropertyMappings?.Count ?? 0} 项 · 默认参数 {_currentTemplate.floatParameters?.Count ?? 0} 项");
+            if (!shader)
+                MediaForm.Help(details, "请关联有效的目标 Shader。", HelpBoxMessageType.Warning);
+            MediaForm.Button(details, "在 Inspector 编辑模板", () => Selection.activeObject = _currentTemplate);
+        }
 
-    // ═══════════════════════════════════════════════════════════════════════
-    //  业务逻辑
-    // ═══════════════════════════════════════════════════════════════════════
+        UpdateDetails();
+        page.schedule.Execute(() =>
+        {
+            if ((_currentTemplate ? EditorUtility.GetDirtyCount(_currentTemplate) : -1) != revision)
+                UpdateDetails();
+        }).Every(400);
+        var row = MediaForm.Row(card);
+        MediaForm.Button(row, "创建 URP/Lit 模板", () =>
+        {
+            CreateAndSaveTemplate(ShaderMaterialTemplate.CreateURPLitTemplate(), "URPLit_Template");
+            UpdateDetails();
+        }, true);
+        MediaForm.Button(row, "创建 PBR_SG 模板", () =>
+        {
+            CreateAndSaveTemplate(ShaderMaterialTemplate.CreatePBRSGTemplate(), "PBRSG_Template");
+            UpdateDetails();
+        }).SetEnabled(Shader.Find("Shader Graphs/PBR_SG") != null);
+        var guide = MediaForm.Card(page, "使用说明");
+        MediaForm.Note(guide, "在模型同级放置 Texture/ 作为贴图目录，Materials/ 用作输出。配置模板的贴图属性、Float/Color 和 Keyword 后，右键模型 → XY Hub Tools → Model Material Importer → 处理模型材质。");
+        MediaForm.Footer(page);
+        return page;
+    }
 
     private void CreateAndSaveTemplate(ShaderMaterialTemplate template, string defaultName)
     {

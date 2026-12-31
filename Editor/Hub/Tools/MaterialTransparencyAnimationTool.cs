@@ -9,7 +9,7 @@ namespace Framework.XYEditor.Tools
     /// 将 MaterialTransparencyAnimationPanel 接入 XY_EditorHub 的适配器
     /// </summary>
     public class MaterialTransparencyAnimationTool
-        : XYEditorToolBase<MaterialTransparencyAnimationPanel>
+        : XYUIToolkitToolBase<MaterialTransparencyAnimationPanel>
     {
         public override string ToolName => "动画模板工具";
         public override string Category => "动画工具";

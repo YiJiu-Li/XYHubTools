@@ -1,3 +1,4 @@
+using UnityEngine.UIElements;
 using System;
 using System.Collections.Generic;
 using Framework.XYEditor;
@@ -12,7 +13,7 @@ namespace YZJ
     /// 动画模板工具面板 —— 精简版，仅控制模板加载与动画创建。
     /// 所有动画参数（Shader 属性名、出现/消失配置等）均在模板 ScriptableObject 上编辑。
     /// </summary>
-    public class MaterialTransparencyAnimationPanel : IXYPanel
+    public class MaterialTransparencyAnimationPanel : IXYUIToolkitPanel
     {
         // ── 模板 ──────────────────────────────────────────────────────────────
         private MaterialTransparencyAnimationTemplate _currentTemplate;
@@ -23,9 +24,6 @@ namespace YZJ
         // ── 材质设置 ──────────────────────────────────────────────────────────
         private bool _animateAllMaterials = true;
         private int _specificMaterialIndex = 0;
-
-        // ── 滚动位置 ──────────────────────────────────────────────────────────
-        private Vector2 _scrollPosition;
 
         // ── 重绘回调 ──────────────────────────────────────────────────────────
         private readonly Action _repaint;
@@ -49,69 +47,155 @@ namespace YZJ
             EditorPrefs.SetInt("MatTransAnim_MatIndex", _specificMaterialIndex);
         }
 
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            _scrollPosition = EditorGUILayout.BeginScrollView(_scrollPosition);
-
-            DrawHeader();
-            DrawTemplateSection();
-            DrawSavePathSection();
-            DrawMaterialSettings();
-            DrawCreateButtons();
-
-            EditorGUILayout.EndScrollView();
-
-            XYEditorGUI.DrawFooter(
-                "作者: 依旧 | GitHub: https://github.com/YiJiu-Li",
-                "https://github.com/YiJiu-Li"
-            );
-            EditorGUILayout.Space(10);
-        }
-
-        #region UI Drawing
-
-        private void DrawHeader()
-        {
-            EditorGUILayout.Space(5);
-            GUILayout.Label("🎬 动画模板工具创建器", EditorStyles.boldLabel);
-
-            var go = Selection.activeGameObject;
-            if (go != null)
+            var page = MediaForm.Page();
+            var select = MediaForm.Card(page, "当前选中对象");
+            var template = MediaForm.Card(page, "动画模板");
+            var info = new VisualElement();
+            var commands = new VisualElement();
+            UnityEditor.UIElements.ObjectField choice = null;
+            choice = XYUIToolkit.CreateObjectField<MaterialTransparencyAnimationTemplate>("当前模板", _currentTemplate, v =>
             {
-                var renderer = go.GetComponent<Renderer>();
-                var (meshCount, skinnedCount, spriteCount, totalMats) = CountRenderers(go);
-                int totalRenderers = meshCount + skinnedCount + spriteCount;
-
-                if (renderer != null || totalRenderers > 0)
+                _currentTemplate = v;
+                SyncTemplate();
+            });
+            template.Add(choice);
+            template.Add(info);
+            var buttons = MediaForm.Row(template);
+            void New(string label, Func<MaterialTransparencyAnimationTemplate> factory, string name)
+            {
+                MediaForm.Button(buttons, label, () =>
                 {
-                    string info = $"当前选中: {go.name}";
-                    if (renderer != null)
-                        info += $"\n根物体材质数量: {renderer.sharedMaterials.Length}";
+                    CreateAndSaveTemplate(factory(), name);
+                    SyncTemplate();
+                });
+            }
 
-                    // 显示各类型渲染器数量
-                    var rendererInfo = new System.Collections.Generic.List<string>();
-                    if (meshCount > 0)
-                        rendererInfo.Add($"Mesh:{meshCount}");
-                    if (skinnedCount > 0)
-                        rendererInfo.Add($"Skinned:{skinnedCount}");
-                    if (spriteCount > 0)
-                        rendererInfo.Add($"Sprite:{spriteCount}");
-                    info +=
-                        $"\nRenderer 总数: {totalRenderers} ({string.Join(", ", rendererInfo)})";
-                    info += $"\n材质总数: {totalMats}";
-
-                    EditorGUILayout.HelpBox(info, MessageType.Info);
-                }
+            New("透明度模板", MaterialTransparencyAnimationTemplate.CreateTransparencyTemplate, "Transparency_Template");
+            New("轴向溶解模板", MaterialTransparencyAnimationTemplate.CreateAxisDissolveTemplate, "AxisDissolve_Template");
+            New("整体溶解模板", MaterialTransparencyAnimationTemplate.CreateOverallDissolveTemplate, "OverallDissolve_Template");
+            var output = MediaForm.Card(page, "保存路径");
+            var folder = MediaForm.Field(output, new TextField("输出目录"), _animationFolder, v => _animationFolder = v);
+            MediaForm.Button(output, "选择目录", () =>
+            {
+                var path = EditorUtility.OpenFolderPanel("选择文件夹", Application.dataPath, "");
+                if (string.IsNullOrEmpty(path))
+                    return;
+                var relative = FileUtil.GetProjectRelativePath(path);
+                if (relative == "Assets" || relative.StartsWith("Assets/", StringComparison.Ordinal))
+                    folder.value = relative;
                 else
+                    EditorUtility.DisplayDialog("输出目录", "请选择当前工程的 Assets 或其子目录。", "确定");
+            });
+            var material = MediaForm.Card(page, "材质设置");
+            page.Add(commands);
+            int lastSelection = int.MinValue, revision = -1;
+            void SyncSelection()
+            {
+                select.Clear();
+                select.Add(XYUIToolkit.SectionHeader("当前选中对象"));
+                material.Clear();
+                material.Add(XYUIToolkit.SectionHeader("材质设置"));
+                lastSelection = Selection.activeInstanceID;
+                var go = Selection.activeGameObject;
+                if (!go)
                 {
-                    EditorGUILayout.HelpBox("选中的对象没有 Renderer 组件", MessageType.Warning);
+                    MediaForm.Help(select, "请选择一个带有 Renderer 的对象。", HelpBoxMessageType.Warning);
+                    return;
+                }
+
+                var(mesh, skin, sprite, total) = CountRenderers(go);
+                var renderer = go.GetComponent<Renderer>();
+                MediaForm.Note(select, $"{go.name} · 材质 {total} 个 · Mesh {mesh} / Skinned {skin} / Sprite {sprite}");
+                if (renderer)
+                    MediaForm.Note(select, $"根物体材质数量：{renderer.sharedMaterials.Length}");
+                if (mesh + skin + sprite == 0)
+                    MediaForm.Help(select, "选中的对象没有支持的 Renderer。", HelpBoxMessageType.Warning);
+                int children = go.GetComponentsInChildren<Renderer>().Length;
+                if (children > 1)
+                    MediaForm.Note(material, $"将遍历 {children} 个 Renderer。");
+                var mats = renderer ? renderer.sharedMaterials : null;
+                if (mats == null || mats.Length < 2)
+                    return;
+                MediaForm.Check(material, "动画所有材质", _animateAllMaterials, v =>
+                {
+                    _animateAllMaterials = v;
+                    SyncSelection();
+                });
+                if (!_animateAllMaterials)
+                {
+                    _specificMaterialIndex = Mathf.Clamp(_specificMaterialIndex, 0, mats.Length - 1);
+                    var label = new Label();
+                    void Index(int i)
+                    {
+                        _specificMaterialIndex = i;
+                        label.text = "材质：" + (mats[i] ? mats[i].name : "未设置");
+                    }
+
+                    MediaForm.Field(material, new SliderInt("材质索引", 0, mats.Length - 1) { showInputField = true }, _specificMaterialIndex, Index);
+                    material.Add(label);
+                    Index(_specificMaterialIndex);
                 }
             }
-            else
+
+            void SyncTemplate()
             {
-                EditorGUILayout.HelpBox("请选择一个带有 Renderer 的对象", MessageType.Warning);
+                var t = _currentTemplate;
+                revision = t ? EditorUtility.GetDirtyCount(t) : -1;
+                choice.SetValueWithoutNotify(t);
+                info.Clear();
+                commands.Clear();
+                if (!t)
+                {
+                    MediaForm.Help(info, "请选择动画模板，或使用下方按钮创建。");
+                    return;
+                }
+
+                string modules = (t.useTransparency ? "渐显 " : "") + (t.useOverall ? "整体 " : "") + (t.useAxisDissolve ? "轴向溶解 " : "") + (t.controlChildParticles ? "粒子" : "");
+                MediaForm.Note(info, $"{t.templateName} · {t.frameRate} fps · 模块：{modules}");
+                MediaForm.Note(info, $"出现 {t.appearConfig.duration:F2}s / 消失 {t.disappearConfig.duration:F2}s");
+                MediaForm.Button(info, "在 Inspector 中编辑模板", () =>
+                {
+                    Selection.activeObject = t;
+                    EditorGUIUtility.PingObject(t);
+                });
+                if (t.ActiveModuleCount == 0)
+                {
+                    MediaForm.Help(commands, "模板中没有启用任何动画模块。", HelpBoxMessageType.Warning);
+                    return;
+                }
+
+                commands.Add(AnimationCreator.Editor.TimelinePreviewDrawer.CreatePreview(t));
+                var actions = MediaForm.Card(commands, "创建动画");
+                MediaForm.Button(actions, $"创建完整动画组（{t.ActiveModuleCount * 2} 个动画 + Controller）", CreateFullAnimationGroup, true);
+                void Clips(string phase, string title, PhaseAnimationConfig cfg)
+                {
+                    actions.Add(XYUIToolkit.SectionHeader(title));
+                    var row = MediaForm.Row(actions);
+                    if (t.useAxisDissolve)
+                        MediaForm.Button(row, phase + "_Axis", () => CreateSingleClip(phase, ClipType.Axis, cfg));
+                    if (t.useOverall)
+                        MediaForm.Button(row, phase + "_OverRall", () => CreateSingleClip(phase, ClipType.OverRall, cfg));
+                    if (t.useTransparency)
+                        MediaForm.Button(row, phase + "_Transprance", () => CreateSingleClip(phase, ClipType.Transprance, cfg));
+                }
+
+                Clips("chuxian", "出现", t.appearConfig);
+                Clips("xiaoshi", "消失", t.disappearConfig);
             }
-            EditorGUILayout.Space(5);
+
+            SyncSelection();
+            SyncTemplate();
+            page.schedule.Execute(() =>
+            {
+                if (lastSelection != Selection.activeInstanceID)
+                    SyncSelection();
+                if (revision != (_currentTemplate ? EditorUtility.GetDirtyCount(_currentTemplate) : -1))
+                    SyncTemplate();
+            }).Every(300);
+            MediaForm.Footer(page);
+            return page;
         }
 
         /// <summary>统计所有支持的渲染器数量</summary>
@@ -142,231 +226,6 @@ namespace YZJ
             );
         }
 
-        private void DrawTemplateSection()
-        {
-            XYEditorGUI.DrawSection(
-                "动画模板",
-                () =>
-                {
-                    _currentTemplate = (MaterialTransparencyAnimationTemplate)
-                        EditorGUILayout.ObjectField(
-                            "当前模板",
-                            _currentTemplate,
-                            typeof(MaterialTransparencyAnimationTemplate),
-                            false
-                        );
-
-                    if (_currentTemplate != null)
-                    {
-                        DrawTemplateInfo();
-                    }
-                    else
-                    {
-                        EditorGUILayout.HelpBox(
-                            "请指定一个动画模板，或使用下方按钮快捷创建。",
-                            MessageType.Info
-                        );
-                    }
-
-                    DrawQuickCreateButtons();
-                }
-            );
-        }
-
-        private void DrawTemplateInfo()
-        {
-            EditorGUILayout.Space(3);
-            EditorGUI.indentLevel++;
-            EditorGUILayout.LabelField("模板名称", _currentTemplate.templateName);
-            EditorGUILayout.LabelField("帧率", _currentTemplate.frameRate.ToString());
-
-            string modules = "";
-            if (_currentTemplate.useTransparency)
-                modules += "渐显 ";
-            if (_currentTemplate.useOverall)
-                modules += "整体 ";
-            if (_currentTemplate.useAxisDissolve)
-                modules += "轴向溶解 ";
-            if (_currentTemplate.controlChildParticles)
-                modules += "[粒子] ";
-            EditorGUILayout.LabelField(
-                "启用模块",
-                string.IsNullOrEmpty(modules) ? "(无)" : modules
-            );
-            EditorGUILayout.LabelField("出现时长", $"{_currentTemplate.appearConfig.duration:F2}s");
-            EditorGUILayout.LabelField(
-                "消失时长",
-                $"{_currentTemplate.disappearConfig.duration:F2}s"
-            );
-            EditorGUI.indentLevel--;
-
-            EditorGUILayout.Space(3);
-            if (GUILayout.Button("在 Inspector 中编辑模板", GUILayout.Height(24)))
-            {
-                Selection.activeObject = _currentTemplate;
-                EditorGUIUtility.PingObject(_currentTemplate);
-            }
-        }
-
-        private void DrawQuickCreateButtons()
-        {
-            EditorGUILayout.Space(5);
-            EditorGUILayout.LabelField("快捷创建模板", EditorStyles.miniLabel);
-
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("透明度模板", GUILayout.Height(24)))
-                CreateAndSaveTemplate(
-                    MaterialTransparencyAnimationTemplate.CreateTransparencyTemplate(),
-                    "Transparency_Template"
-                );
-            if (GUILayout.Button("轴向溶解模板", GUILayout.Height(24)))
-                CreateAndSaveTemplate(
-                    MaterialTransparencyAnimationTemplate.CreateAxisDissolveTemplate(),
-                    "AxisDissolve_Template"
-                );
-            if (GUILayout.Button("整体溶解模板", GUILayout.Height(24)))
-                CreateAndSaveTemplate(
-                    MaterialTransparencyAnimationTemplate.CreateOverallDissolveTemplate(),
-                    "OverallDissolve_Template"
-                );
-            EditorGUILayout.EndHorizontal();
-        }
-
-        private void DrawSavePathSection()
-        {
-            XYEditorGUI.DrawSection(
-                "保存路径",
-                () =>
-                {
-                    EditorGUILayout.BeginHorizontal();
-                    _animationFolder = EditorGUILayout.TextField("输出目录", _animationFolder);
-                    if (GUILayout.Button("...", GUILayout.Width(30)))
-                    {
-                        string path = EditorUtility.OpenFolderPanel("选择文件夹", "Assets", "");
-                        if (!string.IsNullOrEmpty(path) && path.Contains(Application.dataPath))
-                            _animationFolder =
-                                "Assets" + path.Substring(Application.dataPath.Length);
-                    }
-                    EditorGUILayout.EndHorizontal();
-                }
-            );
-        }
-
-        private void DrawMaterialSettings()
-        {
-            XYEditorGUI.DrawSection(
-                "材质设置",
-                () =>
-                {
-                    var go = Selection.activeGameObject;
-                    if (go == null)
-                        return;
-
-                    var renderer = go.GetComponent<Renderer>();
-                    if (renderer != null && renderer.sharedMaterials.Length > 1)
-                    {
-                        _animateAllMaterials = EditorGUILayout.Toggle(
-                            "动画所有材质",
-                            _animateAllMaterials
-                        );
-                        if (!_animateAllMaterials)
-                        {
-                            _specificMaterialIndex = EditorGUILayout.IntSlider(
-                                "材质索引",
-                                _specificMaterialIndex,
-                                0,
-                                renderer.sharedMaterials.Length - 1
-                            );
-
-                            if (_specificMaterialIndex < renderer.sharedMaterials.Length)
-                            {
-                                var mat = renderer.sharedMaterials[_specificMaterialIndex];
-                                if (mat != null)
-                                    EditorGUILayout.LabelField(
-                                        "材质名称",
-                                        mat.name,
-                                        EditorStyles.miniLabel
-                                    );
-                            }
-                        }
-                    }
-
-                    var childRenderers = go.GetComponentsInChildren<Renderer>();
-                    if (childRenderers.Length > 1)
-                    {
-                        EditorGUILayout.Space(5);
-                        EditorGUILayout.HelpBox(
-                            $"将自动遍历所有子物体，共 {childRenderers.Length} 个 Renderer",
-                            MessageType.Info
-                        );
-                    }
-                }
-            );
-        }
-
-        private void DrawCreateButtons()
-        {
-            EditorGUILayout.Space(10);
-
-            if (_currentTemplate == null)
-            {
-                EditorGUILayout.HelpBox("请先选择动画模板后再创建动画", MessageType.Warning);
-                return;
-            }
-
-            if (_currentTemplate.ActiveModuleCount == 0)
-            {
-                EditorGUILayout.HelpBox(
-                    "模板中没有启用任何动画模块，请编辑模板",
-                    MessageType.Warning
-                );
-                return;
-            }
-
-            // 一键创建
-            int clipCount = _currentTemplate.ActiveModuleCount * 2;
-            GUI.backgroundColor = new Color(0.4f, 0.8f, 0.4f);
-            if (
-                GUILayout.Button(
-                    $"✓ 创建完整动画组 ({clipCount} 个动画 + Controller)",
-                    GUILayout.Height(35)
-                )
-            )
-                CreateFullAnimationGroup();
-            GUI.backgroundColor = Color.white;
-
-            EditorGUILayout.Space(5);
-
-            // 单独创建
-            DrawSingleClipButtons("chuxian", "出现", _currentTemplate.appearConfig);
-            DrawSingleClipButtons("xiaoshi", "消失", _currentTemplate.disappearConfig);
-
-            EditorGUILayout.Space(10);
-        }
-
-        private void DrawSingleClipButtons(string phase, string label, PhaseAnimationConfig cfg)
-        {
-            EditorGUILayout.LabelField($"── 单独创建{label}动画 ──", EditorStyles.miniLabel);
-            EditorGUILayout.BeginHorizontal();
-            if (
-                _currentTemplate.useAxisDissolve
-                && GUILayout.Button($"{phase}_Axis", GUILayout.Height(24))
-            )
-                CreateSingleClip(phase, ClipType.Axis, cfg);
-            if (
-                _currentTemplate.useOverall
-                && GUILayout.Button($"{phase}_OverRall", GUILayout.Height(24))
-            )
-                CreateSingleClip(phase, ClipType.OverRall, cfg);
-            if (
-                _currentTemplate.useTransparency
-                && GUILayout.Button($"{phase}_Transprance", GUILayout.Height(24))
-            )
-                CreateSingleClip(phase, ClipType.Transprance, cfg);
-            EditorGUILayout.EndHorizontal();
-        }
-
-        #endregion
 
         #region Animation Creation
 

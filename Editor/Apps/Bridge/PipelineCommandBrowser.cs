@@ -1,7 +1,9 @@
 using System;
 using System.Linq;
+using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor.Bridge
 {
@@ -22,105 +24,148 @@ namespace Framework.XYEditor.Bridge
         private string _search = "", _selected, _error;
         private int _tag;
         private bool _expanded = true, _loading, _requested;
-        private Vector2 _listScroll, _detailScroll;
-        // 过滤结果缓存（仅在搜索词 / 标签 / 命令列表变化时重算，避免每帧 Where().ToArray()）
         private Entry[] _filtered = Array.Empty<Entry>();
-        private Entry[] _filteredSource;
-        private string _filteredQuery = "";
-        private int _filteredTag = -1;
-        private Entry _selectedEntry;
-        private Entry[] _selectedEntrySource;
-        private string _selectedEntryName;
+        private Foldout _fold;
+        private DropdownField _category;
+        private ListView _list;
+        private Label _summary;
+        private HelpBox _warning;
+        private Button _refresh;
+        private VisualElement _detail;
 
-        internal void Draw()
+        internal void ReleaseView()
         {
-            _expanded = EditorGUILayout.Foldout(_expanded, "Pipeline 命令浏览器（" + _commands.Length + " 个命令）", true, BridgeStyles.Foldout);
-            if (!_expanded) return;
-            if (!_requested) Refresh();
-            GUILayout.Label("查看当前工程可用命令的功能与参数。选择命令查看详情，可复制名称或参数规范。", BridgeStyles.MutedWrap);
-            using (new EditorGUILayout.HorizontalScope())
+            _fold = null; _category = null; _list = null; _summary = null;
+            _warning = null; _refresh = null; _detail = null;
+        }
+
+        internal VisualElement CreateGUI()
+        {
+            var card = XYUIToolkit.Card();
+            _fold = new Foldout { value = _expanded };
+            _fold.RegisterValueChangedCallback(e => {
+                if (e.target != _fold) return;
+                _expanded = e.newValue;
+                if (_expanded && !_requested) Refresh();
+            });
+            card.Add(_fold);
+            _fold.Add(XYUIToolkit.Text("查看可用命令及参数，可复制命令名和参数规范。"));
+            var toolbar = XYUIToolkit.Row();
+            toolbar.style.flexWrap = Wrap.Wrap;
+            toolbar.Add(XYUIToolkit.CreateSearchField(_search, q => { _search = q; Refilter(); }));
+            _category = new DropdownField(new List<string>(_tags), _tag);
+            _category.tooltip = "分类";
+            _category.AddToClassList("xy-input");
+            _category.RegisterValueChangedCallback(e => { _tag = Math.Max(0, _category.index); Refilter(); });
+            toolbar.Add(_category);
+            _refresh = XYUIToolkit.SecondaryButton("刷新命令", Refresh);
+            toolbar.Add(_refresh);
+            _fold.Add(toolbar);
+            _warning = XYUIToolkit.HelpBox("", HelpBoxMessageType.Warning);
+            _fold.Add(_warning);
+            _summary = XYUIToolkit.Text("", "xy-description");
+            _fold.Add(_summary);
+            _list = new ListView
             {
-                var search = EditorGUILayout.TextField(_search, EditorStyles.toolbarSearchField);
-                var tag = EditorGUILayout.Popup(_tag, _tags, GUILayout.Width(180));
-                if (search != _search || tag != _tag) _listScroll = Vector2.zero;
-                _search = search;
-                _tag = tag;
-                using (new EditorGUI.DisabledScope(_loading))
-                    if (GUILayout.Button(_loading ? "读取中…" : "刷新命令", GUILayout.Width(90))) Refresh();
-            }
-            if (!string.IsNullOrEmpty(_error)) EditorGUILayout.HelpBox(_error, MessageType.Warning);
-            if (_commands.Length == 0)
-            {
-                GUILayout.Label(_loading ? "正在读取 Pipeline 命令…" : "暂无命令，请确认 Pipeline 已启动后刷新。", BridgeStyles.Muted);
-                return;
-            }
-            var query = _search.Trim();
-            if (
-                _filteredSource != _commands
-                || _filteredTag != _tag
-                || _filteredQuery != query
-            )
-            {
-                _filteredSource = _commands;
-                _filteredTag = _tag;
-                _filteredQuery = query;
-                _filtered = _commands
-                    .Where(c =>
-                        (_tag == 0 || (c.tags ?? Array.Empty<string>()).Contains(_tags[_tag]))
-                        && (Contains(c.name, query) || Contains(c.description, query) || Contains(c.originalDescription, query)
-                            || (c.tags ?? Array.Empty<string>()).Any(t => Contains(t, query))))
-                    .ToArray();
-            }
-            var filtered = _filtered;
-            GUILayout.Label("显示 " + filtered.Length + " / " + _commands.Length + "　·　功能说明已中文化", BridgeStyles.Muted);
-            _listScroll = EditorGUILayout.BeginScrollView(_listScroll, GUILayout.Height(260));
-            foreach (var c in filtered)
-            {
-                using (new EditorGUILayout.HorizontalScope(c.name == _selected ? BridgeStyles.RowOk : BridgeStyles.RowIdle))
-                {
-                    if (GUILayout.Button(c.name, EditorStyles.linkLabel, GUILayout.Width(260)))
-                    {
-                        _selected = c.name;
-                        _detailScroll = Vector2.zero;
-                    }
-                    GUILayout.Label(new GUIContent(c.description, c.description), BridgeStyles.MutedWrap);
+                selectionType = SelectionType.None,
+                virtualizationMethod = CollectionVirtualizationMethod.DynamicHeight,
+                fixedItemHeight = 38,
+                makeItem = () => {
+                    var row = XYUIToolkit.Element("xy-nav-item");
+                    var name = XYUIToolkit.MiniButton("", () => {
+                        if (!(row.userData is Entry entry)) return;
+                        _selected = entry.name;
+                        _list.RefreshItems();
+                        ShowDetails();
+                    });
+                    // Commands are identifiers (often one long word); let the row flow onto
+                    // a second line before squeezing the identifier or hiding its suffix.
+                    row.style.flexWrap = Wrap.Wrap;
+                    row.style.alignItems = Align.FlexStart;
+                    name.style.flexShrink = 0;
+                    name.style.whiteSpace = WhiteSpace.Normal;
+                    var description = XYUIToolkit.Text("", "xy-description");
+                    description.style.flexGrow = 1;
+                    description.style.flexShrink = 1;
+                    description.style.minWidth = 120;
+                    description.style.flexBasis = 120;
+                    row.Add(name); row.Add(description);
+                    return row;
+                },
+                bindItem = (row, i) => {
+                    var entry = _filtered[i];
+                    row.userData = entry;
+                    row.EnableInClassList("xy-selected", entry.name == _selected);
+                    ((Button)row[0]).text = entry.name;
+                    ((Button)row[0]).tooltip = entry.name;
+                    ((Label)row[1]).text = entry.description;
                 }
-            }
-            if (filtered.Length == 0) GUILayout.Label("没有匹配的命令。可搜索命令名、中英文功能说明或分类标签。", BridgeStyles.MutedWrap);
-            EditorGUILayout.EndScrollView();
-            if (_selectedEntrySource != _commands || _selectedEntryName != _selected)
-            {
-                _selectedEntrySource = _commands;
-                _selectedEntryName = _selected;
-                _selectedEntry = _selected == null
-                    ? null
-                    : _commands.FirstOrDefault(c => c.name == _selected);
-            }
-            var selected = _selectedEntry;
+            };
+            _list.style.height = 260;
+            _fold.Add(_list);
+            _detail = new VisualElement();
+            _fold.Add(_detail);
+            SyncCatalog();
+            if (_expanded && !_requested) Refresh();
+            return card;
+        }
+
+        private void SyncCatalog()
+        {
+            if (_fold == null) return;
+            _fold.text = $"Pipeline 命令浏览器（{_commands.Length} 个命令）";
+            _refresh.text = _loading ? "读取中…" : "刷新命令";
+            _refresh.SetEnabled(!_loading);
+            _category.choices = new List<string>(_tags);
+            _category.SetValueWithoutNotify(_tags[_tag]);
+            _warning.text = _error ?? "";
+            _warning.style.display = string.IsNullOrEmpty(_error) ? DisplayStyle.None : DisplayStyle.Flex;
+            Refilter();
+            ShowDetails();
+        }
+
+        private void Refilter()
+        {
+            if (_list == null) return;
+            var query = (_search ?? "").Trim();
+            _filtered = _commands.Where(c =>
+                (_tag == 0 || (c.tags ?? Array.Empty<string>()).Contains(_tags[_tag]))
+                && (Contains(c.name, query) || Contains(c.description, query) || Contains(c.originalDescription, query)
+                    || (c.tags ?? Array.Empty<string>()).Any(t => Contains(t, query)))).ToArray();
+            _list.itemsSource = _filtered;
+            _list.style.display = _filtered.Length > 0 ? DisplayStyle.Flex : DisplayStyle.None;
+            if (_filtered.Length > 0 && _list.panel != null) _list.ScrollToItem(0);
+            _summary.text = _commands.Length == 0 ? (_loading ? "正在读取 Pipeline 命令…" : "暂无命令，请确认 Pipeline 已启动后刷新。")
+                : _filtered.Length == 0 ? "没有匹配的命令。可搜索命令名、中英文功能说明或分类标签。"
+                : $"显示 {_filtered.Length} / {_commands.Length}　·　功能说明已中文化";
+        }
+
+        private void ShowDetails()
+        {
+            _detail.Clear();
+            var selected = _commands.FirstOrDefault(c => c.name == _selected);
             if (selected == null)
             {
-                GUILayout.Label("点击上方命令名称查看参数。", BridgeStyles.Muted);
+                _detail.Add(XYUIToolkit.Text("点击上方命令名称查看参数。", "xy-description"));
                 return;
             }
-            using (new EditorGUILayout.HorizontalScope())
-            {
-                GUILayout.Label(selected.name, EditorStyles.boldLabel);
-                if (GUILayout.Button("复制名称", GUILayout.Width(80))) EditorGUIUtility.systemCopyBuffer = selected.name;
-                using (new EditorGUI.DisabledScope(string.IsNullOrEmpty(selected.schema)))
-                    if (GUILayout.Button("复制参数 Schema", GUILayout.Width(125))) EditorGUIUtility.systemCopyBuffer = selected.schema;
-            }
-            _detailScroll = EditorGUILayout.BeginScrollView(_detailScroll, GUILayout.Height(180));
-            GUILayout.Label(selected.description, EditorStyles.wordWrappedLabel);
-            GUILayout.Label("分类：" + string.Join(" / ", selected.tags ?? Array.Empty<string>()) + "　来源：" + selected.package, BridgeStyles.MutedWrap);
+            var header = XYUIToolkit.Row();
+            header.style.flexWrap = Wrap.Wrap;
+            header.Add(XYUIToolkit.SectionHeader(selected.name));
+            header.Add(XYUIToolkit.MiniButton("复制名称", () => EditorGUIUtility.systemCopyBuffer = selected.name));
+            var schema = XYUIToolkit.MiniButton("复制参数 Schema", () => EditorGUIUtility.systemCopyBuffer = selected.schema);
+            schema.SetEnabled(!string.IsNullOrEmpty(selected.schema));
+            header.Add(schema); _detail.Add(header);
+            _detail.Add(XYUIToolkit.Text(selected.description));
+            _detail.Add(XYUIToolkit.Text("分类：" + string.Join(" / ", selected.tags ?? Array.Empty<string>()) + "　来源：" + selected.package, "xy-description"));
             var parameters = selected.parameters ?? Array.Empty<Parameter>();
-            if (parameters.Length == 0) GUILayout.Label("无需参数。", BridgeStyles.Muted);
+            if (parameters.Length == 0) _detail.Add(XYUIToolkit.Text("无需参数。"));
             foreach (var p in parameters)
             {
-                GUILayout.Label(p.name + "  ·  " + p.type + (p.required ? "  ·  必填" : "  ·  可选"), EditorStyles.boldLabel);
-                GUILayout.Label(p.description, EditorStyles.wordWrappedLabel);
+                _detail.Add(XYUIToolkit.SectionHeader(p.name + "  ·  " + p.type + (p.required ? "  ·  必填" : "  ·  可选")));
+                _detail.Add(XYUIToolkit.Text(p.description));
             }
-            if (parameters.Length > 0) GUILayout.Label("默认值、枚举与约束见“复制参数 Schema”。", BridgeStyles.Muted);
-            EditorGUILayout.EndScrollView();
+            if (parameters.Length > 0) _detail.Add(XYUIToolkit.Text("默认值、枚举与约束见“复制参数 Schema”。", "xy-description"));
         }
 
         private static bool Contains(string value, string query) =>
@@ -132,6 +177,7 @@ namespace Framework.XYEditor.Bridge
             _requested = true;
             _loading = true;
             _error = null;
+            SyncCatalog();
             try
             {
                 var json = await PipelineSelfTest.RequestJson("/api/commands");
@@ -152,12 +198,7 @@ namespace Framework.XYEditor.Bridge
             finally
             {
                 _loading = false;
-                // 只重绘当前获得焦点的窗口，避免遍历所有 EditorWindow 触发全局重绘
-                EditorApplication.delayCall += () =>
-                {
-                    if (EditorWindow.focusedWindow != null)
-                        EditorWindow.focusedWindow.Repaint();
-                };
+                SyncCatalog();
             }
         }
     }

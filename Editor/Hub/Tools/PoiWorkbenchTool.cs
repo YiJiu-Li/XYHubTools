@@ -6,7 +6,7 @@ using UnityEngine;
 namespace Framework.XYEditor.Tools
 {
     [XYTool(order: 1, tags: new[] { "Rokid", "点位", "脚手架", "交付", "自检", "Prefab" })]
-    public sealed class PoiWorkbenchTool : XYEditorToolBase<PoiWorkbenchPanel>
+    public sealed class PoiWorkbenchTool : XYUIToolkitToolBase<PoiWorkbenchPanel>
     {
         public override string ToolName => "Rokid 点位工作台";
         public override string Category => "Rokid";

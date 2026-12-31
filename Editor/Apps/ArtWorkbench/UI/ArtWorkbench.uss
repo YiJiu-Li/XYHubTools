@@ -1,0 +1,197 @@
+/* ArtWorkbench styles aligned with Unity 2022.3 native Pro/Light chrome via XYHubTheme variables. */
+.aw-root { min-width: 0; min-height: 0; }
+.aw-root .aw-row { flex-wrap: wrap; flex-shrink: 0; align-items: center; }
+
+/* Unified single-row top bar: compact tabs left, AI controls right */
+.aw-root .aw-top {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    flex-shrink: 0;
+    padding: 6px 10px;
+    background-color: var(--xy-surface);
+    border-bottom-width: 1px;
+    border-bottom-color: var(--xy-line);
+}
+.aw-root .aw-domain-tabs {
+    background-color: var(--xy-input-bg);
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: var(--xy-border);
+    padding: 2px;
+    margin: 0;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    align-items: center;
+}
+.aw-root .aw-domain-tabs .xy-tab {
+    flex-grow: 0;
+    flex-shrink: 0;
+    min-width: 82px;
+    min-height: 24px;
+    margin: 0 1px;
+    padding: 3px 12px;
+    border-radius: 3px;
+    border-width: 0;
+    background-color: rgba(0,0,0,0);
+    color: var(--xy-muted);
+    font-size: 12px;
+}
+.aw-root .aw-domain-tabs .xy-tab:hover { background-color: var(--xy-hover); color: var(--xy-fg); }
+.aw-root .aw-domain-tabs .xy-tab.xy-selected {
+    background-color: var(--xy-accent);
+    color: #FFFFFF;
+}
+.aw-root .aw-domain-tabs .xy-tab.xy-selected:hover { background-color: var(--xy-accent-hover); color: #FFFFFF; }
+
+.aw-root .aw-spacer { flex-grow: 1; min-width: 12px; }
+.aw-root .aw-ai-bar { justify-content: flex-end; flex-shrink: 0; }
+.aw-root .aw-provider { min-width: 100px; max-width: 145px; margin: 0 4px 0 0; }
+.aw-root .aw-provider .unity-base-field__label { min-width: 0; width: 0; margin: 0; display: none; }
+
+/* Context & scene bar: chips left, scene controls right */
+.aw-root .aw-context {
+    flex-shrink: 0;
+    padding: 4px 10px;
+    border-bottom-width: 1px;
+    border-bottom-color: var(--xy-line);
+    background-color: var(--xy-bg);
+}
+.aw-root .aw-chip {
+    max-width: 180px;
+    min-height: 22px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: var(--xy-border);
+    padding: 2px 8px;
+    background-color: var(--xy-surface);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.aw-root .aw-chip:hover { background-color: var(--xy-hover); border-color: var(--xy-accent-hover); }
+.aw-root .aw-chip.aw-pinned { background-color: var(--xy-active); border-color: var(--xy-accent); color: #FFFFFF; }
+.aw-root .aw-scene-chip { max-width: 160px; border-radius: 4px; align-self: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.aw-root .aw-inline-toggle { margin: 0 8px 0 4px; flex-shrink: 0; }
+.aw-root .aw-inline-toggle > .unity-base-field__label { min-width: 0; width: auto; flex-basis: auto; flex-grow: 0; flex-shrink: 0; white-space: nowrap; margin: 0 0 0 6px; }
+
+/* Main two-column workspace with balanced Unity inspector sidebar */
+.aw-root .aw-body { flex-grow: 1; min-height: 0; min-width: 0; flex-direction: row; align-items: stretch; padding: 8px 10px; overflow: hidden; }
+.aw-root .aw-pane-scroll { min-height: 0; min-width: 0; }
+.aw-root .aw-left { flex-grow: 1; flex-basis: 0; margin-right: 8px; }
+.aw-root .aw-right { flex-grow: 0; flex-shrink: 0; width: 350px; min-width: 310px; max-width: 390px; }
+.aw-root .aw-stack { flex-grow: 1; flex-basis: 0; }
+.aw-root .aw-pane { flex-shrink: 0; min-width: 0; }
+.aw-root .aw-footer { flex-wrap: nowrap; min-height: 28px; height: auto; padding: 4px 10px; align-items: center; flex-shrink: 0; }
+.aw-root .aw-footer-message { flex-grow: 1; flex-basis: 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 0; }
+.aw-root .aw-error { color: #F08070; }
+
+/* Card header bar & empty state */
+.aw-root .aw-card-header { justify-content: space-between; margin-bottom: 6px; }
+.aw-root .aw-card-header .xy-section-title { margin-bottom: 0; }
+.aw-root .aw-empty-state {
+    align-items: center;
+    justify-content: center;
+    min-height: 112px;
+    padding: 16px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: var(--xy-border);
+    background-color: var(--xy-input-bg);
+    margin-top: 6px;
+}
+.aw-root .aw-empty-state .xy-button { min-width: 148px; margin-top: 8px; }
+.aw-root .aw-prompt-actions { justify-content: space-between; margin-top: 4px; }
+
+/* Asset catalog grid */
+.aw-root .aw-grid { justify-content: flex-start; align-items: stretch; min-width: 0; }
+.aw-root .aw-tile { width: 150px; flex-shrink: 0; flex-grow: 0; margin: 4px; padding: 6px; border-radius: 5px; border-width: 1px; border-color: var(--xy-border); background-color: var(--xy-surface); }
+.aw-root .aw-tile:hover { border-color: var(--xy-accent-hover); background-color: var(--xy-hover); }
+.aw-root .aw-thumb-frame { height: 84px; flex-shrink: 0; background-color: #222222; border-width: 1px; border-color: var(--xy-line); border-radius: 4px; overflow: hidden; }
+.aw-root .aw-thumb { flex-grow: 1; min-width: 0; }
+.aw-root .aw-tile-excluded .aw-thumb { opacity: 0.5; }
+.aw-root .aw-category { position: absolute; top: 3px; right: 3px; margin: 0; padding: 1px 5px; border-radius: 3px; background-color: #2C4B6E; color: #FFFFFF; font-size: 10px; }
+.aw-root .aw-category.aw-category-fx { background-color: #6B5326; color: #FFE7B3; }
+.aw-root .aw-thumb-state { position: absolute; left: 4px; right: 4px; top: 32px; color: #CCCCCC; -unity-text-align: middle-center; font-size: 11px; }
+.aw-root .aw-asset-name { min-width: 0; min-height: 20px; margin: 3px 0 2px; font-size: 12px; }
+.aw-root .aw-asset-name .unity-base-field__label { min-width: 0; flex-basis: 0; flex-grow: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.aw-root .aw-asset-name.unity-toggle .unity-toggle__input { flex-grow: 0; flex-shrink: 0; }
+.aw-root .aw-asset-name.xy-description { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.aw-root .aw-tile-actions { flex-wrap: wrap; }
+.aw-root .aw-tile-actions .xy-button { min-height: 21px; padding: 2px 5px; margin: 1px; font-size: 11px; flex-grow: 1; }
+.aw-root .aw-filter-category { min-width: 115px; max-width: 180px; flex-grow: 1; }
+.aw-root .aw-filter-category .unity-base-field__label { min-width: 36px; width: 36px; }
+.aw-root .aw-prompt .unity-text-field__input { min-height: 64px; white-space: normal; padding-top: 5px; padding-bottom: 5px; }
+
+/* Viewport & transport */
+.aw-root .aw-viewport { height: 220px; min-height: 150px; flex-shrink: 0; overflow: hidden; background-color: #1F1F1F; border-radius: 4px; border-width: 1px; border-color: var(--xy-line); }
+.aw-root .aw-preview-card { padding: 10px 12px; }
+.aw-root .aw-preview-state { position: absolute; left: 10px; top: 10px; padding: 4px 8px; border-radius: 4px; color: #E6E6E6; background-color: rgba(24,24,24,0.86); white-space: normal; font-size: 12px; }
+.aw-root .aw-preview-state.aw-preview-warning { color: #FFE4A3; }
+.aw-root .aw-marker { position: absolute; width: 30px; height: 21px; border-width: 1px; border-color: #6BA7E8; color: #FFFFFF; background-color: #2C4B6E; border-radius: 4px; -unity-text-align: middle-center; }
+.aw-root .aw-transport { margin-top: 6px; flex-wrap: nowrap; align-items: center; }
+.aw-root .aw-transport-btn { min-height: 23px; padding: 2px 9px; }
+.aw-root .aw-scrubber { flex-grow: 1; flex-shrink: 1; min-width: 80px; margin: 0 6px; }
+.aw-root .aw-seconds { width: 62px; min-width: 62px; flex-grow: 0; flex-shrink: 0; }
+.aw-root .aw-time-readout { margin-left: 6px; font-size: 12px; white-space: nowrap; }
+
+/* Timeline sequencer */
+.aw-root .aw-sequence-tools { margin-bottom: 4px; }
+.aw-root .aw-zoom { min-width: 120px; max-width: 210px; flex-grow: 1; }
+.aw-root .aw-zoom .unity-base-field__label { min-width: 36px; width: 36px; }
+.aw-root .aw-sequence-tip { margin: 2px 0 5px; font-size: 12px; }
+.aw-root .aw-sequence { flex-shrink: 0; min-width: 0; min-height: 46px; width: 100%; overflow: hidden; background-color: #262626; border-radius: 4px; border-width: 1px; border-color: var(--xy-line); }
+.aw-root .aw-track-stack { flex-shrink: 0; }
+.aw-root .aw-track { flex-direction: row; flex-shrink: 0; height: 30px; background-color: #2E2E2E; border-bottom-width: 1px; border-bottom-color: #222222; }
+.aw-root .aw-track.aw-stripe { background-color: #343434; }
+.aw-root .aw-track.aw-current { background-color: #2C435E; }
+.aw-root .aw-track-name { width: 148px; flex-shrink: 0; flex-direction: row; align-items: center; padding: 0 4px; background-color: var(--xy-surface); border-right-width: 1px; border-right-color: var(--xy-line); }
+.aw-root .aw-track.aw-current .aw-track-name { background-color: var(--xy-active); }
+.aw-root .aw-track-title { flex-grow: 1; flex-basis: 0; min-width: 0; min-height: 22px; padding: 2px 4px; margin: 1px 0; border-width: 0; background-color: rgba(0,0,0,0); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; -unity-text-align: middle-left; }
+.aw-root .aw-track-lock { flex-shrink: 0; min-height: 20px; padding: 1px 5px; margin: 2px; font-size: 11px; }
+.aw-root .aw-track-readonly { font-size: 11px; margin-right: 3px; }
+.aw-root .aw-lane { flex-grow: 1; min-width: 0; overflow: hidden; }
+.aw-root .aw-ruler-row { height: 30px; background-color: #262626; }
+.aw-root .aw-time-tick { position: absolute; top: 2px; margin: 0; padding-left: 2px; color: #C2C2C2; font-size: 11px; }
+.aw-root .aw-head { position: absolute; width: 2px; top: 0; bottom: 0; background-color: #F2C35B; }
+.aw-root .aw-block { position: absolute; top: 3px; bottom: 3px; min-width: 6px; border-radius: 3px; border-width: 1px; border-left-width: 3px; border-color: rgba(255,255,255,0.14); color: #FFFFFF; padding: 0 10px 0 5px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; -unity-text-align: middle-left; font-size: 11px; }
+.aw-root .aw-block.aw-selected { border-top-color: #DCEBFF; border-right-color: #DCEBFF; border-bottom-color: #DCEBFF; }
+.aw-root .aw-block.aw-motion { background-color: #315D8C; border-left-color: #7BB5F5; }
+.aw-root .aw-block.aw-visibility { background-color: #7A5828; border-left-color: #F2C35B; }
+.aw-root .aw-block.aw-fx-control { background-color: #2B6D62; border-left-color: #6CE0C8; }
+.aw-root .aw-block.aw-audio { background-color: #674B85; border-left-color: #C79AF5; }
+.aw-root .aw-block.aw-ui-fade { background-color: #2D6678; border-left-color: #7ADCE8; }
+.aw-root .aw-block.aw-material-fade { background-color: #824F63; border-left-color: #F0A3C2; }
+.aw-root .aw-block.aw-locked { opacity: 0.6; }
+.aw-root .aw-edge { position: absolute; right: 0; top: 1px; bottom: 1px; width: 7px; border-left-width: 1px; border-left-color: rgba(255,255,255,0.45); background-color: rgba(255,255,255,0.14); align-items: center; justify-content: center; }
+.aw-root .aw-edge-notch { width: 3px; height: 9px; border-left-width: 1px; border-right-width: 1px; border-color: #FFFFFF; }
+
+.aw-root.aw-narrow .aw-left { margin-right: 0; }
+.aw-root.aw-narrow .aw-top { padding: 5px 8px; }
+.aw-root.aw-narrow .aw-context { padding: 4px 8px; }
+.aw-root.aw-narrow .aw-body { padding: 6px; }
+
+/* In a compact Hub (or a manually widened sidebar), tabs are allowed to wrap
+   independently of service controls. Never reserve desktop label widths in chips. */
+.aw-root.aw-narrow .aw-domain-tabs { flex-shrink: 1; flex-wrap: wrap; max-width: 100%; }
+.aw-root.aw-narrow .aw-ai-bar { flex-shrink: 1; justify-content: flex-start; }
+.aw-root.aw-narrow .aw-transport { flex-wrap: wrap; }
+.aw-root .aw-inline-toggle > .unity-base-field__label { width: auto; max-width: none; flex-basis: auto; flex-grow: 0; flex-shrink: 0; white-space: nowrap; margin: 0 0 0 6px; }
+.aw-root .aw-asset-name > .unity-base-field__label { width: auto; max-width: 100%; }
+.aw-root .aw-guide-step { margin: 4px 0; padding: 6px 8px; border-radius: 4px; background-color: var(--xy-input-bg); border-left-width: 3px; border-left-color: var(--xy-accent); }
+.aw-root .aw-guide-step-title { font-size: 12px; -unity-font-style: bold; color: var(--xy-fg); margin-bottom: 2px; }
+
+
+/* v2 native companion: context, rows and domain tabs wrap instead of clipping. */
+.aw-root .aw-domain-tabs .xy-tab { min-width: 0; padding-left: 7px; padding-right: 7px; }
+.aw-root .aw-scene-chip, .aw-root .aw-chip { max-width: 100%; flex-shrink: 0; white-space: normal; overflow: visible; text-overflow: clip; }
+.aw-root .aw-footer-message { white-space: normal; text-overflow: clip; }
+.aw-root .aw-pane .xy-button { max-width: 100%; height: auto; white-space: normal; flex-shrink: 0; }
+.aw-root .aw-pane .unity-base-field { min-width: 0; max-width: 100%; }
+.aw-root .aw-pane .unity-base-field__label { white-space: normal; }
+.aw-root .aw-pane .unity-toggle > .unity-base-field__label { flex-basis: auto; width: auto; min-width: 0; max-width: none; flex-shrink: 0; white-space: nowrap; }
+.aw-root .aw-pane .unity-toggle__input { flex-shrink: 0; min-width: 18px; }
+.aw-root .aw-pane .xy-section-title { height: auto; white-space: normal; }
+.aw-root.aw-narrow .aw-top { flex-direction: column; align-items: flex-start; }
+.aw-root.aw-narrow .aw-top > .aw-spacer { display: none; }
+.aw-root.aw-narrow .aw-ai-bar, .aw-root.aw-narrow .aw-domain-tabs { max-width: 100%; }

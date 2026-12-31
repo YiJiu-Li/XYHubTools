@@ -1,13 +1,15 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Linq;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor.Audit
 {
-    public sealed class XYProjectAuditPanel : IXYPanel
+    public sealed class XYProjectAuditPanel : IXYUIToolkitPanel
     {
         private static readonly string[] ScopeLabels = { "当前场景 (scene)", "Prefab 规范 (prefab)", "Rokid 点位专项 (rokid)", "工程基础 (project)" };
         private static readonly string[] ScopeValues = { "scene", "prefab", "rokid", "project" };
@@ -20,7 +22,11 @@ namespace Framework.XYEditor.Audit
         private string _prefabFilter = "";
         private string _severityFilter = "all"; // all / error / warning
         private AuditRunReport _report;
-        private Vector2 _scroll;
+        private DropdownField _scopeField;
+        private TextField _moduleField, _prefabField;
+        private VisualElement _moduleRow, _prefabRow, _results;
+        private Button _copy, _selectAll;
+        private HelpBox _notice;
         private string _status = "";
         private bool _statusIsError;
         private readonly Action _repaint;
@@ -59,151 +65,147 @@ namespace Framework.XYEditor.Audit
 
         public void Cleanup()
         {
+            _results = null; _notice = null; _scopeField = null; _moduleField = _prefabField = null;
+            _moduleRow = _prefabRow = null; _copy = _selectAll = null;
             EditorPrefs.SetInt(PrefScope, _scopeIndex);
             EditorPrefs.SetString(PrefModule, _moduleFilter ?? "");
         }
 
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            GUILayout.Space(8);
-            EditorGUILayout.LabelField("一键体检 & AI 修复上下文", XYEditorStyles.HeaderTitle);
-            EditorGUILayout.HelpBox(
-                "共用 Agent~/rules/<pack>/rules.json 规则包进行只读检查。发现问题后可点击「定位」跳转到对象/资源，或勾选问题一键复制结构化修复上下文给 AI。",
-                MessageType.Info
-            );
-
-            GUILayout.Space(6);
-            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+            var root = XYUIToolkit.CreateRoot();
+            var page = new ScrollView();
+            root.Add(page);
+            var card = XYUIToolkit.Card("一键体检 & AI 修复上下文");
+            page.Add(card);
+            card.Add(XYUIToolkit.Text("共用 Agent~/rules/<pack>/rules.json 进行只读检查。发现问题后可定位对象或资源，勾选所需问题，再复制结构化修复上下文。"));
+            _scopeField = new DropdownField("体检范围", new List<string>(ScopeLabels), _scopeIndex);
+            _scopeField.AddToClassList("xy-input");
+            card.Add(_scopeField);
+            _moduleRow = FieldRow(card, "目录 / 点位过滤", _moduleFilter, out _moduleField);
+            _moduleRow.Add(XYUIToolkit.SecondaryButton("用当前选中", () =>
             {
-                EditorGUI.BeginChangeCheck();
-                var before = (_scopeIndex, _moduleFilter, _prefabFilter);
-                _scopeIndex = EditorGUILayout.Popup("体检范围", _scopeIndex, ScopeLabels);
-                if (EditorGUI.EndChangeCheck())
-                    EditorPrefs.SetInt(PrefScope, _scopeIndex);
+                string oldModule = _moduleFilter, oldPrefab = _prefabFilter;
+                UseSelectedFolderOrPrefab();
+                if (oldModule != _moduleFilter || oldPrefab != _prefabFilter) _report = null;
+                UpdateView();
+            }));
+            _moduleRow.Add(XYUIToolkit.MiniButton("清空", () => _moduleField.value = ""));
+            _prefabRow = FieldRow(card, "指定单个 Prefab（可选）", _prefabFilter, out _prefabField);
+            _prefabRow.Add(XYUIToolkit.MiniButton("清空", () => _prefabField.value = ""));
+            _scopeField.RegisterValueChangedCallback(e => {
+                _scopeIndex = _scopeField.index; EditorPrefs.SetInt(PrefScope, _scopeIndex); Invalidate();
+            });
+            _moduleField.RegisterValueChangedCallback(e => {
+                _moduleFilter = e.newValue; EditorPrefs.SetString(PrefModule, _moduleFilter ?? ""); Invalidate();
+            });
+            _prefabField.RegisterValueChangedCallback(e => { _prefabFilter = e.newValue; Invalidate(); });
+            var actions = XYUIToolkit.Row();
+            actions.style.flexWrap = Wrap.Wrap;
+            actions.Add(XYUIToolkit.PrimaryButton("开始一键体检", RunAudit));
+            _copy = XYUIToolkit.SecondaryButton("复制 AI 修复上下文", () => { CopyAiContext(); UpdateNotice(); });
+            actions.Add(_copy); card.Add(actions);
+            _notice = XYUIToolkit.HelpBox("");
+            page.Add(_notice);
+            _results = new VisualElement();
+            page.Add(_results);
+            UpdateView();
+            return root;
+        }
 
-                string scope = ScopeValues[_scopeIndex];
-                if (scope != "scene")
-                {
-                    using (new EditorGUILayout.HorizontalScope())
-                    {
-                        EditorGUI.BeginChangeCheck();
-                        _moduleFilter = EditorGUILayout.TextField("目录 / 点位过滤", _moduleFilter);
-                        if (EditorGUI.EndChangeCheck())
-                            EditorPrefs.SetString(PrefModule, _moduleFilter ?? "");
+        private static VisualElement FieldRow(VisualElement parent, string label, string value, out TextField field)
+        {
+            var row = XYUIToolkit.Row();
+            row.style.flexWrap = Wrap.Wrap;
+            field = new TextField(label) { value = value };
+            field.AddToClassList("xy-input");
+            field.style.flexGrow = 1;
+            row.Add(field); parent.Add(row);
+            return row;
+        }
 
-                        if (GUILayout.Button("用当前选中", GUILayout.Width(86)))
-                            UseSelectedFolderOrPrefab();
-                        if (!string.IsNullOrEmpty(_moduleFilter) && GUILayout.Button("清空", GUILayout.Width(48)))
-                        {
-                            _moduleFilter = "";
-                            EditorPrefs.SetString(PrefModule, "");
-                        }
-                    }
-                }
+        private void Invalidate()
+        {
+            _report = null;
+            _status = "";
+            UpdateView();
+        }
 
-                if (scope == "prefab" || scope == "rokid")
-                {
-                    using (new EditorGUILayout.HorizontalScope())
-                    {
-                        _prefabFilter = EditorGUILayout.TextField("指定单个 Prefab (可选)", _prefabFilter);
-                        if (!string.IsNullOrEmpty(_prefabFilter) && GUILayout.Button("清空", GUILayout.Width(48)))
-                            _prefabFilter = "";
-                    }
-                }
+        private void UpdateNotice()
+        {
+            _notice.text = _status ?? "";
+            _notice.messageType = _statusIsError ? HelpBoxMessageType.Error : HelpBoxMessageType.Info;
+            _notice.style.display = string.IsNullOrEmpty(_status) ? DisplayStyle.None : DisplayStyle.Flex;
+        }
 
-                if (before != (_scopeIndex, _moduleFilter, _prefabFilter))
-                {
-                    _report = null;
-                    _status = "";
-                }
-                GUILayout.Space(4);
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    if (GUILayout.Button("开始一键体检", GUILayout.Height(28)))
-                        RunAudit();
+        private void UpdateView()
+        {
+            if (_results == null) return;
+            _scopeField.SetValueWithoutNotify(ScopeLabels[_scopeIndex]);
+            _moduleField.SetValueWithoutNotify(_moduleFilter);
+            _prefabField.SetValueWithoutNotify(_prefabFilter);
+            string scope = ScopeValues[_scopeIndex];
+            _moduleRow.style.display = scope == "scene" ? DisplayStyle.None : DisplayStyle.Flex;
+            _prefabRow.style.display = scope == "prefab" || scope == "rokid" ? DisplayStyle.Flex : DisplayStyle.None;
+            _copy.SetEnabled(_report != null && _report.Findings.Count > 0);
+            UpdateNotice();
+            RenderResults();
+        }
 
-                    using (new EditorGUI.DisabledScope(_report == null || _report.Findings.Count == 0))
-                    {
-                        if (GUILayout.Button("复制 AI 修复上下文", GUILayout.Height(28), GUILayout.Width(160)))
-                            CopyAiContext();
-                    }
-                }
-            }
-
-            if (!string.IsNullOrEmpty(_status))
-            {
-                EditorGUILayout.HelpBox(_status, _statusIsError ? MessageType.Error : MessageType.Info);
-            }
-
+        private void RenderResults()
+        {
+            _results.Clear();
+            _selectAll = null;
             if (_report == null) return;
-
-            GUILayout.Space(6);
-            DrawSummaryBar();
-
-            _scroll = EditorGUILayout.BeginScrollView(_scroll);
-            foreach (string w in _report.Warnings)
-                EditorGUILayout.HelpBox(w, MessageType.Warning);
-
+            int errors = _report.Findings.Count(f => f.Severity == "error");
+            int warnings = _report.Findings.Count - errors;
+            var header = XYUIToolkit.Card("体检结果");
+            header.Add(XYUIToolkit.Text($"范围：{_report.Scope}　目标：{_report.TargetCount}　规则：{_report.RulesEvaluated}"));
+            string[] filters = { "all", "error", "warning" };
+            header.Add(XYUIToolkit.TabBar(new[] { "全部", $"错误 ({errors})", $"警告 ({warnings})" },
+                Array.IndexOf(filters, _severityFilter), i => { _severityFilter = filters[i]; RenderResults(); }));
+            _results.Add(header);
+            foreach (string w in _report.Warnings) _results.Add(XYUIToolkit.HelpBox(w, HelpBoxMessageType.Warning));
             if (_report.Findings.Count == 0)
             {
-                EditorGUILayout.HelpBox("未发现规则命中项（已评估规则数：" + _report.RulesEvaluated + "，检查对象/资产：" + _report.TargetCount + "）。", MessageType.Info);
+                _results.Add(XYUIToolkit.HelpBox($"未发现规则命中项（已评估规则数：{_report.RulesEvaluated}，检查对象/资产：{_report.TargetCount}）。"));
+                return;
             }
-            else
+            _selectAll = XYUIToolkit.MiniButton("", () =>
             {
-                for (int i = 0; i < _report.Findings.Count; i++)
-                {
-                    var item = _report.Findings[i];
-                    if (_severityFilter != "all" && !string.Equals(item.Severity, _severityFilter, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    DrawFindingCard(item);
-                }
-            }
-            EditorGUILayout.EndScrollView();
-        }
-
-        private void DrawSummaryBar()
-        {
-            int errors = _report.Findings.Count(f => f.Severity == "error");
-            int warnings = _report.Findings.Count(f => f.Severity != "error");
-            int selected = _report.Findings.Count(f => f.Selected);
-
-            using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
+                bool next = _report.Findings.Any(f => !f.Selected);
+                foreach (var f in _report.Findings) f.Selected = next;
+                RenderResults();
+            });
+            header.Add(_selectAll);
+            UpdateSelectAll();
+            foreach (var item in _report.Findings)
             {
-                GUILayout.Label($"范围: {_report.Scope} | 目标: {_report.TargetCount} | 规则: {_report.RulesEvaluated} | 错误: {errors} | 警告: {warnings}", EditorStyles.miniLabel);
-                GUILayout.FlexibleSpace();
-                if (GUILayout.Toggle(_severityFilter == "all", "全部", EditorStyles.toolbarButton)) _severityFilter = "all";
-                if (GUILayout.Toggle(_severityFilter == "error", $"错误({errors})", EditorStyles.toolbarButton)) _severityFilter = "error";
-                if (GUILayout.Toggle(_severityFilter == "warning", $"警告({warnings})", EditorStyles.toolbarButton)) _severityFilter = "warning";
-                if (_report.Findings.Count > 0)
-                {
-                    if (GUILayout.Button(selected == _report.Findings.Count ? "全不选" : "全选", EditorStyles.toolbarButton))
-                    {
-                        bool next = selected != _report.Findings.Count;
-                        foreach (var f in _report.Findings) f.Selected = next;
-                    }
-                }
+                if (_severityFilter != "all" && !string.Equals(item.Severity, _severityFilter, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var result = XYUIToolkit.Card();
+                var line = XYUIToolkit.Row();
+                line.style.flexWrap = Wrap.Wrap;
+                var toggle = new Toggle { value = item.Selected, tooltip = "包含在 AI 修复上下文中" };
+                toggle.RegisterValueChangedCallback(e => { item.Selected = e.newValue; UpdateSelectAll(); });
+                line.Add(toggle);
+                bool error = string.Equals(item.Severity, "error", StringComparison.OrdinalIgnoreCase);
+                line.Add(XYUIToolkit.StatusBadge(error ? "错误" : "警告", error ? "error" : "warning"));
+                var title = XYUIToolkit.Text(item.Title + "  (" + item.RuleId + ")");
+                title.style.flexGrow = 1;
+                line.Add(title);
+                line.Add(XYUIToolkit.MiniButton("定位", () => PingTarget(item)));
+                result.Add(line);
+                result.Add(XYUIToolkit.Text("目标：" + item.TargetPath, "xy-description"));
+                if (!string.IsNullOrEmpty(item.EvidenceText)) result.Add(XYUIToolkit.Text("证据：" + item.EvidenceText));
+                if (!string.IsNullOrEmpty(item.FixHint)) result.Add(XYUIToolkit.Text("建议：" + item.FixHint));
+                _results.Add(result);
             }
         }
 
-        private void DrawFindingCard(AuditFindingItem item)
+        private void UpdateSelectAll()
         {
-            using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
-            {
-                using (new EditorGUILayout.HorizontalScope())
-                {
-                    item.Selected = EditorGUILayout.Toggle(item.Selected, GUILayout.Width(18));
-                    string tag = item.Severity == "error" ? "[ERROR]" : "[WARN]";
-                    EditorGUILayout.LabelField($"{tag} {item.Title}  ({item.RuleId})", EditorStyles.boldLabel);
-                    if (GUILayout.Button("定位", GUILayout.Width(48)))
-                        PingTarget(item);
-                }
-
-                EditorGUILayout.LabelField("目标: " + item.TargetPath, EditorStyles.miniLabel);
-                if (!string.IsNullOrEmpty(item.EvidenceText))
-                    EditorGUILayout.LabelField("证据: " + item.EvidenceText, EditorStyles.wordWrappedMiniLabel);
-                if (!string.IsNullOrEmpty(item.FixHint))
-                    EditorGUILayout.LabelField("建议: " + item.FixHint, EditorStyles.wordWrappedMiniLabel);
-            }
+            if (_selectAll != null) _selectAll.text = _report.Findings.All(f => f.Selected) ? "全不选" : "全选";
         }
 
         private void UseSelectedFolderOrPrefab()
@@ -252,6 +254,7 @@ namespace Framework.XYEditor.Audit
                 _statusIsError = true;
                 Debug.LogException(ex);
             }
+            UpdateView();
             _repaint();
         }
 

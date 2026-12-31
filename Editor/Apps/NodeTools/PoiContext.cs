@@ -8,7 +8,7 @@ namespace YZJ
 {
     internal static class PoiContext
     {
-        [MenuItem("GameObject/复制点位上下文给 AI", false, 1)]
+        [MenuItem("GameObject/XY Tools/复制点位上下文给 AI", false, 1)]
         private static void Copy()
         {
             var selection = Selection.gameObjects;

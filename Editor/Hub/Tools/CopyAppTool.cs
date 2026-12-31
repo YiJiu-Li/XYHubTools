@@ -8,7 +8,7 @@ namespace Framework.XYEditor.Tools
     /// <summary>
     /// 将 CopyAppPanel 接入 XY_EditorHub 的适配器
     /// </summary>
-    public class CopyAppTool : XYEditorToolBase<CopyAppPanel>
+    public class CopyAppTool : XYUIToolkitToolBase<CopyAppPanel>
     {
         public override string ToolName => "资源复制工具";
         public override string Category => "项目工具";

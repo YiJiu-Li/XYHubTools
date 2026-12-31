@@ -1,61 +1,59 @@
 using System;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor
 {
-    /// <summary>
-    /// 泛型窗口基类 —— 消除所有 Window 壳子中的重复代码。
-    /// 子类仅需实现 CreatePanel 工厂方法 + 提供 MenuItem ShowWindow。
-    /// </summary>
-    /// <typeparam name="TPanel">面板类型，需实现 <see cref="IXYPanel"/></typeparam>
-    public abstract class XYEditorWindowBase<TPanel> : EditorWindow
-        where TPanel : class, IXYPanel
+    // Both the original IXYPanel and the retained IXYUIToolkitPanel are supported.
+    public abstract class XYEditorWindowBase<TPanel> : EditorWindow where TPanel : class
     {
-        private TPanel _panel;
-        private Exception _lastError;
-
-        /// <summary>
-        /// 创建面板实例。基类会自动传入 <see cref="EditorWindow.Repaint"/>。
-        /// </summary>
+        private TPanel panel;
+        private Exception error;
         protected abstract TPanel CreatePanel();
 
         protected virtual void OnEnable()
         {
-            _panel = CreatePanel();
-            _panel.Init();
-        }
-
-        protected virtual void OnDisable()
-        {
-            _panel?.Cleanup();
-        }
-
-        protected virtual void OnGUI()
-        {
-            if (_lastError != null)
-            {
-                EditorGUILayout.HelpBox(
-                    $"工具渲染异常：{_lastError.Message}\n\n{_lastError.StackTrace}",
-                    MessageType.Error
-                );
-                if (GUILayout.Button("重 试"))
-                    _lastError = null;
-                return;
-            }
-
             try
             {
-                _panel?.Draw(position.width);
+                panel = CreatePanel();
+                if (panel is IXYUIToolkitPanel native) native.Init();
+                else if (panel is IXYPanel legacy) legacy.Init();
+                else throw new InvalidOperationException("面板未实现受支持的接口。");
             }
-            catch (Exception e) when (e is not ExitGUIException)
+            catch (Exception ex) { error = ex; }
+        }
+        protected virtual void OnDisable()
+        {
+            try
             {
-                if (Event.current.type == EventType.Repaint)
-                {
-                    _lastError = e;
-                    Debug.LogException(e);
-                    Repaint();
-                }
+                if (panel is IXYUIToolkitPanel native) native.Cleanup();
+                else if (panel is IXYPanel legacy) legacy.Cleanup();
+            }
+            finally { panel = null; error = null; }
+        }
+        public virtual void CreateGUI()
+        {
+            rootVisualElement.Clear();
+            if (!(panel is IXYUIToolkitPanel) && error == null) return;
+            var root = XYUIToolkit.CreateRoot();
+            rootVisualElement.Add(root);
+            if (error == null)
+            {
+                try { XYUIToolkit.Mount(root, ((IXYUIToolkitPanel)panel).CreateGUI()); return; }
+                catch (Exception ex) when (!(ex is ExitGUIException)) { error = ex; }
+            }
+            root.Add(XYUIToolkit.Error(error, () => { OnDisable(); OnEnable(); CreateGUI(); }));
+        }
+        protected virtual void OnGUI()
+        {
+            if (panel is IXYUIToolkitPanel || error != null || !(panel is IXYPanel legacy)) return;
+            try { legacy.Draw(position.width); }
+            catch (Exception ex) when (!(ex is ExitGUIException))
+            {
+                if (Event.current.type != EventType.Repaint) return;
+                error = ex;
+                rootVisualElement.schedule.Execute(CreateGUI);
             }
         }
     }

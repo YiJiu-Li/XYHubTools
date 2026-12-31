@@ -1,0 +1,32 @@
+{
+    "name": "Framework.XYEditor.ArtWorkbench",
+    "rootNamespace": "Framework.XYEditor.ArtWorkbench",
+    "references": [
+        "Framework.XYEditor",
+        "Unity.Timeline"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [
+        "XY_HAS_TIMELINE"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.unity.timeline",
+            "expression": "",
+            "define": "XY_HAS_TIMELINE"
+        },
+        {
+            "name": "com.unity.textmeshpro",
+            "expression": "",
+            "define": "XY_HAS_TMP"
+        }
+    ],
+    "noEngineReferences": false
+}

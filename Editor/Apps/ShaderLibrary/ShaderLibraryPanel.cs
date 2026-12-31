@@ -1,14 +1,15 @@
-﻿// ShaderLibraryPanel.cs — XY 资源库面板（分组下载）
+// ShaderLibraryPanel.cs — XY 资源库面板（分组下载）
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Framework.XYEditor.ShaderLibrary
 {
-    public class ShaderLibraryPanel : IXYPanel
+    public class ShaderLibraryPanel : IXYUIToolkitPanel
     {
         // ── EditorPrefs 键（沿用旧名，保留已有服务器、登录与目录设置） ──
         private const string PREF_URL = "XYShaderLib_URL";
@@ -32,8 +33,7 @@ namespace Framework.XYEditor.ShaderLibrary
         private string _downloadTargetDir = "Assets/ResourceLibrary";
         private bool _preserveStructure = true;
         private bool _resolveDependencies = true;
-        private Vector2 _downloadScroll;
-        private Vector2 _downloadLogScroll;
+        private int _logVersion;
         private List<string> _downloadLog = new();
         private HashSet<string> _allFilePaths = new();
         private HashSet<string> _textFilePaths = new(StringComparer.OrdinalIgnoreCase);
@@ -251,6 +251,7 @@ namespace Framework.XYEditor.ShaderLibrary
             if (string.IsNullOrEmpty(message))
                 return;
             _downloadLog.Add(message);
+            _logVersion++;
             if (_downloadLog.Count > MAX_DOWNLOAD_LOG)
                 _downloadLog.RemoveAt(0);
         }
@@ -259,112 +260,150 @@ namespace Framework.XYEditor.ShaderLibrary
         //  主绘制
         // ═══════════════════════════════════════════════════════════════════
 
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            PollStatusClear();
-
-            // ── 顶部：连接 & 登录 ─────────────────────────────────────────
-            DrawLoginHeader();
-
-            if (!string.IsNullOrEmpty(_statusMsg))
-                DrawStatusBar();
-
-            if (!IsLoggedIn)
+            var root = XYUIToolkit.CreateRoot();
+            var page = new ScrollView();
+            root.Add(page);
+            var account = XYUIToolkit.Card();
+            page.Add(account);
+            var header = XYUIToolkit.Row(); header.style.flexWrap = Wrap.Wrap; account.Add(header);
+            var badge = XYUIToolkit.StatusBadge(""); header.Add(badge);
+            var logout = XYUIToolkit.SecondaryButton("注销", () => { if (!IsBusy) DoLogout(); }); header.Add(logout);
+            var login = new Foldout { text = "连接 / 登录", value = _showLoginBlock };
+            login.RegisterValueChangedCallback(e => _showLoginBlock = e.newValue);
+            account.Add(login);
+            var urlRow = XYUIToolkit.Row();
+            urlRow.style.flexWrap = Wrap.Wrap;
+            var url = new TextField("服务器") { value = _baseUrl };
+            url.AddToClassList("xy-input");
+            url.style.flexGrow = 1;
+            url.style.minWidth = 0;
+            url.RegisterValueChangedCallback(e => _baseUrl = e.newValue);
+            urlRow.Add(url);
+            var ping = XYUIToolkit.SecondaryButton("测试连接", () => { if (!IsBusy) DoHealthCheck(); });
+            urlRow.Add(ping); login.Add(urlRow);
+            var credentials = new VisualElement();
+            login.Add(credentials);
+            var username = new TextField("用户名") { value = _username };
+            username.AddToClassList("xy-input");
+            username.RegisterValueChangedCallback(e => _username = e.newValue);
+            credentials.Add(username);
+            var pass = new TextField("密码") { isPasswordField = !_showPassword, value = _password };
+            pass.AddToClassList("xy-input");
+            pass.RegisterValueChangedCallback(e => _password = e.newValue); credentials.Add(pass);
+            var show = new Toggle("显示密码") { value = _showPassword };
+            show.RegisterValueChangedCallback(e => { _showPassword = e.newValue; pass.isPasswordField = !e.newValue; });
+            credentials.Add(show);
+            var signIn = XYUIToolkit.PrimaryButton("登录", DoLogin);
+            credentials.Add(signIn);
+            var status = XYUIToolkit.StatusBadge(""); page.Add(status);
+            var locked = XYUIToolkit.HelpBox("请先登录以访问资源库。"); page.Add(locked);
+            var downloads = new VisualElement(); page.Add(downloads);
+            var catalog = XYUIToolkit.Card("选择下载分组"); downloads.Add(catalog);
+            var refresh = XYUIToolkit.SecondaryButton("刷新分组", () => { if (!IsBusy) DoLoadMetadata(); });
+            catalog.Add(refresh);
+            string filter = "";
+            int selected = 0;
+            var groups = new ScrollView(); groups.style.maxHeight = 290;
+            void RebuildGroups()
             {
-                EditorGUILayout.HelpBox("请先登录以访问资源库。", MessageType.Info);
-                return;
+                groups.Clear(); selected = 0;
+                foreach (var g in _downloadGroups)
+                {
+                    if (g.Selected) selected += g.Files.Count;
+                    if (!string.IsNullOrEmpty(filter) && g.Name.IndexOf(filter, StringComparison.OrdinalIgnoreCase) < 0
+                        && !g.Files.Exists(f => f.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)) continue;
+                    var row = XYUIToolkit.Row(); row.style.alignItems = Align.FlexStart;
+                    var choose = new Toggle { value = g.Selected, tooltip = "选择此分组" };
+                    choose.RegisterValueChangedCallback(e => { g.Selected = e.newValue; selected += e.newValue ? g.Files.Count : -g.Files.Count; });
+                    row.Add(choose);
+                    var fold = new Foldout { text = $"{g.Name} · {g.Files.Count} 个文件", value = g.Expanded };
+                    fold.style.flexGrow = 1;
+                    fold.style.minWidth = 0;
+                    var toggleText = fold.Q<Label>();
+                    if (toggleText != null) toggleText.style.whiteSpace = WhiteSpace.Normal;
+                    void Populate()
+                    {
+                        fold.contentContainer.Clear();
+                        if (g.Expanded)
+                            foreach (var file in g.Files) fold.Add(XYUIToolkit.Text(file));
+                    }
+                    fold.RegisterValueChangedCallback(e => { g.Expanded = e.newValue; Populate(); });
+                    Populate();
+                    row.Add(fold); groups.Add(row);
+                }
+                if (groups.contentContainer.childCount == 0) groups.Add(XYUIToolkit.EmptyState(_downloadGroups.Count == 0
+                    ? "暂无分组" : "没有匹配的分组", _downloadGroups.Count == 0
+                    ? "刷新分组，或先在 Web 界面创建分组。" : "试试其他分组名或文件路径。"));
             }
-
-            GUILayout.Space(4);
-            DrawDownloadTab(containerWidth);
-
-            XYEditorGUI.DrawFooter(
-                "作者: 依旧 | GitHub: https://github.com/YiJiu-Li",
-                "https://github.com/YiJiu-Li"
-            );
-            EditorGUILayout.Space(10);
-        }
-
-        // ── 连接 & 登录 ───────────────────────────────────────────────────
-        private void DrawLoginHeader()
-        {
-            XYEditorGUI.DrawBox(() =>
+            var search = XYUIToolkit.CreateSearchField("", v => { filter = v; RebuildGroups(); });
+            search.tooltip = "过滤分组名或文件路径"; catalog.Add(search); catalog.Add(groups);
+            var config = XYUIToolkit.Card("下载设置"); downloads.Add(config);
+            var destRow = XYUIToolkit.Row();
+            destRow.style.flexWrap = Wrap.Wrap;
+            var dest = new TextField("目标目录") { value = _downloadTargetDir };
+            dest.AddToClassList("xy-input");
+            dest.style.minWidth = 0;
+            dest.style.flexGrow = 1; dest.RegisterValueChangedCallback(e => _downloadTargetDir = e.newValue); destRow.Add(dest);
+            destRow.Add(XYUIToolkit.SecondaryButton("浏览", () => {
+                string path = EditorUtility.OpenFolderPanel("选择下载目标目录", Application.dataPath, "");
+                if (string.IsNullOrEmpty(path)) return;
+                string chosen = path.Replace('\\','/');
+                string prefix = Path.GetDirectoryName(Application.dataPath).Replace('\\','/').TrimEnd('/') + "/";
+                if (chosen.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) chosen = chosen.Substring(prefix.Length);
+                dest.value = chosen;
+                EditorPrefs.SetString(PREF_DOWNLOAD_DIR, chosen);
+            }));
+            config.Add(destRow);
+            var structure = new Toggle("保留目录结构") { value = _preserveStructure };
+            structure.RegisterValueChangedCallback(e => _preserveStructure = e.newValue); config.Add(structure);
+            var includes = new Toggle("解析文本 #include 依赖") { value = _resolveDependencies };
+            includes.RegisterValueChangedCallback(e => _resolveDependencies = e.newValue); config.Add(includes);
+            config.Add(XYUIToolkit.HelpBox("保留原始字节；仅对服务器标记的文本文件解析 #include。"));
+            var download = XYUIToolkit.PrimaryButton("下载选中分组", () => { if (!IsBusy && selected > 0) DoDownloadGroup(); }); config.Add(download);
+            var cancel = XYUIToolkit.SecondaryButton("取消下载", () => _cancelDownload = true); config.Add(cancel);
+            var logCard = XYUIToolkit.Card("下载日志"); downloads.Add(logCard);
+            logCard.Add(XYUIToolkit.MiniButton("清空", () => { _downloadLog.Clear(); _logVersion++; }));
+            var log = new ScrollView(); log.style.maxHeight = 200; logCard.Add(log);
+            downloads.Add(XYUIToolkit.SecondaryButton("作者：依旧 · GitHub", () => Application.OpenURL("https://github.com/YiJiu-Li")));
+            List<DownloadGroup> loaded = null;
+            int logged = -1, groupCount = -1;
+            bool? previousAuth = null;
+            void Sync()
             {
-                // 折叠开关
-                GUILayout.BeginHorizontal();
-                _showLoginBlock = EditorGUILayout.Foldout(
-                    _showLoginBlock,
-                    IsLoggedIn
-                        ? $"🔗 {_baseUrl}  |  👤 {_currentUser}  ({_currentRole})"
-                        : "🔗 连接 / 登录",
-                    true,
-                    EditorStyles.foldout
-                );
-                GUILayout.FlexibleSpace();
-                using (new EditorGUI.DisabledScope(IsBusy))
+                PollStatusClear();
+                if (previousAuth != IsLoggedIn)
                 {
-                    if (
-                        IsLoggedIn
-                        && GUILayout.Button("注销", EditorStyles.miniButton, GUILayout.Width(40))
-                    )
-                        DoLogout();
+                    previousAuth = IsLoggedIn;
+                    badge.text = IsLoggedIn ? $"{_currentUser} · {_currentRole}" : "尚未登录";
+                    pass.SetValueWithoutNotify(_password);
+                    logout.style.display = downloads.style.display = IsLoggedIn ? DisplayStyle.Flex : DisplayStyle.None;
+                    locked.style.display = credentials.style.display = IsLoggedIn ? DisplayStyle.None : DisplayStyle.Flex;
                 }
-                GUILayout.EndHorizontal();
-
-                if (!_showLoginBlock)
-                    return;
-
-                // 服务器地址
-                GUILayout.BeginHorizontal();
-                GUILayout.Label("服务器", GUILayout.Width(50));
-                _baseUrl = EditorGUILayout.TextField(_baseUrl);
-                using (new EditorGUI.DisabledScope(IsBusy))
+                status.text = _statusMsg;
+                status.style.display = string.IsNullOrEmpty(_statusMsg) ? DisplayStyle.None : DisplayStyle.Flex;
+                status.EnableInClassList("xy-error", _statusError);
+                status.EnableInClassList("xy-success", !_statusError);
+                if (loaded != _downloadGroups || groupCount != _downloadGroups.Count)
                 {
-                    if (GUILayout.Button("测试", EditorStyles.miniButton, GUILayout.Width(36)))
-                        DoHealthCheck();
+                    loaded = _downloadGroups; groupCount = loaded.Count; RebuildGroups();
                 }
-                GUILayout.EndHorizontal();
-
-                if (IsLoggedIn)
-                    return;
-
-                // 用户名 / 密码
-                GUILayout.BeginHorizontal();
-                GUILayout.Label("用户名", GUILayout.Width(50));
-                _username = EditorGUILayout.TextField(_username, GUILayout.ExpandWidth(true));
-                GUILayout.EndHorizontal();
-
-                GUILayout.BeginHorizontal();
-                GUILayout.Label("密  码", GUILayout.Width(50));
-                if (_showPassword)
-                    _password = EditorGUILayout.TextField(_password);
-                else
-                    _password = EditorGUILayout.PasswordField(_password);
-                _showPassword = GUILayout.Toggle(_showPassword, "👁", GUILayout.Width(28));
-                GUILayout.EndHorizontal();
-
-                GUILayout.BeginHorizontal();
-                GUILayout.FlexibleSpace();
-                using (new EditorGUI.DisabledScope(IsBusy))
+                ping.SetEnabled(!IsBusy); signIn.SetEnabled(!IsBusy); logout.SetEnabled(!IsBusy); refresh.SetEnabled(!IsBusy);
+                download.text = $"下载选中分组（{selected} 个基础文件）";
+                download.SetEnabled(selected > 0 && !IsBusy && !string.IsNullOrWhiteSpace(_downloadTargetDir));
+                cancel.style.display = _isDownloading ? DisplayStyle.Flex : DisplayStyle.None;
+                logCard.style.display = _downloadLog.Count > 0 ? DisplayStyle.Flex : DisplayStyle.None;
+                if (logged != _logVersion)
                 {
-                    if (GUILayout.Button("登录", GUILayout.Width(64)))
-                        DoLogin();
+                    logged = _logVersion; log.Clear();
+                    foreach (var line in _downloadLog) log.Add(XYUIToolkit.Text(line));
                 }
-                GUILayout.EndHorizontal();
-            });
+            }
+            Sync();
+            root.schedule.Execute(Sync).Every(180);
+            return root;
         }
-
-        private void DrawStatusBar()
-        {
-            Color prev = GUI.color;
-            GUI.color = _statusError ? new Color(1f, 0.5f, 0.5f) : new Color(0.6f, 1f, 0.7f);
-            GUILayout.Label(_statusMsg, EditorStyles.helpBox);
-            GUI.color = prev;
-        }
-
-        // ═══════════════════════════════════════════════════════════════════
-        //  API 操作
-        // ═══════════════════════════════════════════════════════════════════
 
         private bool IsLoggedIn => !string.IsNullOrEmpty(_token);
 
@@ -451,6 +490,7 @@ namespace Framework.XYEditor.ShaderLibrary
             _textFilePaths.Clear();
             _downloadGroups.Clear();
             _downloadLog.Clear();
+            _logVersion++;
             SetStatus("已注销");
         }
 
@@ -529,157 +569,6 @@ namespace Framework.XYEditor.ShaderLibrary
         //  📦 下载选项卡
         // ═══════════════════════════════════════════════════════════════════
 
-        private void DrawDownloadTab(float containerWidth)
-        {
-            GUILayout.BeginHorizontal(EditorStyles.toolbar);
-            GUILayout.Label("分组下载", EditorStyles.toolbarButton);
-            GUILayout.FlexibleSpace();
-            using (new EditorGUI.DisabledScope(IsBusy))
-            {
-                if (
-                    GUILayout.Button(
-                        "↻ 刷新分组",
-                        EditorStyles.toolbarButton,
-                        GUILayout.Width(72)
-                    )
-                )
-                    DoLoadMetadata();
-            }
-            GUILayout.EndHorizontal();
-
-            if (_downloadGroups.Count == 0)
-            {
-                GUILayout.Space(12);
-                EditorGUILayout.HelpBox(
-                    "尚未加载分组，请点击上方「↻ 刷新分组」，\n或先在 Web 界面创建分组后再刷新。",
-                    MessageType.Info
-                );
-                return;
-            }
-
-            // ── 分组列表 ──────────────────────────────────────────────────
-            XYEditorGUI.DrawSection(
-                "选择分组",
-                () =>
-                {
-                    _downloadScroll = EditorGUILayout.BeginScrollView(
-                        _downloadScroll,
-                        GUILayout.MaxHeight(260)
-                    );
-                    foreach (var g in _downloadGroups)
-                    {
-                        GUILayout.BeginVertical(EditorStyles.helpBox);
-                        GUILayout.BeginHorizontal();
-                        bool newSel = EditorGUILayout.Toggle(g.Selected, GUILayout.Width(18));
-                        if (newSel != g.Selected)
-                        {
-                            g.Selected = newSel;
-                            _repaint();
-                        }
-                        g.Expanded = EditorGUILayout.Foldout(
-                            g.Expanded,
-                            $"🏷 {g.Name}   ({g.Files.Count} 个文件)",
-                            true
-                        );
-                        GUILayout.EndHorizontal();
-                        if (g.Expanded)
-                            foreach (var f in g.Files)
-                                GUILayout.Label($"     📄 {f}", EditorStyles.miniLabel);
-                        GUILayout.EndVertical();
-                    }
-                    EditorGUILayout.EndScrollView();
-                }
-            );
-
-            // ── 下载设置 ──────────────────────────────────────────────────
-            XYEditorGUI.DrawSection(
-                "下载设置",
-                () =>
-                {
-                    GUILayout.BeginHorizontal();
-                    GUILayout.Label("目标目录", GUILayout.Width(60));
-                    _downloadTargetDir = EditorGUILayout.TextField(_downloadTargetDir);
-                    // 先把按钮结果存起来，End 之后再弹对话框，避免 OpenFolderPanel
-                    // 内部抛出 ExitGUIException 时 EndHorizontal 来不及执行
-                    bool browseClicked = GUILayout.Button(
-                        "浏览",
-                        EditorStyles.miniButton,
-                        GUILayout.Width(40)
-                    );
-                    GUILayout.EndHorizontal();
-                    if (browseClicked)
-                    {
-                        string chosen = EditorUtility.OpenFolderPanel(
-                            "选择下载目标目录",
-                            Application.dataPath,
-                            ""
-                        );
-                        if (!string.IsNullOrEmpty(chosen))
-                        {
-                            string dataPath = Application.dataPath;
-                            string projRoot = (Path.GetDirectoryName(dataPath) ?? "")
-                                .Replace('\\', '/')
-                                .TrimEnd('/');
-                            string chosenFwd = chosen.Replace('\\', '/');
-                            if (chosenFwd.StartsWith(projRoot))
-                                chosen = chosenFwd.Substring(projRoot.Length).TrimStart('/');
-                            _downloadTargetDir = chosen;
-                            EditorPrefs.SetString(PREF_DOWNLOAD_DIR, chosen);
-                        }
-                    }
-                    _preserveStructure = EditorGUILayout.Toggle("保留目录结构", _preserveStructure);
-                    _resolveDependencies = EditorGUILayout.Toggle(
-                        "解析文本 #include 依赖",
-                        _resolveDependencies
-                    );
-                    EditorGUILayout.HelpBox(
-                        "所有文件类型都会按原始字节下载；#include 解析只作用于服务器标记为文本的资源。",
-                        MessageType.None
-                    );
-                }
-            );
-
-            // ── 下载按钮 ──────────────────────────────────────────────────
-            int selectedFileCount = 0;
-            foreach (var g in _downloadGroups)
-                if (g.Selected)
-                    selectedFileCount += g.Files.Count;
-
-            GUILayout.Space(4);
-            GUI.enabled =
-                selectedFileCount > 0
-                && !string.IsNullOrWhiteSpace(_downloadTargetDir)
-                && !IsBusy;
-            if (
-                GUILayout.Button(
-                    $"⬇  下载选中分组（{selectedFileCount} 个基础文件）",
-                    GUILayout.Height(32)
-                )
-            )
-                DoDownloadGroup();
-            GUI.enabled = true;
-
-            // ── 日志 ──────────────────────────────────────────────────────
-            if (_downloadLog.Count > 0)
-            {
-                GUILayout.Space(4);
-                GUILayout.BeginHorizontal();
-                GUILayout.Label("下载日志", EditorStyles.miniBoldLabel);
-                GUILayout.FlexibleSpace();
-                if (GUILayout.Button("清空", EditorStyles.miniButton, GUILayout.Width(36)))
-                    _downloadLog.Clear();
-                GUILayout.EndHorizontal();
-                _downloadLogScroll = EditorGUILayout.BeginScrollView(
-                    _downloadLogScroll,
-                    GUILayout.MaxHeight(180)
-                );
-                foreach (var entry in _downloadLog)
-                    GUILayout.Label(entry, EditorStyles.miniLabel);
-                EditorGUILayout.EndScrollView();
-            }
-        }
-
-        // ── 加载元数据（获取分组） ────────────────────────────────────────
         private void DoLoadMetadata()
         {
             string baseUrl = _baseUrl;
@@ -721,6 +610,7 @@ namespace Framework.XYEditor.ShaderLibrary
                 return;
 
             _downloadLog.Clear();
+            _logVersion++;
 
             // 收集选中分组的基础文件
             var fileSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

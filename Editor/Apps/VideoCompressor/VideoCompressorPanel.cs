@@ -1,3 +1,4 @@
+using UnityEngine.UIElements;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -8,7 +9,7 @@ using UnityEngine.Video;
 
 namespace Framework.XYEditor.VideoCompressor
 {
-    public sealed class VideoCompressorPanel : IXYPanel
+    public sealed class VideoCompressorPanel : IXYUIToolkitPanel
     {
         private const string PrefPrefix = "XYHubTools.VideoCompressor.";
         private static string Prefix => PrefPrefix;
@@ -89,7 +90,7 @@ namespace Framework.XYEditor.VideoCompressor
         private int _audioChannels = VideoCompressionDefaults.AudioChannels;
         private bool _overwrite;
         private bool _overwriteSource;
-        private Vector2 _scroll;
+
         private bool _isProcessing;
         private int _activeBatchCount;
         private float _progress;
@@ -157,218 +158,162 @@ namespace Framework.XYEditor.VideoCompressor
             _cancellation?.Cancel();
         }
 
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            _scroll = EditorGUILayout.BeginScrollView(_scroll);
-            GUILayout.Label("视频压缩", XYEditorStyles.CenteredBoldTitle);
-            EditorGUILayout.HelpBox(
-                "默认：H.264 / 720p / 24 fps / CRF 23，音频 AAC / 22050 Hz / 64 kbps / 立体声。"
-                + "可加入多个 VideoClip 批量压缩；默认输出到各自源目录的 Compressed 子目录。"
-                + "勾选“覆盖源文件”时直接用压缩结果替换源视频，操作不可恢复；切换工具会取消任务。",
-                MessageType.Info
-            );
-
-            double now = EditorApplication.timeSinceStartup;
-            if (!_ffmpegChecked || now >= _nextFfmpegCheck)
+            var page = MediaForm.Page();
+            MediaForm.Help(page, "默认 H.264 / 720p / 24 fps / CRF 23，AAC / 22050 Hz / 64 kbps / 立体声。默认输出到源目录下 Compressed/；切换工具会取消任务。");
+            var engine = XYUIToolkit.StatusBadge("FFmpeg");
+            page.Add(engine);
+            var download = MediaForm.FFmpeg(page, () =>
             {
-                _ffmpegChecked = true;
-                _nextFfmpegCheck = now + 2.0;
+                _ffmpegChecked = false;
                 _ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
-                _ffmpegAvailable =
-                    !string.IsNullOrEmpty(_ffmpegPath) && File.Exists(_ffmpegPath);
-            }
-            bool ffmpegAvailable = _ffmpegAvailable;
-            if (ffmpegAvailable)
+                _service = new VideoCompressionService(_ffmpegPath);
+            });
+            var sources = MediaForm.Card(page, "源视频");
+            var entries = new VisualElement();
+            sources.Add(entries);
+            var sourceActions = MediaForm.Row(sources);
+            var add = MediaForm.Button(sourceActions, "添加当前选中的 VideoClip", () =>
             {
-                EditorGUILayout.HelpBox("Windows FFmpeg：已就绪（" + _ffmpegPath + "）", MessageType.None);
-            }
-            else
-            {
-                FFmpegDownloader.DrawStatusOrDownloadBox(() =>
-                {
-                    _ffmpegChecked = false;
-                    _ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
-                    _service = new VideoCompressionService(_ffmpegPath);
-                    _repaint?.Invoke();
-                }, _repaint);
-            }
-
-            DrawSourceList();
-            DrawParameters(ffmpegAvailable);
-
-            GUILayout.Space(6f);
-            if (_isProcessing)
-            {
-                XYEditorGUI.DrawProgressBar(_progress, _status);
-                if (GUILayout.Button(
-                    _activeBatchCount > 1 ? "取消批量压缩" : "取消压缩",
-                    GUILayout.Height(28f)
-                ))
-                {
-                    _cancellation?.Cancel();
-                }
-            }
-            else
-            {
-                int count = _sources.Count;
-                EditorGUI.BeginDisabledGroup(count == 0 || !ffmpegAvailable);
-                string startLabel = count > 1
-                    ? "开始批量压缩（" + count + " 个）"
-                    : "开始压缩";
-                if (GUILayout.Button(startLabel, GUILayout.Height(32f)))
-                    StartCompression();
-                EditorGUI.EndDisabledGroup();
-            }
-
-            if (!_isProcessing && !string.IsNullOrEmpty(_status))
-                EditorGUILayout.HelpBox(_status, MessageType.None);
-
-            DrawOutputs();
-            EditorGUILayout.EndScrollView();
-        }
-
-        private void DrawSourceList()
-        {
-            EditorGUILayout.LabelField("源视频（" + _sources.Count + "）", EditorStyles.boldLabel);
-            if (_sources.Count == 0)
-            {
-                EditorGUILayout.HelpBox(
-                    "在 Project 窗口选中一个或多个 VideoClip，再点击下面的添加按钮。",
-                    MessageType.None
-                );
-            }
-
-            int removeIndex = -1;
-            for (int i = 0; i < _sources.Count; i++)
-            {
-                VideoClip clip = _sources[i];
-                if (clip == null)
-                {
-                    removeIndex = i;
-                    continue;
-                }
-
-                string assetPath = AssetDatabase.GetAssetPath(clip);
-                var content = new GUIContent(
-                    clip.name + "  " + clip.width + " × " + clip.height + "    "
-                    + clip.length.ToString("F1") + " 秒",
-                    assetPath
-                );
-                EditorGUILayout.BeginHorizontal();
-                EditorGUILayout.LabelField(content, GUILayout.ExpandWidth(true));
-                EditorGUI.BeginDisabledGroup(_isProcessing);
-                if (GUILayout.Button("移除", GUILayout.Width(48f)))
-                    removeIndex = i;
-                EditorGUI.EndDisabledGroup();
-                EditorGUILayout.EndHorizontal();
-            }
-
-            if (removeIndex >= 0 && removeIndex < _sources.Count)
-                _sources.RemoveAt(removeIndex);
-
-            bool hasSelection = HasSelectedClips();
-            EditorGUI.BeginDisabledGroup(_isProcessing || !hasSelection);
-            if (GUILayout.Button("添加当前选中的 VideoClip"))
                 AddSelectedClips(true);
-            EditorGUI.EndDisabledGroup();
-
-            EditorGUI.BeginDisabledGroup(_isProcessing || _sources.Count == 0);
-            if (GUILayout.Button("清空列表"))
+                Sources();
+            });
+            var clear = MediaForm.Button(sourceActions, "清空列表", () =>
             {
                 _sources.Clear();
                 _outputPaths.Clear();
                 _status = "列表已清空。";
+                Sources();
+            });
+            void Sources()
+            {
+                _sources.RemoveAll(clip => clip == null);
+                entries.Clear();
+                if (_sources.Count == 0)
+                    entries.Add(XYUIToolkit.EmptyState("还没有待压缩视频", "在 Project 选中一个或多个 VideoClip，再点击添加。"));
+                foreach (var clip in _sources)
+                {
+                    var row = MediaForm.Row(entries);
+                    var label = MediaForm.Note(row, $"{clip.name} · {clip.width} × {clip.height} · {clip.length:F1} 秒");
+                    label.tooltip = AssetDatabase.GetAssetPath(clip);
+                    label.style.flexGrow = 1;
+                    MediaForm.Button(row, "移除", () =>
+                    {
+                        _sources.Remove(clip);
+                        Sources();
+                    });
+                }
             }
-            EditorGUI.EndDisabledGroup();
+
+            var settings = MediaForm.Card(page, "压缩参数");
+            void Parameters()
+            {
+                settings.Clear();
+                settings.Add(XYUIToolkit.SectionHeader("输出策略"));
+                MediaForm.Check(settings, "直接覆盖源视频（不可恢复）", _overwriteSource, v =>
+                {
+                    _overwriteSource = v;
+                    if (v)
+                        _overwrite = false;
+                    Parameters();
+                });
+                if (_overwriteSource)
+                    MediaForm.Help(settings, "仅支持 .mp4 源文件。压缩后将替换原视频，无法恢复。", HelpBoxMessageType.Error);
+                MediaForm.Check(settings, "覆盖已有输出文件", _overwrite, v =>
+                {
+                    _overwrite = v;
+                    Parameters();
+                }).SetEnabled(!_overwriteSource);
+                if (_overwrite)
+                    MediaForm.Help(settings, "仅替换本工具生成的 <源名>.compressed.mp4，原视频保持不变。", HelpBoxMessageType.Warning);
+                settings.Add(XYUIToolkit.SectionHeader("视频"));
+                MediaForm.Choice(settings, "视频编码", (int)_codec, CodecLabels, i => _codec = (VideoCodecKind)i);
+                MediaForm.Choice(settings, "分辨率", (int)_resolution, ResolutionLabels, i => _resolution = (VideoResolutionLimit)i);
+                MediaForm.Choice(settings, "帧率", (int)_frameRate, FrameRateLabels, i => _frameRate = (VideoFrameRate)i);
+                MediaForm.Choice(settings, "质量", (int)_quality, QualityLabels, i => _quality = (VideoQuality)i);
+                settings.Add(XYUIToolkit.SectionHeader("音频"));
+                MediaForm.Choice(settings, "音频编码", (int)_audioCodec, AudioCodecLabels, i => _audioCodec = (AudioCodecKind)i);
+                MediaForm.Choice(settings, "采样率", Array.IndexOf(AudioSampleRates, _audioSampleRate), AudioSampleRateLabels, i => _audioSampleRate = AudioSampleRates[i]);
+                MediaForm.Choice(settings, "音频码率", Array.IndexOf(AudioBitRates, _audioBitRateKbps), AudioBitRateLabels, i => _audioBitRateKbps = AudioBitRates[i]);
+                MediaForm.Choice(settings, "声道", _audioChannels, AudioChannelLabels, i => _audioChannels = i);
+                MediaForm.Button(settings, "恢复默认参数", () =>
+                {
+                    ResetDefaults();
+                    Parameters();
+                });
+            }
+
+            var run = MediaForm.Card(page, "执行");
+            var start = MediaForm.Button(run, "开始压缩", null, true);
+            var cancel = MediaForm.Button(run, "取消压缩", () => _cancellation?.Cancel());
+            var bar = MediaForm.Progress(run);
+            var status = MediaForm.Note(run, "");
+            var outputs = MediaForm.Card(page, "输出文件");
+            int priorOutputs = -1;
+            void Outputs()
+            {
+                priorOutputs = _outputPaths.Count;
+                outputs.Clear();
+                outputs.Add(XYUIToolkit.SectionHeader($"输出文件（{priorOutputs}）"));
+                foreach (var path in _outputPaths)
+                {
+                    var row = MediaForm.Row(outputs);
+                    MediaForm.Note(row, ToDisplayPath(path)).style.flexGrow = 1;
+                    MediaForm.Button(row, "显示", () => EditorUtility.RevealInFinder(path));
+                }
+            }
+
+            void Sync()
+            {
+                double now = EditorApplication.timeSinceStartup;
+                if (!_ffmpegChecked || now >= _nextFfmpegCheck)
+                {
+                    _ffmpegChecked = true;
+                    _nextFfmpegCheck = now + 2;
+                    _ffmpegPath = VideoCompressionService.ResolveFFmpegPath();
+                    _ffmpegAvailable = !string.IsNullOrEmpty(_ffmpegPath) && File.Exists(_ffmpegPath);
+                    engine.text = "FFmpeg · " + (_ffmpegAvailable ? "已就绪" : "未安装");
+                    engine.tooltip = _ffmpegPath;
+                    engine.EnableInClassList("xy-success", _ffmpegAvailable);
+                    engine.EnableInClassList("xy-warning", !_ffmpegAvailable);
+                    MediaForm.Visible(download, !_ffmpegAvailable);
+                }
+
+                add.SetEnabled(!_isProcessing && HasSelectedClips());
+                clear.SetEnabled(!_isProcessing && _sources.Count > 0);
+                entries.SetEnabled(!_isProcessing);
+                settings.SetEnabled(!_isProcessing);
+                start.text = _sources.Count > 1 ? $"开始批量压缩（{_sources.Count} 个）" : "开始压缩";
+                start.SetEnabled(_ffmpegAvailable && _sources.Count > 0);
+                MediaForm.Visible(start, !_isProcessing);
+                MediaForm.Visible(cancel, _isProcessing);
+                MediaForm.Visible(bar, _isProcessing);
+                if (_isProcessing)
+                {
+                    bar.value = _progress;
+                    bar.title = Mathf.RoundToInt(100 * _progress) + "%";
+                }
+
+                status.text = _status;
+                if (priorOutputs != _outputPaths.Count)
+                    Outputs();
+                MediaForm.Visible(outputs, !_isProcessing && _outputPaths.Count > 0);
+            }
+
+            start.clicked += () =>
+            {
+                if (!_isProcessing)
+                    StartCompression();
+                Sync();
+            };
+            Sources();
+            Parameters();
+            Sync();
+            page.schedule.Execute(Sync).Every(200);
+            return page;
         }
 
-        private void DrawParameters(bool ffmpegAvailable)
-        {
-            EditorGUI.BeginDisabledGroup(_isProcessing);
-            _overwriteSource = EditorGUILayout.ToggleLeft(
-                "覆盖源文件（直接替换输入视频，不可恢复）",
-                _overwriteSource
-            );
-            if (_overwriteSource)
-            {
-                _overwrite = false;
-                EditorGUILayout.HelpBox(
-                    "将直接用压缩结果替换源视频，原文件无法恢复，且仅支持 .mp4 源文件。",
-                    MessageType.Error
-                );
-            }
-
-            EditorGUI.BeginDisabledGroup(_overwriteSource);
-            _overwrite = EditorGUILayout.ToggleLeft("覆盖已有输出文件", _overwrite);
-            EditorGUI.EndDisabledGroup();
-            if (_overwrite)
-            {
-                EditorGUILayout.HelpBox(
-                    "仅替换本工具生成的 <源名>.compressed.mp4；源视频不会被修改。",
-                    MessageType.Warning
-                );
-            }
-
-            EditorGUILayout.Space(4f);
-            EditorGUILayout.LabelField("视频", EditorStyles.boldLabel);
-            _codec = (VideoCodecKind)EditorGUILayout.Popup("视频编码", (int)_codec, CodecLabels);
-            _resolution = (VideoResolutionLimit)EditorGUILayout.Popup(
-                "分辨率",
-                (int)_resolution,
-                ResolutionLabels
-            );
-            _frameRate = (VideoFrameRate)EditorGUILayout.Popup(
-                "帧率",
-                (int)_frameRate,
-                FrameRateLabels
-            );
-            _quality = (VideoQuality)EditorGUILayout.Popup(
-                "质量",
-                (int)_quality,
-                QualityLabels
-            );
-
-            EditorGUILayout.Space(4f);
-            EditorGUILayout.LabelField("音频", EditorStyles.boldLabel);
-            _audioCodec = (AudioCodecKind)EditorGUILayout.Popup(
-                "音频编码",
-                (int)_audioCodec,
-                AudioCodecLabels
-            );
-            int sampleRateIndex = Mathf.Max(0, Array.IndexOf(AudioSampleRates, _audioSampleRate));
-            sampleRateIndex = EditorGUILayout.Popup("采样率", sampleRateIndex, AudioSampleRateLabels);
-            _audioSampleRate = AudioSampleRates[
-                Mathf.Clamp(sampleRateIndex, 0, AudioSampleRates.Length - 1)
-            ];
-            int bitRateIndex = Mathf.Max(0, Array.IndexOf(AudioBitRates, _audioBitRateKbps));
-            bitRateIndex = EditorGUILayout.Popup("音频码率", bitRateIndex, AudioBitRateLabels);
-            _audioBitRateKbps = AudioBitRates[
-                Mathf.Clamp(bitRateIndex, 0, AudioBitRates.Length - 1)
-            ];
-            _audioChannels = EditorGUILayout.Popup("声道", _audioChannels, AudioChannelLabels);
-
-            if (GUILayout.Button("恢复默认参数"))
-                ResetDefaults();
-            EditorGUI.EndDisabledGroup();
-        }
-
-        private void DrawOutputs()
-        {
-            if (_isProcessing || _outputPaths.Count == 0)
-                return;
-
-            EditorGUILayout.Space(4f);
-            EditorGUILayout.LabelField("输出文件（" + _outputPaths.Count + "）", EditorStyles.boldLabel);
-            for (int i = 0; i < _outputPaths.Count; i++)
-            {
-                string outputPath = _outputPaths[i];
-                EditorGUILayout.BeginHorizontal();
-                EditorGUILayout.LabelField(ToDisplayPath(outputPath), EditorStyles.miniLabel);
-                if (GUILayout.Button("显示", GUILayout.Width(48f)))
-                    EditorUtility.RevealInFinder(outputPath);
-                EditorGUILayout.EndHorizontal();
-            }
-        }
 
         private void AddSelectedClips(bool reportStatus)
         {

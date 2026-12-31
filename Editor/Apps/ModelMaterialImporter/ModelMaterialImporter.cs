@@ -490,14 +490,14 @@ namespace YZJ
 
         #region 手动处理菜单
 
-        [MenuItem("Assets/XY Hub Tools/Model Material Importer/处理模型材质", false, 100)]
+        [MenuItem("Assets/XY Tools/Model Material Importer/处理模型材质", false, 100)]
         private static void ProcessSelectedModels()
         {
             try { Debug.Log(ProcessModels(Selection.objects.Select(o => AssetDatabase.GetAssetPath(o)))); }
             catch (Exception ex) { Debug.LogError(ex.Message); }
         }
 
-        [MenuItem("Assets/XY Hub Tools/Model Material Importer/处理模型材质", true)]
+        [MenuItem("Assets/XY Tools/Model Material Importer/处理模型材质", true)]
         private static bool ProcessSelectedModelsValidate()
         {
             foreach (var obj in Selection.objects)

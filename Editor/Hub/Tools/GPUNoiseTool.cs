@@ -8,7 +8,7 @@ namespace Framework.XYEditor.Tools
     /// <summary>
     /// GPU 噪声生成器 —— 工具集适配器（直接嵌入右侧容器）
     /// </summary>
-    public class GPUNoiseTool : XYEditorToolBase<GPUNoisePanel>
+    public class GPUNoiseTool : XYUIToolkitToolBase<GPUNoisePanel>
     {
         public override string ToolName => "GPU 噪声生成器";
         public override string Category => "贴图工具";

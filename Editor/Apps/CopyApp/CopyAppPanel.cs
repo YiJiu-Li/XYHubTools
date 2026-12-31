@@ -8,15 +8,16 @@ using System.Threading.Tasks;
 using Framework.XYEditor;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
 
 namespace YiJiu.UnityCopyApp
 {
     /// <summary>
-    /// 资源复制面板 —— 独立渲染逻辑，可嵌入任意 GUILayout.BeginArea 区域，
+    /// 资源复制面板 —— 原生 UI Toolkit 视图，
     /// 也可由 CopyAppWindow 作为独立窗口使用。
     /// </summary>
-    public class CopyAppPanel : IXYPanel
+    public class CopyAppPanel : IXYUIToolkitPanel
     {
         // ── 枚举 ──────────────────────────────────────────────────────────
         private enum CopyMode
@@ -33,7 +34,6 @@ namespace YiJiu.UnityCopyApp
         private string currentStatus = "";
         private CancellationTokenSource cancellationTokenSource;
         private bool showDetailedLogs = false;
-        private Vector2 logScrollPosition;
         private List<LogEntry> logEntries = new();
         private int maxLogEntries = 100;
         private CopyMode currentMode = CopyMode.Directory;
@@ -61,7 +61,6 @@ namespace YiJiu.UnityCopyApp
         private class LogEntry
         {
             public string message;
-            public Color color = Color.white;
             public DateTime timestamp = DateTime.Now;
         }
 
@@ -129,274 +128,165 @@ namespace YiJiu.UnityCopyApp
             }
         }
 
-        /// <summary>
-        /// 主绘制方法：在调用前需已进入 GUILayout.BeginArea(rect)。
-        /// </summary>
-        /// <param name="containerWidth">当前容器可用宽度（px），供内部布局参考</param>
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            GUILayout.Label("资源复制工具", XYEditorStyles.CenteredBoldTitle);
-
-            currentMode = (CopyMode)EditorGUILayout.EnumPopup("复制模式:", currentMode);
-
-            EditorGUI.BeginDisabledGroup(isProcessing);
-            if (currentMode == CopyMode.Directory)
-                DrawDirectoryModeGUI();
-            else
-                DrawSingleFileModeGUI();
-            EditorGUI.EndDisabledGroup();
-
-            showDetailedLogs = EditorGUILayout.Toggle("显示详细日志", showDetailedLogs);
-
-            GUILayout.Space(10);
-
-            if (isProcessing)
+            var root = XYUIToolkit.CreateRoot();
+            var page = new ScrollView();
+            root.Add(page);
+            var settings = XYUIToolkit.Card("复制来源与目标");
+            page.Add(settings);
+            var fields = new VisualElement();
+            void BuildFields()
             {
-                XYEditorGUI.DrawProgressBar(progress, currentStatus);
-                if (GUILayout.Button("取消操作"))
-                    cancellationTokenSource?.Cancel();
-            }
-            else
-            {
-                if (GUILayout.Button("开始复制"))
+                fields.Clear();
+                bool dir = currentMode == CopyMode.Directory;
+                if (dir)
                 {
-                    if (currentMode == CopyMode.Directory)
-                    {
-                        if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(destinationPath))
-                        {
-                            EditorUtility.DisplayDialog("错误", "请选择源目录和目标目录", "确定");
-                            return;
-                        }
-                        string srcAbs = ResolvePath(sourcePath);
-                        string dstAbs = ResolvePath(destinationPath);
-                        if (!Directory.Exists(srcAbs))
-                        {
-                            EditorUtility.DisplayDialog("错误", "源目录不存在：" + srcAbs, "确定");
-                            return;
-                        }
-                        if (IsSameOrInside(srcAbs, dstAbs) || IsSameOrInside(dstAbs, srcAbs))
-                        {
-                            EditorUtility.DisplayDialog(
-                                "错误",
-                                "源目录和目标目录不能相同或互相包含：\n" + srcAbs + "\n" + dstAbs,
-                                "确定"
-                            );
-                            return;
-                        }
-                        logEntries.Clear();
-                        StartCopyOperation(srcAbs, dstAbs);
-                    }
-                    else
-                    {
-                        if (sourceAsset == null || string.IsNullOrEmpty(singleFileDestinationPath))
-                        {
-                            EditorUtility.DisplayDialog("错误", "请选择源文件和目标目录", "确定");
-                            return;
-                        }
-                        string assetPath = AssetDatabase.GetAssetPath(sourceAsset);
-                        if (string.IsNullOrEmpty(assetPath))
-                        {
-                            EditorUtility.DisplayDialog("错误", "无法获取所选资源的路径", "确定");
-                            return;
-                        }
-                        if (AssetDatabase.IsValidFolder(assetPath))
-                        {
-                            EditorUtility.DisplayDialog(
-                                "错误",
-                                "单文件模式请选择具体的资源文件，而不是文件夹；复制整个文件夹请使用目录模式。",
-                                "确定"
-                            );
-                            return;
-                        }
-                        logEntries.Clear();
-                        StartSingleFileCopyOperation(assetPath);
-                    }
+                    fields.Add(Folder("源目录", sourcePath, x => sourcePath = x));
+                    fields.Add(Folder("目标目录", destinationPath, x => destinationPath = x));
                 }
-            }
-
-            GUILayout.Space(10);
-            DrawLogArea(containerWidth);
-
-            XYEditorGUI.DrawFooter(
-                "作者: 依旧 | GitHub: https://github.com/YiJiu-Li",
-                "https://github.com/YiJiu-Li"
-            );
-        }
-
-        // ═══════════════════════════════════════════════════════════════════
-        //  绘制子区域
-        // ═══════════════════════════════════════════════════════════════════
-
-        private void DrawDirectoryModeGUI()
-        {
-            sourcePath = XYEditorGUI.FolderPathField("源目录:", sourcePath, "选择源目录");
-            destinationPath = XYEditorGUI.FolderPathField(
-                "目标目录:",
-                destinationPath,
-                "选择目标目录"
-            );
-
-            includeDependencies = EditorGUILayout.Toggle(
-                new GUIContent(
-                    "包含外部依赖",
-                    "复制被引用的文件夹外资源（材质、贴图、预制体等），使副本成为独立的新资源；关闭后副本仍会引用原资源"
-                ),
-                includeDependencies
-            );
-            if (includeDependencies)
-            {
-                includePackages = EditorGUILayout.Toggle(
-                    "包含Packages依赖",
-                    includePackages
-                );
-                if (!includePackages)
-                    EditorGUILayout.HelpBox(
-                        "不包含Packages依赖：以 'Packages/' 开头的依赖不会复制，副本仍引用包内资源。",
-                        MessageType.Info
-                    );
-            }
-            else
-            {
-                EditorGUILayout.HelpBox(
-                    "未包含外部依赖：副本中指向源目录外资源的引用仍指向原资源，只有源目录内的资源会被复制并重新分配 GUID。",
-                    MessageType.Warning
-                );
-            }
-
-            includeCodes = EditorGUILayout.Toggle("包含代码文件", includeCodes);
-            overwriteExisting = EditorGUILayout.Toggle(
-                new GUIContent(
-                    "覆盖目标已存在的文件",
-                    "目标位置已存在同名文件时：不勾选则跳过（保留目标原文件）；勾选则覆盖并生成新 GUID"
-                ),
-                overwriteExisting
-            );
-
-            XYEditorGUI.DrawSection(
-                "代码文件过滤项（不勾选时将排除以下文件类型）：",
-                () =>
-                {
-                    GUI.enabled = false;
-                    foreach (var ext in GetCodeExtensions())
-                        EditorGUILayout.Toggle(ext, true);
-                    GUI.enabled = true;
-                }
-            );
-
-            if (includeCodes)
-                EditorGUILayout.HelpBox(
-                    "包含代码文件选项将复制脚本(.cs)和其他代码相关文件。",
-                    MessageType.Info
-                );
-            else
-                EditorGUILayout.HelpBox(
-                    "未勾选包含代码文件：脚本不会复制，副本中的脚本引用仍指向原脚本。",
-                    MessageType.Info
-                );
-        }
-
-        private void DrawSingleFileModeGUI()
-        {
-            EditorGUILayout.BeginHorizontal();
-            sourceAsset = EditorGUILayout.ObjectField(
-                "源资源文件:",
-                sourceAsset,
-                typeof(Object),
-                false
-            );
-            EditorGUILayout.EndHorizontal();
-
-            singleFileDestinationPath = XYEditorGUI.FolderPathField(
-                "目标目录:",
-                singleFileDestinationPath,
-                "选择目标目录"
-            );
-
-            XYEditorGUI.DrawSection(
-                "复制选项：",
-                () =>
-                {
-                    includeCodes = EditorGUILayout.Toggle("包含代码文件", includeCodes);
-                    includePackages = EditorGUILayout.Toggle("包含Packages依赖", includePackages);
-                    overwriteExisting = EditorGUILayout.Toggle(
-                        new GUIContent(
-                            "覆盖目标已存在的文件",
-                            "目标位置已存在同名文件时：不勾选则跳过（保留目标原文件）；勾选则覆盖并生成新 GUID"
-                        ),
-                        overwriteExisting
-                    );
-                    if (!includePackages)
-                        EditorGUILayout.HelpBox(
-                            "不包含Packages依赖选项将排除所有以 'Packages/' 开头的依赖文件。",
-                            MessageType.Info
-                        );
-                }
-            );
-
-            XYEditorGUI.DrawSection(
-                "代码文件过滤项（不勾选时将排除以下文件类型）：",
-                () =>
-                {
-                    GUI.enabled = false;
-                    foreach (var ext in GetCodeExtensions())
-                        EditorGUILayout.Toggle(ext, true);
-                    GUI.enabled = true;
-                }
-            );
-
-            if (includeCodes)
-                EditorGUILayout.HelpBox(
-                    "包含代码文件选项将复制脚本(.cs)和其他代码相关文件。",
-                    MessageType.Info
-                );
-            else
-                EditorGUILayout.HelpBox(
-                    "未勾选包含代码文件：脚本不会复制，副本中的脚本引用仍指向原脚本。",
-                    MessageType.Info
-                );
-        }
-
-        private void DrawLogArea(float containerWidth)
-        {
-            GUILayout.Label("日志输出:", XYEditorStyles.LogTitle);
-
-            EditorGUILayout.BeginVertical(EditorStyles.helpBox);
-            logScrollPosition = EditorGUILayout.BeginScrollView(
-                logScrollPosition,
-                GUILayout.Height(200)
-            );
-
-            foreach (var log in logEntries)
-            {
-                Rect logRect = EditorGUILayout.GetControlRect(
-                    false,
-                    XYEditorStyles.LogEntry.CalcHeight(
-                        new GUIContent(log.message),
-                        containerWidth - 30
-                    )
-                );
-                Color bg = Color.clear;
-                if (log.message.Contains("❌"))
-                    bg = new Color(0.6f, 0.1f, 0.1f, 0.1f);
-                else if (log.message.Contains("⚠️"))
-                    bg = new Color(0.6f, 0.6f, 0.1f, 0.1f);
-                else if (log.message.Contains("✅"))
-                    bg = new Color(0.1f, 0.5f, 0.1f, 0.1f);
                 else
-                    bg = new Color(0.2f, 0.2f, 0.2f, 0.05f);
-                EditorGUI.DrawRect(logRect, bg);
-                GUI.contentColor = log.color;
-                EditorGUI.LabelField(logRect, log.message, XYEditorStyles.LogEntry);
+                {
+                    fields.Add(XYUIToolkit.CreateObjectField<Object>("源资源文件", sourceAsset, x => sourceAsset = x));
+                    fields.Add(Folder("目标目录", singleFileDestinationPath, x => singleFileDestinationPath = x));
+                }
+                fields.Add(XYUIToolkit.Divider());
+                Toggle Flag(string label, bool initial, Action<bool> setter)
+                {
+                    var toggle = new Toggle(label) { value = initial };
+                    toggle.RegisterValueChangedCallback(e => { setter(e.newValue); });
+                    fields.Add(toggle);
+                    return toggle;
+                }
+                var options = new VisualElement();
+                if (dir) Flag("包含外部依赖", includeDependencies, x => { includeDependencies = x; BuildFields(); });
+                if (!dir || includeDependencies)
+                {
+                    Flag("包含 Packages 依赖", includePackages, x => { includePackages = x; BuildFields(); });
+                    if (!includePackages) options.Add(XYUIToolkit.HelpBox("不复制 Packages 内的依赖，副本仍引用包内资源。"));
+                }
+                else options.Add(XYUIToolkit.HelpBox("不复制外部依赖，副本仍引用源目录外的资源。", HelpBoxMessageType.Warning));
+                Flag("包含代码文件", includeCodes, x => { includeCodes = x; BuildFields(); });
+                options.Add(XYUIToolkit.Text((includeCodes ? "包含代码：" : "保留原脚本引用，不复制：") + string.Join(", ", GetCodeExtensions())));
+                Flag("覆盖目标已存在的文件", overwriteExisting, x => overwriteExisting = x).tooltip =
+                    "不勾选时保留目标原文件；覆盖时重新分配 GUID。";
+                fields.Add(options);
             }
-            GUI.contentColor = Color.white;
-
-            EditorGUILayout.EndScrollView();
-            EditorGUILayout.EndVertical();
+            settings.Add(XYUIToolkit.TabBar(new[] {"目录复制", "单文件复制"}, (int)currentMode, index => {
+                currentMode = (CopyMode)index; BuildFields();
+            }));
+            settings.Add(fields);
+            BuildFields();
+            var run = XYUIToolkit.Card("执行");
+            page.Add(run);
+            var details = new Toggle("显示详细日志") { value = showDetailedLogs };
+            details.RegisterValueChangedCallback(e => showDetailedLogs = e.newValue);
+            run.Add(details);
+            var bar = new ProgressBar { lowValue = 0, highValue = 1 };
+            run.Add(bar);
+            var start = XYUIToolkit.PrimaryButton("开始复制", () => { if (!isProcessing) BeginFromForm(); });
+            var cancel = XYUIToolkit.DangerButton("取消操作", () => cancellationTokenSource?.Cancel());
+            run.Add(start); run.Add(cancel);
+            var logCard = XYUIToolkit.Card("日志输出");
+            var logs = new ScrollView();
+            logs.style.maxHeight = 240;
+            logCard.Add(logs);
+            page.Add(logCard);
+            page.Add(XYUIToolkit.SecondaryButton("作者：依旧 · GitHub", () => Application.OpenURL("https://github.com/YiJiu-Li")));
+            LogEntry last = null;
+            void Sync()
+            {
+                settings.SetEnabled(!isProcessing);
+                start.style.display = isProcessing ? DisplayStyle.None : DisplayStyle.Flex;
+                cancel.style.display = isProcessing ? DisplayStyle.Flex : DisplayStyle.None;
+                bar.style.display = isProcessing ? DisplayStyle.Flex : DisplayStyle.None;
+                bar.value = progress; bar.title = currentStatus;
+                var tail = logEntries.Count > 0 ? logEntries[logEntries.Count - 1] : null;
+                if (tail == last) return;
+                last = tail;
+                logs.Clear();
+                foreach (var item in logEntries)
+                    logs.Add(XYUIToolkit.Text("[" + item.timestamp.ToString("HH:mm:ss") + "] " + item.message));
+            }
+            Sync();
+            root.schedule.Execute(Sync).Every(160);
+            return root;
         }
 
-        // ═══════════════════════════════════════════════════════════════════
-        //  复制操作
-        // ═══════════════════════════════════════════════════════════════════
+        private static VisualElement Folder(string label, string value, Action<string> change)
+        {
+            var row = XYUIToolkit.Row();
+            var field = new TextField(label) { value = value ?? "" };
+            field.style.flexGrow = 1;
+            field.style.flexShrink = 1;
+            field.style.flexBasis = 0;
+            field.style.minWidth = 0;
+            field.AddToClassList("xy-input");
+            field.RegisterValueChangedCallback(e => change(e.newValue));
+            row.Add(field);
+            row.Add(XYUIToolkit.SecondaryButton("浏览", () => {
+                var picked = EditorUtility.OpenFolderPanel("选择" + label, field.value, "");
+                if (!string.IsNullOrEmpty(picked)) field.value = picked;
+            }));
+            XYUIToolkit.BindDragDrop(row, refs => refs.Length == 1 && AssetDatabase.IsValidFolder(AssetDatabase.GetAssetPath(refs[0])),
+                refs => field.value = AssetDatabase.GetAssetPath(refs[0]));
+            return row;
+        }
+
+        private void BeginFromForm()
+        {
+            if (currentMode == CopyMode.Directory)
+            {
+                if (string.IsNullOrEmpty(sourcePath) || string.IsNullOrEmpty(destinationPath))
+                {
+                    EditorUtility.DisplayDialog("错误", "请选择源目录和目标目录", "确定");
+                    return;
+                }
+                string srcAbs = ResolvePath(sourcePath);
+                string dstAbs = ResolvePath(destinationPath);
+                if (!Directory.Exists(srcAbs))
+                {
+                    EditorUtility.DisplayDialog("错误", "源目录不存在：" + srcAbs, "确定");
+                    return;
+                }
+                if (IsSameOrInside(srcAbs, dstAbs) || IsSameOrInside(dstAbs, srcAbs))
+                {
+                    EditorUtility.DisplayDialog(
+                        "错误",
+                        "源目录和目标目录不能相同或互相包含：\n" + srcAbs + "\n" + dstAbs,
+                        "确定"
+                    );
+                    return;
+                }
+                logEntries.Clear();
+                StartCopyOperation(srcAbs, dstAbs);
+            }
+            else
+            {
+                if (sourceAsset == null || string.IsNullOrEmpty(singleFileDestinationPath))
+                {
+                    EditorUtility.DisplayDialog("错误", "请选择源文件和目标目录", "确定");
+                    return;
+                }
+                string assetPath = AssetDatabase.GetAssetPath(sourceAsset);
+                if (string.IsNullOrEmpty(assetPath))
+                {
+                    EditorUtility.DisplayDialog("错误", "无法获取所选资源的路径", "确定");
+                    return;
+                }
+                if (AssetDatabase.IsValidFolder(assetPath))
+                {
+                    EditorUtility.DisplayDialog(
+                        "错误",
+                        "单文件模式请选择具体的资源文件，而不是文件夹；复制整个文件夹请使用目录模式。",
+                        "确定"
+                    );
+                    return;
+                }
+                logEntries.Clear();
+                StartSingleFileCopyOperation(assetPath);
+            }
+        }
 
         private void StartCopyOperation(string srcAbs, string dstAbs)
         {
@@ -947,40 +837,10 @@ namespace YiJiu.UnityCopyApp
 
         private void AddLog(string message, LogType logType = LogType.Log, bool forceShow = false)
         {
-            Color color;
-            string formattedMessage = message;
-
-            switch (logType)
-            {
-                case LogType.Warning:
-                    color = new Color(1f, 0.9f, 0.2f);
-                    formattedMessage = $"<color=#FFD700>⚠️ {message}</color>";
-                    break;
-                case LogType.Error:
-                    color = new Color(1f, 0.3f, 0.3f);
-                    formattedMessage = $"<color=#FF4500>❌ {message}</color>";
-                    break;
-                default:
-                    if (message.Contains("完成") || message.Contains("成功"))
-                    {
-                        color = new Color(0.3f, 1f, 0.6f);
-                        formattedMessage = $"<color=#00FF7F>✅ {message}</color>";
-                    }
-                    else if (message.Contains("复制文件:"))
-                    {
-                        color = new Color(0.7f, 0.7f, 1f);
-                        formattedMessage = $"<color=#B0C4DE>📄 {message}</color>";
-                    }
-                    else if (message.Contains("---"))
-                    {
-                        color = new Color(0.7f, 0.7f, 0.7f);
-                    }
-                    else
-                    {
-                        color = new Color(0.9f, 0.9f, 0.9f);
-                    }
-                    break;
-            }
+            string prefix = logType == LogType.Error ? "错误："
+                : logType == LogType.Warning ? "警告："
+                : message.Contains("完成") || message.Contains("成功") ? "✓ " : "";
+            string formattedMessage = prefix + message;
 
             PostToMain(() =>
             {
@@ -990,7 +850,6 @@ namespace YiJiu.UnityCopyApp
                         new LogEntry
                         {
                             message = formattedMessage,
-                            color = color,
                             timestamp = DateTime.Now,
                         }
                     );

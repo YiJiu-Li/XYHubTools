@@ -5,7 +5,7 @@ using UnityEngine;
 
 public class FindNodePath : EditorWindow
 {
-    [MenuItem("GameObject/导出节点路径", false, 0)]
+    [MenuItem("GameObject/XY Tools/导出节点路径", false, 0)]
     private static void ExportNodePath()
     {
         var lines = new List<string>();

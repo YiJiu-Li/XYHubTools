@@ -51,17 +51,14 @@ namespace Framework.XYEditor
         private HashSet<string> _favorites = new();
         private List<string> _recents = new();
         private IXYEditorTool _activeTool;
-        private Vector2 _listScroll;
         private string _searchText = "";
         private float _listWidth = DEFAULT_LIST_W;
-        private bool _isDragging;
         private readonly List<IXYEditorTool> _navList = new();
         private readonly Dictionary<IXYEditorTool, XY_ToolFloatWindow> _floatWindows = new();
         private bool IsPopped =>
             _activeTool != null && _floatWindows.TryGetValue(_activeTool, out var w) && w != null;
 
         private Exception _lastError;
-        private string _lastErrorStack;
 
         // -- 入口 ------------------------------------------------------------
         [MenuItem("XY Tools/编辑器工具集 &e")]
@@ -102,7 +99,7 @@ namespace Framework.XYEditor
 
         private void OnDisable()
         {
-            if (!IsPopped) _activeTool?.OnDisable();
+            ClearActive();
             _activeTool = null;
             foreach (var window in _floatWindows.Values)
                 if (window != null) window.DetachHub();
@@ -113,6 +110,39 @@ namespace Framework.XYEditor
             SaveFoldedCats();
         }
 
+        private static readonly string[] CategoryOrder =
+            { "AI 与服务", "美术与资产", "Rokid 专项", "工程工具", "关于" };
+
+        private static string NormalizeCategory(string raw)
+        {
+            switch ((raw ?? "").Trim())
+            {
+                case "AI":
+                case "服务":
+                    return "AI 与服务";
+                case "动画工具":
+                case "模型工具":
+                case "贴图工具":
+                case "资源":
+                case "资源管理":
+                    return "美术与资产";
+                case "Rokid":
+                    return "Rokid 专项";
+                case "项目工具":
+                    return "工程工具";
+                case "关于":
+                    return "关于";
+                default:
+                    return string.IsNullOrEmpty(raw) ? "工程工具" : raw.Trim();
+            }
+        }
+
+        private static int CategoryRank(string cat)
+        {
+            int idx = Array.IndexOf(CategoryOrder, cat);
+            return idx >= 0 ? idx : CategoryOrder.Length;
+        }
+
         // -- 工具发现（TypeCache + XYToolAttribute 排序 + 属性缓存）----------
         private void DiscoverTools()
         {
@@ -120,7 +150,6 @@ namespace Framework.XYEditor
             _grouped.Clear();
             _attrCache.Clear();
 
-            var ifaceType = typeof(IXYEditorTool);
             foreach (var t in TypeCache.GetTypesDerivedFrom<IXYEditorTool>())
             {
                 if (t.IsAbstract || t.IsInterface || t.IsGenericTypeDefinition)
@@ -129,7 +158,6 @@ namespace Framework.XYEditor
                 {
                     var tool = (IXYEditorTool)Activator.CreateInstance(t);
                     _allTools.Add(tool);
-                    // 缓存 Attribute，避免后续搜索/排序重复反射
                     _attrCache[tool] =
                         t.GetCustomAttributes(typeof(XYToolAttribute), false).FirstOrDefault()
                         as XYToolAttribute;
@@ -138,14 +166,15 @@ namespace Framework.XYEditor
             }
 
             _allTools = _allTools
-                .OrderBy(t => t.Category ?? "通用")
+                .OrderBy(t => CategoryRank(NormalizeCategory(t.Category)))
+                .ThenBy(t => NormalizeCategory(t.Category))
                 .ThenBy(t => _attrCache.TryGetValue(t, out var a) ? (a?.Order ?? 0) : 0)
                 .ThenBy(t => t.ToolName)
                 .ToList();
 
             foreach (var tool in _allTools)
             {
-                var cat = string.IsNullOrEmpty(tool.Category) ? "通用" : tool.Category;
+                var cat = NormalizeCategory(tool.Category);
                 if (!_grouped.ContainsKey(cat))
                     _grouped[cat] = new List<IXYEditorTool>();
                 _grouped[cat].Add(tool);
@@ -155,65 +184,62 @@ namespace Framework.XYEditor
         // 持久化方法（LoadFavorites / SaveFavorites / LoadRecents / SaveRecents /
         // PushRecent / IsFavorite / ToggleFavorite）已移至 XY_EditorHub.Persistence.cs
 
-        // OnGUI/HandleKeyboard/DrawToolbar/DrawSplitter/DrawStatusBar → XY_EditorHub.DrawToolbar.cs
+        // Retained layout, navigation and content live in the sibling partial classes.
         // DrawList/MatchesFilter/DrawSectionHeader/DrawToolItem/CalcListHeight → XY_EditorHub.DrawList.cs
         // DrawContent/DrawErrorPanel → XY_EditorHub.DrawContent.cs
 
-        // -- 弹出 / 收回 -----------------------------------------------------
         private void PopOut()
         {
-            if (_activeTool == null || _floatWindows.ContainsKey(_activeTool))
-                return;
-            _floatWindows[_activeTool] = XY_ToolFloatWindow.Create(_activeTool, this);
-            Repaint();
+            if (_activeTool == null || IsPopped) return;
+            var existing = retainedView;
+            existing?.RemoveFromHierarchy();
+            retainedView = null;
+            try { _floatWindows[_activeTool] = XY_ToolFloatWindow.Create(_activeTool, this, existing); }
+            catch (Exception ex) { retainedView = existing; _lastError = ex; }
+            RefreshContent();
         }
-
         private void DockBack()
         {
-            if (_activeTool == null)
-                return;
-            if (_floatWindows.TryGetValue(_activeTool, out var w) && w != null)
-                w.Close();
+            if (_activeTool != null && _floatWindows.TryGetValue(_activeTool, out var win) && win != null) win.Close();
         }
-
-        internal void OnFloatWindowClosed(IXYEditorTool tool)
+        internal void OnFloatWindowClosed(IXYEditorTool tool, UnityEngine.UIElements.VisualElement view)
         {
             if (tool == null || !_floatWindows.Remove(tool)) return;
-            if (_activeTool == tool) BindRepaintHost(tool, this);
+            if (_activeTool == tool)
+            {
+                BindRepaintHost(tool, this);
+                retainedView = view;
+                RefreshContent();
+            }
             else tool.OnDisable();
-            if (this != null)
-                Repaint();
         }
-
-        /// <summary>把工具的重绘委托绑定到宿主窗口（Hub 或浮动窗口）。</summary>
         private static void BindRepaintHost(IXYEditorTool tool, EditorWindow host)
         {
             if (tool is IXYRepaintHostAware aware)
-                aware.SetRepaintHost(
-                    () =>
-                    {
-                        if (host != null)
-                            host.Repaint();
-                    }
-                );
+                aware.SetRepaintHost(() => { if (host != null) host.Repaint(); });
         }
-
-        // -- 工具选择 --------------------------------------------------------
+        private void ClearActive()
+        {
+            retainedView?.RemoveFromHierarchy();
+            retainedView = null;
+            if (!IsPopped && _activeTool != null) _activeTool.OnDisable();
+            _activeTool = null;
+            _lastError = null;
+        }
         private void SelectTool(IXYEditorTool tool)
         {
-            if (_activeTool == tool)
-                return;
-            _lastError = null;
-            _lastErrorStack = null;
-            if (!IsPopped) _activeTool?.OnDisable();
+            if (tool == null || _activeTool == tool) return;
+            ClearActive();
             _activeTool = tool;
-            if (_activeTool != null && !IsPopped)
+            if (!IsPopped)
             {
-                BindRepaintHost(_activeTool, this);
-                _activeTool.OnEnable();
+                BindRepaintHost(tool, this);
+                try { tool.OnEnable(); }
+                catch (Exception ex) { _lastError = ex; }
             }
             PushRecent(tool);
-            Repaint();
+            RefreshNavigation();
+            RefreshContent();
         }
     }
 }

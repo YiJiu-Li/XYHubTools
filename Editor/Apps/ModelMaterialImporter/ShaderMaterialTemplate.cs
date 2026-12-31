@@ -9,7 +9,7 @@ namespace YZJ
     /// </summary>
     [CreateAssetMenu(
         fileName = "NewShaderTemplate",
-        menuName = "XY Hub Tools/Shader材质模板",
+        menuName = "XY Tools/Shader材质模板",
         order = 100
     )]
     public class ShaderMaterialTemplate : ScriptableObject

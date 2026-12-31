@@ -1,3 +1,5 @@
+using UnityEngine.UIElements;
+using UnityEditor.UIElements;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -8,10 +10,10 @@ using UnityEngine;
 namespace Framework.GPUNoise.Editor
 {
     /// <summary>
-    /// GPU 噪声面板 —— 独立渲染逻辑，可嵌入任意 GUILayout.BeginArea 区域，
+    /// GPU 噪声面板：Hub 与独立窗共享同一原生 UI Toolkit 界面，
     /// 也可由 GPUNoiseToolWindow 作为独立窗口使用。
     /// </summary>
-    public class GPUNoisePanel : IXYPanel
+    public class GPUNoisePanel : IXYUIToolkitPanel
     {
         // ── 噪声设置 ──────────────────────────────────────────────────────
         private ComputeShader computeShader;
@@ -57,7 +59,6 @@ namespace Framework.GPUNoise.Editor
         private GPUNoiseGenerator _generator;
         private NoisePreset[] _builtInPresets;
         private bool autoPreview = true;
-        private Vector2 scrollPosition;
 
         // ── 批量生成 ─────────────────────────────────────────────────────
         private bool batchMode = false;
@@ -189,356 +190,260 @@ namespace Framework.GPUNoise.Editor
             }
         }
 
-        /// <summary>
-        /// 主绘制方法：在调用前需已进入 GUILayout.BeginArea(rect)，
-        /// 或传入 containerWidth 作为宽度参考（用于预览缩放）。
-        /// </summary>
-        /// <param name="containerWidth">当前容器可用宽度（px）</param>
-        public void Draw(float containerWidth)
+        public VisualElement CreateGUI()
         {
-            scrollPosition = EditorGUILayout.BeginScrollView(scrollPosition);
-
-            DrawHeader();
-            EditorGUILayout.Space(10);
-
-            EditorGUI.BeginChangeCheck();
-
-            computeShader = (ComputeShader)
-                EditorGUILayout.ObjectField(
-                    "Compute Shader",
-                    computeShader,
-                    typeof(ComputeShader),
-                    false
-                );
-
-            if (computeShader == null)
+            var page = MediaForm.Page();
+            var controls = new VisualElement();
+            page.Add(controls);
+            var image = new Image
             {
-                EditorGUILayout.HelpBox(
-                    "请指定 Compute Shader (NoiseCompute.compute)",
-                    MessageType.Warning
-                );
-                EditorGUILayout.EndScrollView();
-                return;
+                scaleMode = ScaleMode.ScaleToFit
+            };
+            image.style.height = 260;
+            image.style.flexGrow = 1;
+            var preview = MediaForm.Card(page, "实时预览");
+            preview.Add(image);
+            bool pending = false;
+            void SyncImage()
+            {
+                image.image = previewTexture;
+                MediaForm.Visible(image, previewTexture != null);
             }
 
-            EditorGUILayout.Space(5);
-            DrawNoiseTypeSelection();
-            EditorGUILayout.Space(3);
-            DrawBasicSettings();
-            EditorGUILayout.Space(3);
-            DrawAdvancedSettings();
-            EditorGUILayout.Space(3);
-            DrawPresetSection();
-            EditorGUILayout.Space(3);
-            DrawHistorySection();
-            EditorGUILayout.Space(3);
-            DrawBatchSettings();
-
-            bool changed = EditorGUI.EndChangeCheck();
-
-            EditorGUILayout.Space(10);
-            DrawActionButtons();
-            EditorGUILayout.Space(10);
-            DrawPreviewArea(containerWidth);
-
-            EditorGUILayout.EndScrollView();
-
-            if (autoPreview && changed)
-                GeneratePreview();
-
-            XYEditorGUI.DrawFooter(
-                "作者: 依旧 | GitHub: https://github.com/YiJiu-Li",
-                "https://github.com/YiJiu-Li"
-            );
-            EditorGUILayout.Space(10);
-        }
-
-        // ═══════════════════════════════════════════════════════════════════
-        //  私有绘制
-        // ═══════════════════════════════════════════════════════════════════
-
-        private void DrawHeader()
-        {
-            XYEditorGUI.DrawHeader("🎨 GPU 噪声生成工具");
-        }
-
-        private void DrawNoiseTypeSelection()
-        {
-            int idx = (int)noiseType;
-            idx = EditorGUILayout.Popup("噪声类型", idx, noiseTypeNames);
-            noiseType = (NoiseType)idx;
-        }
-
-        private void DrawBasicSettings()
-        {
-            XYEditorGUI.DrawBox(() =>
+            void Changed()
             {
-                EditorGUILayout.BeginHorizontal();
-                EditorGUILayout.PrefixLabel("分辨率");
-                int[] resOptions = { 128, 256, 512, 1024, 2048, 4096 };
-                string[] resLabels = { "128", "256", "512", "1024", "2048", "4096" };
-                int idx = System.Array.IndexOf(resOptions, resolution);
-                if (idx < 0)
-                    idx = 2;
-                idx = EditorGUILayout.Popup(idx, resLabels);
-                resolution = resOptions[idx];
-                EditorGUILayout.EndHorizontal();
-
-                scale = EditorGUILayout.Slider("缩放", scale, 0.1f, 100f);
-                offset = EditorGUILayout.Vector2Field("偏移", offset);
-
-                EditorGUILayout.BeginHorizontal();
-                seed = EditorGUILayout.FloatField("种子", seed);
-                if (GUILayout.Button("随机", GUILayout.Width(50)))
-                    seed = UnityEngine.Random.Range(-10000f, 10000f);
-                EditorGUILayout.EndHorizontal();
-
-                if (
-                    noiseType == NoiseType.FBM
-                    || noiseType == NoiseType.Ridged
-                    || noiseType == NoiseType.Turbulence
-                )
+                if (!autoPreview || pending)
+                    return;
+                pending = true;
+                page.schedule.Execute(() =>
                 {
-                    EditorGUILayout.Space(3);
-                    octaves = EditorGUILayout.IntSlider("八度数", octaves, 1, 8);
-                    persistence = EditorGUILayout.Slider("持续度", persistence, 0f, 1f);
-                    lacunarity = EditorGUILayout.Slider("隙度", lacunarity, 1f, 4f);
+                    pending = false;
+                    if (autoPreview && computeShader)
+                        GeneratePreview();
+                    SyncImage();
+                }).StartingIn(40);
+            }
+
+            void Build()
+            {
+                controls.Clear();
+                var common = MediaForm.Card(controls, "噪声生成");
+                common.Add(XYUIToolkit.CreateObjectField<ComputeShader>("Compute Shader", computeShader, v =>
+                {
+                    computeShader = v;
+                    Build();
+                    Changed();
+                }));
+                MediaForm.Visible(preview, computeShader != null);
+                if (!computeShader)
+                {
+                    MediaForm.Help(common, "请指定 NoiseCompute.compute。", HelpBoxMessageType.Warning);
+                    return;
                 }
 
-                EditorGUILayout.Space(3);
-                EditorGUILayout.BeginHorizontal();
-                invert = EditorGUILayout.Toggle("反转", invert);
-                seamless = EditorGUILayout.Toggle("无缝", seamless);
-                tintColor = EditorGUILayout.ColorField(tintColor, GUILayout.Width(50));
-                EditorGUILayout.EndHorizontal();
-
-                contrast = EditorGUILayout.Slider("对比度", contrast, 0.5f, 3f);
-                brightness = EditorGUILayout.Slider("亮度", brightness, -0.5f, 0.5f);
-            });
-        }
-
-        private void DrawAdvancedSettings()
-        {
-            XYEditorGUI.DrawFoldoutSection(
-                "🌀 域变形 (Domain Warping)",
-                ref showDomainWarp,
-                () =>
+                MediaForm.Choice(common, "噪声类型", (int)noiseType, noiseTypeNames, i =>
                 {
-                    enableDomainWarp = EditorGUILayout.Toggle("启用域变形", enableDomainWarp);
-                    if (enableDomainWarp)
-                    {
-                        EditorGUI.indentLevel++;
-                        warpStrength = EditorGUILayout.Slider("变形强度", warpStrength, 0f, 2f);
-                        warpScale = EditorGUILayout.Slider("变形缩放", warpScale, 0.1f, 50f);
-                        warpIterations = EditorGUILayout.IntSlider(
-                            "迭代次数",
-                            warpIterations,
-                            1,
-                            4
-                        );
-                        EditorGUI.indentLevel--;
-                    }
-                }
-            );
-
-            XYEditorGUI.DrawFoldoutSection(
-                "🎨 渐变映射 (Gradient Mapping)",
-                ref showGradientMap,
-                () =>
+                    noiseType = (NoiseType)i;
+                    Build();
+                    Changed();
+                });
+                int[] resolutions =
                 {
-                    enableGradientMap = EditorGUILayout.Toggle("启用渐变映射", enableGradientMap);
-                    if (enableGradientMap)
-                    {
-                        EditorGUI.indentLevel++;
-                        gradientTexture = (Texture2D)
-                            EditorGUILayout.ObjectField(
-                                "渐变纹理",
-                                gradientTexture,
-                                typeof(Texture2D),
-                                false
-                            );
-                        EditorGUILayout.HelpBox(
-                            "使用1xN或Nx1的渐变纹理进行颜色映射",
-                            MessageType.Info
-                        );
-                        EditorGUI.indentLevel--;
-                    }
-                }
-            );
-
-            XYEditorGUI.DrawFoldoutSection(
-                "🔀 噪声混合 (Noise Blending)",
-                ref showNoiseBlend,
-                () =>
+                    128,
+                    256,
+                    512,
+                    1024,
+                    2048,
+                    4096
+                };
+                MediaForm.Choice(common, "分辨率", Array.IndexOf(resolutions, resolution), Array.ConvertAll(resolutions, n => n.ToString()), i =>
                 {
-                    enableBlend = EditorGUILayout.Toggle("启用噪声混合", enableBlend);
-                    if (enableBlend)
-                    {
-                        EditorGUI.indentLevel++;
-                        blendTexture = (Texture2D)
-                            EditorGUILayout.ObjectField(
-                                "混合纹理",
-                                blendTexture,
-                                typeof(Texture2D),
-                                false
-                            );
-                        blendMode = (NoiseBlendMode)
-                            EditorGUILayout.Popup("混合模式", (int)blendMode, blendModeNames);
-                        blendFactor = EditorGUILayout.Slider("混合因子", blendFactor, 0f, 1f);
-                        EditorGUI.indentLevel--;
-                    }
-                }
-            );
-        }
-
-        private void DrawPresetSection()
-        {
-            XYEditorGUI.DrawFoldoutSection(
-                "💾 预设系统",
-                ref showPresets,
-                () =>
+                    resolution = resolutions[i];
+                    Changed();
+                });
+                void Range(VisualElement p, string n, float val, float min, float max, Action<float> change) => MediaForm.Field(p, new Slider(n, min, max) { showInputField = true }, val, v =>
                 {
-                    EditorGUILayout.BeginHorizontal();
-                    EditorGUILayout.PrefixLabel("内置预设");
-                    int newPreset = EditorGUILayout.Popup(
-                        selectedBuiltInPreset + 1,
-                        builtInPresetNames
-                    );
-                    if (newPreset != selectedBuiltInPreset + 1)
-                    {
-                        selectedBuiltInPreset = newPreset - 1;
-                        if (selectedBuiltInPreset >= 0)
-                            ApplyBuiltInPreset(selectedBuiltInPreset);
-                    }
-                    EditorGUILayout.EndHorizontal();
-
-                    currentPreset = (NoisePreset)
-                        EditorGUILayout.ObjectField(
-                            "自定义预设",
-                            currentPreset,
-                            typeof(NoisePreset),
-                            false
-                        );
-
-                    EditorGUILayout.BeginHorizontal();
-                    if (GUILayout.Button("加载预设", GUILayout.Height(22)))
-                    {
-                        if (currentPreset != null)
-                            LoadFromPreset(currentPreset);
-                        else
-                            EditorUtility.DisplayDialog("提示", "请先选择一个预设", "确定");
-                    }
-                    if (GUILayout.Button("保存预设", GUILayout.Height(22)))
-                        SaveToPreset();
-                    EditorGUILayout.EndHorizontal();
-                }
-            );
-        }
-
-        private void DrawHistorySection()
-        {
-            string historyTitle = $"📜 历史记录 ({history.Count})";
-            XYEditorGUI.DrawFoldoutSection(
-                historyTitle,
-                ref showHistory,
-                () =>
+                    change(v);
+                    Changed();
+                });
+                void Whole(VisualElement p, string n, int val, int min, int max, Action<int> change) => MediaForm.Field(p, new SliderInt(n, min, max) { showInputField = true }, val, v =>
                 {
-                    EditorGUILayout.BeginHorizontal();
-                    GUI.enabled = historyIndex > 0;
-                    if (GUILayout.Button("◀ 撤销", GUILayout.Height(22)))
-                    {
-                        historyIndex--;
-                        RestoreFromHistory(historyIndex);
-                    }
-                    GUI.enabled = historyIndex < history.Count - 1;
-                    if (GUILayout.Button("重做 ▶", GUILayout.Height(22)))
-                    {
-                        historyIndex++;
-                        RestoreFromHistory(historyIndex);
-                    }
-                    GUI.enabled = true;
-                    if (GUILayout.Button("清除", GUILayout.Width(50), GUILayout.Height(22)))
-                    {
-                        history.Clear();
-                        historyIndex = -1;
-                    }
-                    EditorGUILayout.EndHorizontal();
-
-                    int displayCount = Mathf.Min(history.Count, 5);
-                    for (
-                        int i = history.Count - 1;
-                        i >= history.Count - displayCount && i >= 0;
-                        i--
-                    )
-                    {
-                        var entry = history[i];
-                        string label =
-                            $"{entry.timestamp} - {noiseTypeNames[(int)entry.noiseType]}";
-                        if (i == historyIndex)
-                            GUI.color = Color.cyan;
-                        if (GUILayout.Button(label, EditorStyles.miniButton))
-                        {
-                            historyIndex = i;
-                            RestoreFromHistory(i);
-                        }
-                        GUI.color = Color.white;
-                    }
+                    change(v);
+                    Changed();
+                });
+                Range(common, "缩放", scale, .1f, 100, v => scale = v);
+                MediaForm.Field(common, new Vector2Field("偏移"), offset, v =>
+                {
+                    offset = v;
+                    Changed();
+                });
+                var seedField = MediaForm.Field(common, new FloatField("种子"), seed, v =>
+                {
+                    seed = v;
+                    Changed();
+                });
+                MediaForm.Button(common, "随机种子", () => seedField.value = UnityEngine.Random.Range(-10000f, 10000f));
+                if (noiseType == NoiseType.FBM || noiseType == NoiseType.Ridged || noiseType == NoiseType.Turbulence)
+                {
+                    Whole(common, "八度数", octaves, 1, 8, v => octaves = v);
+                    Range(common, "持续度", persistence, 0, 1, v => persistence = v);
+                    Range(common, "隙度", lacunarity, 1, 4, v => lacunarity = v);
                 }
-            );
+
+                MediaForm.Check(common, "反转", invert, v =>
+                {
+                    invert = v;
+                    Changed();
+                });
+                MediaForm.Check(common, "无缝", seamless, v =>
+                {
+                    seamless = v;
+                    Changed();
+                });
+                common.Add(XYUIToolkit.CreateColorField("色调", tintColor, v =>
+                {
+                    tintColor = v;
+                    Changed();
+                }));
+                Range(common, "对比度", contrast, .5f, 3, v => contrast = v);
+                Range(common, "亮度", brightness, -.5f, .5f, v => brightness = v);
+                var extra = MediaForm.Card(controls, "高级设置");
+                var warp = MediaForm.Fold(extra, "域变形 · Domain Warping", showDomainWarp, v => showDomainWarp = v);
+                MediaForm.Check(warp, "启用域变形", enableDomainWarp, v =>
+                {
+                    enableDomainWarp = v;
+                    Build();
+                    Changed();
+                });
+                if (enableDomainWarp)
+                {
+                    Range(warp, "变形强度", warpStrength, 0, 2, v => warpStrength = v);
+                    Range(warp, "变形缩放", warpScale, .1f, 50, v => warpScale = v);
+                    Whole(warp, "迭代次数", warpIterations, 1, 4, v => warpIterations = v);
+                }
+
+                var grad = MediaForm.Fold(extra, "渐变映射", showGradientMap, v => showGradientMap = v);
+                MediaForm.Check(grad, "启用渐变映射", enableGradientMap, v =>
+                {
+                    enableGradientMap = v;
+                    Build();
+                    Changed();
+                });
+                if (enableGradientMap)
+                {
+                    grad.Add(XYUIToolkit.CreateObjectField<Texture2D>("渐变纹理", gradientTexture, v =>
+                    {
+                        gradientTexture = v;
+                        Changed();
+                    }));
+                    MediaForm.Note(grad, "使用 1×N 或 N×1 的渐变纹理进行颜色映射。");
+                }
+
+                var blend = MediaForm.Fold(extra, "噪声混合", showNoiseBlend, v => showNoiseBlend = v);
+                MediaForm.Check(blend, "启用噪声混合", enableBlend, v =>
+                {
+                    enableBlend = v;
+                    Build();
+                    Changed();
+                });
+                if (enableBlend)
+                {
+                    blend.Add(XYUIToolkit.CreateObjectField<Texture2D>("混合纹理", blendTexture, v =>
+                    {
+                        blendTexture = v;
+                        Changed();
+                    }));
+                    MediaForm.Choice(blend, "混合模式", (int)blendMode, blendModeNames, i =>
+                    {
+                        blendMode = (NoiseBlendMode)i;
+                        Changed();
+                    });
+                    Range(blend, "混合因子", blendFactor, 0, 1, v => blendFactor = v);
+                }
+
+                var presets = MediaForm.Fold(extra, "预设", showPresets, v => showPresets = v);
+                MediaForm.Choice(presets, "内置预设", selectedBuiltInPreset + 1, builtInPresetNames, i =>
+                {
+                    selectedBuiltInPreset = i - 1;
+                    if (i > 0)
+                        ApplyBuiltInPreset(i - 1);
+                    Build();
+                    SyncImage();
+                });
+                presets.Add(XYUIToolkit.CreateObjectField<NoisePreset>("自定义预设", currentPreset, v =>
+                {
+                    currentPreset = v;
+                    Build();
+                }));
+                var pr = MediaForm.Row(presets);
+                MediaForm.Button(pr, "加载预设", () =>
+                {
+                    LoadFromPreset(currentPreset);
+                    Build();
+                    SyncImage();
+                }).SetEnabled(currentPreset != null);
+                MediaForm.Button(pr, "保存预设", () =>
+                {
+                    SaveToPreset();
+                    Build();
+                });
+                var hist = MediaForm.Fold(extra, $"历史记录（{history.Count}）", showHistory, v => showHistory = v);
+                void Restore(int i)
+                {
+                    historyIndex = i;
+                    RestoreFromHistory(i);
+                    Build();
+                    SyncImage();
+                }
+
+                var hr = MediaForm.Row(hist);
+                MediaForm.Button(hr, "撤销", () => Restore(historyIndex - 1)).SetEnabled(historyIndex > 0);
+                MediaForm.Button(hr, "重做", () => Restore(historyIndex + 1)).SetEnabled(historyIndex < history.Count - 1);
+                MediaForm.Button(hr, "清除", () =>
+                {
+                    history.Clear();
+                    historyIndex = -1;
+                    Build();
+                });
+                for (int i = history.Count - 1; i >= Mathf.Max(0, history.Count - 5); i--)
+                {
+                    int idx = i;
+                    var entry = history[i];
+                    MediaForm.Button(hist, (i == historyIndex ? "● " : "") + entry.timestamp + " · " + noiseTypeNames[(int)entry.noiseType], () => Restore(idx));
+                }
+
+                var exports = MediaForm.Card(controls, "生成与导出");
+                Range(exports, "法线强度", normalStrength, .1f, 10, v => normalStrength = v);
+                var batch = MediaForm.Fold(exports, "批量生成", batchMode, v => batchMode = v);
+                var batchButton = MediaForm.Button(batch, "批量生成", BatchSave);
+                Whole(batch, "数量", batchCount, 2, 16, v =>
+                {
+                    batchCount = v;
+                    batchButton.text = $"批量生成（{v} 张）";
+                });
+                batchButton.text = $"批量生成（{batchCount} 张）";
+                MediaForm.Field(batch, new TextField("前缀"), batchPrefix, v => batchPrefix = v);
+                MediaForm.Check(exports, "自动预览", autoPreview, v =>
+                {
+                    autoPreview = v;
+                    Changed();
+                });
+                var actions = MediaForm.Row(exports);
+                MediaForm.Button(actions, "生成预览", () =>
+                {
+                    GeneratePreview();
+                    SyncImage();
+                }, true);
+                MediaForm.Button(actions, "保存 PNG", SaveAsPNG);
+                MediaForm.Button(actions, "保存法线", SaveNormalMap);
+            }
+
+            Build();
+            SyncImage();
+            MediaForm.Footer(page);
+            return page;
         }
 
-        private void DrawBatchSettings()
-        {
-            batchMode = EditorGUILayout.Foldout(batchMode, "📦 批量生成", true);
-            if (!batchMode)
-                return;
-            EditorGUI.indentLevel++;
-            batchCount = EditorGUILayout.IntSlider("数量", batchCount, 2, 16);
-            batchPrefix = EditorGUILayout.TextField("前缀", batchPrefix);
-            normalStrength = EditorGUILayout.Slider("法线强度", normalStrength, 0.1f, 10f);
-            EditorGUI.indentLevel--;
-        }
-
-        private void DrawActionButtons()
-        {
-            EditorGUILayout.BeginHorizontal();
-            if (GUILayout.Button("生成预览", GUILayout.Height(28)))
-                GeneratePreview();
-            if (GUILayout.Button("保存PNG", GUILayout.Height(28)))
-                SaveAsPNG();
-            if (GUILayout.Button("保存法线", GUILayout.Height(28)))
-                SaveNormalMap();
-            EditorGUILayout.EndHorizontal();
-
-            if (batchMode)
-                if (GUILayout.Button($"批量生成 ({batchCount}张)", GUILayout.Height(24)))
-                    BatchSave();
-        }
-
-        private void DrawPreviewArea(float containerWidth)
-        {
-            autoPreview = EditorGUILayout.ToggleLeft("自动预览", autoPreview);
-
-            if (previewTexture == null)
-                return;
-
-            float previewSize = Mathf.Min(containerWidth - 20, 280);
-
-            Rect rect = GUILayoutUtility.GetRect(
-                previewSize,
-                previewSize,
-                GUILayout.ExpandWidth(false)
-            );
-            rect.width = previewSize;
-            rect.height = previewSize;
-            rect.x = (containerWidth - previewSize) / 2f;
-
-            GUI.DrawTexture(rect, previewTexture, ScaleMode.ScaleToFit);
-        }
-
-        // ═══════════════════════════════════════════════════════════════════
-        //  生成 / 保存
-        // ═══════════════════════════════════════════════════════════════════
 
         private void GeneratePreview()
         {

@@ -10,7 +10,7 @@ namespace Framework.XYEditor.Tools
     /// 资源库工具 —— 对接远程 XY Asset Library API，支持任意文件类型的分组下载。
     /// </summary>
     [XYTool(order: 10, tags: new[] { "资源", "素材", "文件", "shader", "远程" })]
-    public class ShaderLibraryTool : XYEditorToolBase<ShaderLibrary.ShaderLibraryPanel>
+    public class ShaderLibraryTool : XYUIToolkitToolBase<ShaderLibrary.ShaderLibraryPanel>
     {
         public override string ToolName => "资源库";
         public override string Category => "资源管理";

@@ -56,6 +56,9 @@ namespace Framework.XYEditor.GitPushWatcher
         // ── 解析缓存 ──────────────────────────────────────────────────────
         private static string s_cachedRepoRoot = "";
         private static string s_cachedGitDir = "";
+        private static bool s_pathsResolved;
+        private static int s_repoRevision;
+        public static string PathHint { get; private set; }
 
         /// <summary>解析后的仓库根目录（可能为空字符串表示未找到）</summary>
         public static string ResolvedRepoRoot
@@ -72,10 +75,21 @@ namespace Framework.XYEditor.GitPushWatcher
         /// <summary>手动触发一次路径解析并刷新缓存。修改 override 后调用。</summary>
         public static void RefreshPaths()
         {
-            s_cachedRepoRoot = "";
-            s_cachedGitDir = "";
+            string old = s_cachedRepoRoot;
+            s_pathsResolved = false;
             ResetFileSystemWatcher();
             EnsurePathsResolved();
+            if (!string.Equals(old, s_cachedRepoRoot, GitPushWatcherSettings.PathComparison))
+            {
+                // 先前仓库的异步回调、历史和已读标记不能写到新目标。
+                s_repoRevision++;
+                s_pendingRecheck = false;
+                LastSnapshot = null;
+                LastFetchTime = null;
+                LastError = null;
+                ClearHistory();
+                GitPushWatcherSettings.ResetSeenState();
+            }
             TryAttachFileSystemWatcher();
         }
 
@@ -219,6 +233,7 @@ namespace Framework.XYEditor.GitPushWatcher
             string configuredBranch = GitPushWatcherSettings.Branch;
             string lastSeenHash = GitPushWatcherSettings.LastSeenRemoteHash;
             string lastSeenBranch = GitPushWatcherSettings.LastSeenBranch;
+            int repoRevision = s_repoRevision;
 
             s_isFetching = true;
             Log($"开始 git fetch {remote} --prune ...", LogLevel.Info);
@@ -250,6 +265,7 @@ namespace Framework.XYEditor.GitPushWatcher
                 EnqueueMainThread(() =>
                 {
                     s_isFetching = false;
+                    if (repoRevision != s_repoRevision) return;
                     if (failure != null)
                     {
                         LastError = failure.Message;
@@ -292,6 +308,7 @@ namespace Framework.XYEditor.GitPushWatcher
             string configuredBranch = GitPushWatcherSettings.Branch;
             string lastSeenHash = GitPushWatcherSettings.LastSeenRemoteHash;
             string lastSeenBranch = GitPushWatcherSettings.LastSeenBranch;
+            int repoRevision = s_repoRevision;
 
             s_isFetching = true;
             ThreadPool.QueueUserWorkItem(_ =>
@@ -313,7 +330,7 @@ namespace Framework.XYEditor.GitPushWatcher
                     EnqueueMainThread(() =>
                     {
                         s_isFetching = false;
-                        if (detect != null)
+                        if (repoRevision == s_repoRevision && detect != null)
                             ApplyDetectResult(detect);
                     });
                 }
@@ -419,6 +436,7 @@ namespace Framework.XYEditor.GitPushWatcher
 
             var evt = new PushEvent
             {
+                RepoRoot = s_cachedRepoRoot,
                 Branch = res.Branch,
                 Remote = res.Remote,
                 RemoteHash = res.RemoteHash,
@@ -496,7 +514,8 @@ namespace Framework.XYEditor.GitPushWatcher
 
         public static void Acknowledge(PushEvent evt)
         {
-            if (evt == null)
+            if (evt == null || evt.IsPreview ||
+                (!string.IsNullOrEmpty(evt.RepoRoot) && !string.Equals(evt.RepoRoot, ResolvedRepoRoot, GitPushWatcherSettings.PathComparison)))
                 return;
 
             GitPushWatcherSettings.LastSeenRemoteHash = evt.RemoteHash;
@@ -510,14 +529,13 @@ namespace Framework.XYEditor.GitPushWatcher
         }
 
         // ═══════════════════════════════════════════════════════════════════
-        //  路径解析（核心：自动检测 + 递归找 Assets/ 下的 .git）
+        //  路径解析：只检查这个工程的根、或其 Assets 内唯一的实际仓库。
         // ═══════════════════════════════════════════════════════════════════
 
         private static void EnsurePathsResolved()
         {
-            // 缓存命中
-            if (!string.IsNullOrEmpty(s_cachedGitDir))
-                return;
+            if (s_pathsResolved) return; // 包括未找到：UI 重绘不会反复遍历磁盘
+            s_pathsResolved = true;
             DoResolvePaths();
         }
 
@@ -525,131 +543,112 @@ namespace Framework.XYEditor.GitPushWatcher
         {
             s_cachedRepoRoot = "";
             s_cachedGitDir = "";
-
-            // 1) 优先用用户 override
-            string overridePath = GitPushWatcherSettings.RepoPathOverride;
-            if (!string.IsNullOrWhiteSpace(overridePath))
+            PathHint = "";
+            string manual = GitPushWatcherSettings.RepoPathOverride;
+            if (!string.IsNullOrWhiteSpace(manual))
             {
-                if (Directory.Exists(overridePath))
+                if (GitPushWatcherSettings.TryGetAbsolutePath(manual, out var path))
                 {
-                    if (TryGetGitDir(overridePath, out string g))
+                    if (string.Equals(Path.GetFileName(path), ".git", GitPushWatcherSettings.PathComparison))
+                        path = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(path) && TryGetGitDir(path, out var marker))
                     {
-                        s_cachedRepoRoot = overridePath;
-                        s_cachedGitDir = g;
-                    }
-                    else if (Path.GetFileName(overridePath).Equals(".git", StringComparison.Ordinal))
-                    {
-                        // 用户直接指定了 .git 目录
-                        s_cachedRepoRoot = Path.GetDirectoryName(overridePath) ?? "";
-                        s_cachedGitDir = overridePath;
-                    }
-                    else
-                    {
-                        // 路径有效但找不到 .git，也记录 repoRoot 让 UI 显示
-                        s_cachedRepoRoot = overridePath;
+                        s_cachedRepoRoot = path;
+                        s_cachedGitDir = marker;
+                        return;
                     }
                 }
+                PathHint = "手动路径不是有效仓库。请选择仓库的绝对路径，或恢复本工程的自动检测。";
+                return; // 手动路径无效也不得偷偷切到别的仓库
+            }
+
+            string project = GitPushWatcherSettings.ProjectRoot;
+            if (TryGetGitDir(project, out var rootMarker))
+            {
+                s_cachedRepoRoot = project;
+                s_cachedGitDir = rootMarker;
                 return;
             }
 
-            // 2) 自动检测
-            string projectRoot = Path.GetDirectoryName(Application.dataPath);
-            if (string.IsNullOrEmpty(projectRoot))
-                return;
-
-            // 2.1) project root 本身
-            if (TryGetGitDir(projectRoot, out string gitDir))
+            // 开发工程有时将唯一的独立仓库放在 Assets/插件下。遇多个仓库、不完整扫描
+            // 或链接到工程外的目录不猜测；Packages 缓存、父目录和兄弟项目都不作为候选。
+            string candidate = "", markerPath = "";
+            int count = 0, budget = 512;
+            bool complete = ScanAssets(Path.Combine(project, "Assets"), 2, ref budget,
+                ref count, ref candidate, ref markerPath);
+            if (complete && count == 1)
             {
-                s_cachedRepoRoot = projectRoot;
-                s_cachedGitDir = gitDir;
-                return;
+                s_cachedRepoRoot = candidate;
+                s_cachedGitDir = markerPath;
             }
-
-            // 2.2) 向上 5 层（嵌套项目）
-            string dir = projectRoot;
-            for (int i = 0; i < 5; i++)
-            {
-                var parent = Directory.GetParent(dir);
-                if (parent == null) break;
-                dir = parent.FullName;
-                if (TryGetGitDir(dir, out gitDir))
-                {
-                    s_cachedRepoRoot = dir;
-                    s_cachedGitDir = gitDir;
-                    return;
-                }
-            }
-
-            // 2.3) Assets/ 下递归（深度 3，跳过 Unity 噪声目录）
-            //      关键修复：兼容 Assets/XYHubTools/.git 这类带独立 .git 的子包
-            string assetsPath = Application.dataPath;
-            if (Directory.Exists(assetsPath))
-            {
-                gitDir = FindGitDirRecursive(assetsPath, 3, out string foundRoot);
-                if (!string.IsNullOrEmpty(gitDir))
-                {
-                    s_cachedRepoRoot = foundRoot;
-                    s_cachedGitDir = gitDir;
-                }
-            }
+            else if (count > 1) PathHint = "Assets 下有多个仓库，请手动选择实际要监听的仓库。";
+            else if (!complete) PathHint = "未能完整检查本工程 Assets 的仓库，请手动选择仓库根目录。";
+            else PathHint = "本工程未检测到 .git。可手动指定仓库根目录或 .git 路径。";
         }
 
-        private static bool TryGetGitDir(string dir, out string gitDir)
+        // 返回 .git 标记本身；worktree/submodule 的 gitdir: 可为相对或绝对路径。
+        // 检查所指目录的 HEAD 后才算有效。工作树根始终是标记所属目录，而非共享元数据目录。
+        private static bool TryGetGitDir(string dir, out string marker)
         {
-            gitDir = "";
+            marker = "";
             try
             {
                 string candidate = Path.Combine(dir, ".git");
                 if (Directory.Exists(candidate))
                 {
-                    gitDir = candidate;
-                    return true;
+                    if (!File.Exists(Path.Combine(candidate, "HEAD"))) return false;
                 }
-                if (File.Exists(candidate))
+                else
                 {
-                    // worktree：.git 是文件，指向真正的 git 目录
-                    gitDir = candidate;
-                    return true;
+                    if (!File.Exists(candidate)) return false;
+                    var file = new FileInfo(candidate);
+                    if (file.Length <= 8 || file.Length > 16 * 1024) return false;
+                    string line = File.ReadAllText(candidate).TrimEnd('\r', '\n');
+                    const string prefix = "gitdir: ";
+                    if (!line.StartsWith(prefix, StringComparison.Ordinal) || line.Length <= prefix.Length) return false;
+                    string target = Path.GetFullPath(Path.Combine(dir, line.Substring(prefix.Length)));
+                    if (!File.Exists(Path.Combine(target, "HEAD"))) return false;
                 }
+                marker = candidate;
+                return true;
             }
-            catch { }
-            return false;
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                       ex is ArgumentException || ex is NotSupportedException ||
+                                       ex is System.Security.SecurityException) { return false; }
         }
 
-        private static string FindGitDirRecursive(string dir, int maxDepth, out string repoRoot)
+        private static readonly HashSet<string> SkipDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            repoRoot = "";
-            if (maxDepth <= 0) return "";
+            "Library", "Temp", "obj", "Build", "Builds", "Logs", "UserSettings", "Packages",
+            "ProjectSettings", "node_modules", "Pods", "DerivedDataCache", "dist", "out"
+        };
+
+        private static bool ScanAssets(string dir, int remainingDepth, ref int budget,
+            ref int count, ref string root, ref string marker)
+        {
+            if (--budget < 0) return false;
             try
             {
-                foreach (var sub in Directory.EnumerateDirectories(dir))
+                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return true;
+                if (TryGetGitDir(dir, out string found))
                 {
-                    string name = Path.GetFileName(sub);
-                    if (string.IsNullOrEmpty(name)) continue;
-                    if (name.Equals(".git", StringComparison.Ordinal))
-                    {
-                        repoRoot = Path.GetDirectoryName(sub) ?? "";
-                        return sub;
-                    }
-                    if (name.StartsWith(".")) continue;
-                    // 跳过常见 Unity / 构建噪声目录
-                    if (name == "Library" || name == "Temp" || name == "obj" || name == "Build"
-                        || name == "Logs" || name == "UserSettings" || name == "Packages"
-                        || name == "ProjectSettings" || name == "node_modules" || name == "Pods"
-                        || name == "DerivedDataCache" || name == "Builds" || name == "dist"
-                        || name == "build" || name == "out")
-                        continue;
-
-                    string found = FindGitDirRecursive(sub, maxDepth - 1, out string foundRoot);
-                    if (!string.IsNullOrEmpty(found))
-                    {
-                        repoRoot = foundRoot;
-                        return found;
-                    }
+                    count++;
+                    root = dir;
+                    marker = found;
+                    return count == 1; // 同一个工作树内部不再寻找别的仓库
                 }
+                if (remainingDepth == 0) return true;
+                foreach (var child in Directory.EnumerateDirectories(dir))
+                {
+                    string name = Path.GetFileName(child);
+                    if (name.StartsWith(".", StringComparison.Ordinal) || SkipDirectories.Contains(name)) continue;
+                    if (!ScanAssets(child, remainingDepth - 1, ref budget, ref count, ref root, ref marker))
+                        return false;
+                }
+                return true;
             }
-            catch { }
-            return "";
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                                       ex is System.Security.SecurityException) { return false; }
         }
 
         private static string ResolveBranchOnBackground(string repoRoot, string configured)
@@ -874,6 +873,9 @@ namespace Framework.XYEditor.GitPushWatcher
     /// <summary>一次推送事件</summary>
     public class PushEvent
     {
+        // 记录检测当时的仓库，历史通知不借用面板后来切换的路径。
+        public string RepoRoot;
+        public bool IsPreview;
         public string Branch;
         public string Remote;
         public string RemoteHash;
